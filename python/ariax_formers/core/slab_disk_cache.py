@@ -31,6 +31,8 @@ import time
 from typing import Any, Iterator, Mapping, Sequence
 import warnings
 
+from ariax_formers.core import env as afm_env
+
 SLAB_CACHE_SCHEMA_VERSION = 1
 _SIDECAR_SCHEMA = "ariax_formers.slab_disk_cache.v1"
 W8_SLAB_CACHE_SCHEMA_VERSION = 1
@@ -48,9 +50,7 @@ def _env_is_disabled() -> bool:
 
 def default_slab_cache_dir() -> Path:
     """Return the default opt-in persistent slab cache directory."""
-    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
-    base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
-    return base / "ariax_formers" / "slabs"
+    return Path(afm_env.cache_root()) / "slabs"
 
 
 def slab_cache_dir_from_env() -> Path | None:

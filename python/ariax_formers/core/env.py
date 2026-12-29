@@ -189,12 +189,68 @@ def verbose_summary_enabled() -> bool:
     return get_env_bool("AFM_VERBOSE", default=False)
 
 
+def _available_cpu_count() -> int:
+    if sys.platform.startswith("linux") and hasattr(os, "sched_getaffinity"):
+        try:
+            affinity = os.sched_getaffinity(0)
+            if affinity:
+                return max(1, len(affinity))
+        except OSError:
+            pass
+    return max(1, int(os.cpu_count() or 4))
+
+
+def _read_available_memory_gib() -> float:
+    candidates: list[float] = []
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("MemAvailable:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            candidates.append(int(parts[1]) / (1024.0 * 1024.0))
+                        break
+        except OSError:
+            pass
+        try:
+            with open("/sys/fs/cgroup/memory.max", encoding="utf-8") as fh_max:
+                raw_max = fh_max.read().strip()
+            if raw_max.isdigit():
+                with open("/sys/fs/cgroup/memory.current", encoding="utf-8") as fh_cur:
+                    raw_cur = fh_cur.read().strip()
+                cur_b = int(raw_cur) if raw_cur.isdigit() else 0
+                inact_file = 0
+                try:
+                    with open("/sys/fs/cgroup/memory.stat", encoding="utf-8") as fh_stat:
+                        for line in fh_stat:
+                            if line.startswith("inactive_file "):
+                                parts = line.split()
+                                if len(parts) >= 2 and parts[1].isdigit():
+                                    inact_file = int(parts[1])
+                                break
+                except OSError:
+                    pass
+                eff_used = max(0, cur_b - inact_file)
+                candidates.append(max(0, int(raw_max) - eff_used) / (1024.0 ** 3))
+        except OSError:
+            pass
+    if candidates:
+        return min(candidates)
+    return 16.0
+
+
 def nvcc_jobs() -> int:
-    """Parallel host/device build workers (default: 4, min: 1)."""
-    return max(
-        1,
-        get_env_int("AFM_NVCC_JOBS", aliases=("BC2_CUDA_FOLDJET_NVCC_JOBS",), default=4),
-    )
+    """Parallel host/device build workers (RAM/cgroup-v2-safe auto-scaling when unset)."""
+    raw = get_env_str("AFM_NVCC_JOBS", aliases=("BC2_CUDA_FOLDJET_NVCC_JOBS",), default=None)
+    if raw is not None:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    cpu_avail = _available_cpu_count()
+    avail_gib = _read_available_memory_gib()
+    return max(2, min(16, cpu_avail, int(avail_gib // 2.5)))
 
 
 def cache_root() -> str:

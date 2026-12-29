@@ -245,8 +245,10 @@ def test_doctor_cuda_readiness_warns_missing_nvcc_and_python_h(
 
     probe = afm_backends.probe_accelerators()
     cuda_row = next(r for r in probe["accelerators"] if r["kind"] == "cuda")
-    assert cuda_row["available"] is True
-    assert "needs nvcc or prebuilt wheel" in cuda_row["details"]
+    assert cuda_row["eligible"] is True
+    assert cuda_row["available"] is False
+    assert cuda_row["reason"] == "missing_nvcc_or_prebuilt_wheel"
+    assert "needs nvcc >= 12.8 or prebuilt wheel" in cuda_row["details"]
     assert "missing Python.h (python3-dev)" in cuda_row["details"]
     assert "nvcc" in cuda_row["missing_extras"]
     assert "Python.h" in cuda_row["missing_extras"]
@@ -259,7 +261,7 @@ def test_doctor_cuda_readiness_warns_missing_nvcc_and_python_h(
     capsys.readouterr()
     assert cli.main(["doctor", "--site-packages", str(sp)]) == 0
     doc_out = capsys.readouterr().out
-    assert "needs nvcc or prebuilt wheel" in doc_out
+    assert "needs nvcc >= 12.8 or prebuilt wheel" in doc_out
     assert "missing Python.h (python3-dev)" in doc_out
     assert "Recommended:" in doc_out
 

@@ -739,9 +739,10 @@ def test_w165_precond_inference_mode_and_unknown_feats_fail_open(
     )
     assert res.active is True
     try:
-        # Unknown mutable object inside feats -> safe eager fail-open (no stale replay).
+        # Unread opaque metadata object inside feats (e.g., Boltz 2.2.1 Record) ->
+        # projected cleanly so capture succeeds; accessed opaque key falls back eagerly.
         with torch.no_grad():
-            _ = ad.preconditioned_network_forward(
+            o_meta = ad.preconditioned_network_forward(
                 torch.zeros(1, 4, 3),
                 1.0,
                 network_condition_kwargs={
@@ -749,8 +750,46 @@ def test_w165_precond_inference_mode_and_unknown_feats_fail_open(
                     "feats": {"atom_mask": torch.ones(1, 4), "record": object()},
                 },
             )
-        assert b2_plugin.get_diff_graph_stats(ad)["preconditioned_network_forward"]["stale_epoch_rejections"] == 1
-        assert b2_plugin.get_diff_graph_stats(ad)["preconditioned_network_forward"]["captures"] == 0
+            assert torch.allclose(o_meta, torch.full((1, 4, 3), 2.0))
+        st_meta = b2_plugin.get_diff_graph_stats(ad)["preconditioned_network_forward"]
+        assert st_meta["stale_epoch_rejections"] == 0
+        assert st_meta["captures"] == 1
+
+        # A module that actually reads the opaque metadata key falls back eagerly safely.
+        class _FakeReadsOpaque(_FakeInfAtomDiff):
+            def preconditioned_network_forward(
+                self, noised_atom_coords: torch.Tensor, sigma: Any, network_condition_kwargs: dict[str, Any]
+            ) -> torch.Tensor:
+                _ = network_condition_kwargs["feats"]["record"]
+                return super().preconditioned_network_forward(noised_atom_coords, sigma, network_condition_kwargs)
+
+        ad_opaque = _FakeReadsOpaque().eval()
+        captures_opaque: list[_CpuGraphHandle] = []
+        res_opaque = b2_plugin.patch_atom_diffusion_module(
+            ad_opaque, capture_backend=_make_cpu_backend(captures_opaque, warmup=True)
+        )
+        assert res_opaque.active is True
+        try:
+            with torch.no_grad():
+                o_op = ad_opaque.preconditioned_network_forward(
+                    torch.zeros(1, 4, 3),
+                    1.0,
+                    network_condition_kwargs={
+                        "s_trunk": torch.ones(1, 4, 3),
+                        "feats": {"atom_mask": torch.ones(1, 4), "record": object()},
+                    },
+                )
+            assert torch.allclose(o_op, torch.full((1, 4, 3), 2.0))
+            assert b2_plugin.get_diff_graph_stats(ad_opaque)["preconditioned_network_forward"]["captures"] == 0
+        finally:
+            b2_plugin.unpatch_module(ad_opaque)
+
+        # Reset ad runner stats before inference_mode hoist verification.
+        b2_plugin.unpatch_module(ad)
+        captures.clear()
+        assert b2_plugin.patch_atom_diffusion_module(
+            ad, capture_backend=_make_cpu_backend(captures, warmup=True)
+        ).active is True
 
         # inference_mode with AFM_HOIST_INFERENCE_TENSORS=1 skips copies within fold, re-copies on new fold.
         monkeypatch.setenv("AFM_HOIST_INFERENCE_TENSORS", "1")

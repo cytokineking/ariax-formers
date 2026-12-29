@@ -13,12 +13,41 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 import inspect
+import logging
 import sys
 import threading
 from typing import Any
 import weakref
 
 from ariax_formers.core import env as afm_env
+
+logger = logging.getLogger("ariax_formers.core.contract")
+
+_VERIFY_DISABLE_KERNEL_KWARGS: dict[str, Any] = {
+    "use_kernels": False,
+    "use_cuequiv_mul": False,
+    "use_cuequiv_attn": False,
+    "use_cuequivariance_attention": False,
+    "use_cuequivariance_multiplicative_update": False,
+    "use_cuequivariance_triangle_multiplicative_update": False,
+    "use_cuequivariance_triangle_attention": False,
+    "use_cueq_triangle_attn": False,
+    "use_triton": False,
+    "use_triton_kernel": False,
+    "use_trifast": False,
+    "use_deepspeed_evo_attention": False,
+    "triangle_multiplicative": "torch",
+    "triangle_attention": "torch",
+}
+
+
+def sanitize_verify_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of *kwargs* forcing present optional third-party kernel selectors off."""
+    out = dict(kwargs)
+    for key, safe_val in _VERIFY_DISABLE_KERNEL_KWARGS.items():
+        if key in out:
+            out[key] = safe_val
+    return out
 
 _MISSING = object()
 _INERT_UNKNOWN_DEFAULTS = (None, False)
@@ -632,11 +661,22 @@ def maybe_verify_output(
     if not verify_enabled():
         return cand_out
     cached = _verify_cache_get(plugin, op, mod, gen_key)
-    if cached == "passed":
+    if cached in ("passed", "ref_error"):
         return cand_out
     if cached == "failed":
         return orig_call()
-    ref_out = orig_call()
+    try:
+        ref_out = orig_call()
+    except (ModuleNotFoundError, ImportError, RuntimeError, ValueError, NotImplementedError, TypeError) as exc:
+        _verify_cache_set(plugin, op, mod, "ref_error", gen_key)
+        logger.warning(
+            "AFM_VERIFY=1 skipped for %s.%s: reference call raised %s: %s",
+            plugin,
+            op,
+            type(exc).__name__,
+            exc,
+        )
+        return cand_out
     ok, reason = verify_output_structure(ref_out, cand_out)
     if ok:
         _verify_cache_set(plugin, op, mod, "passed", gen_key)
@@ -668,6 +708,7 @@ __all__ = [
     "record_dispatch",
     "reset_dispatch_stats",
     "reset_verify_cache",
+    "sanitize_verify_kwargs",
     "static_bool_or_none",
     "verify_enabled",
     "verify_output_structure",

@@ -29,6 +29,7 @@ from ariax_formers.core.contract import (
     one_of,
     record_decline,
     record_dispatch,
+    sanitize_verify_kwargs,
 )
 from ariax_formers.core.env import native_trunk_enabled
 from ariax_formers.core.patch_manager import (
@@ -880,6 +881,12 @@ def patch_module(
                 _restore_pending_rng()
                 return _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs)
 
+            def _orig_call_verify() -> Any:
+                _restore_pending_rng()
+                return _invoke_orig_attr(
+                    orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)
+                )
+
             def _decline(op_name: str, reason: str) -> Any:
                 _restore_pending_rng()
                 record_decline("protenix", op_name, reason)
@@ -1001,7 +1008,7 @@ def patch_module(
                         logger.debug("protenix %s native dispatch failed, falling back: %s", op_name, exc)
                         return _decline(op_name, f"dispatch_error:{type(exc).__name__}")
                     cand_out = (None, z_out) if has_s_param else z_out
-                    out = maybe_verify_output("protenix", op_name, self_mod, _orig_call, cand_out)
+                    out = maybe_verify_output("protenix", op_name, self_mod, _orig_call_verify, cand_out)
                     if not is_verify_declined("protenix", op_name, self_mod):
                         record_dispatch("protenix", op_name, "cuda" if z_in.is_cuda else "cpu")
                     return out
@@ -1137,7 +1144,7 @@ def patch_module(
                 except Exception as exc:
                     logger.debug("protenix %s native dispatch failed, falling back: %s", op_name, exc)
                     return _decline(op_name, f"dispatch_error:{type(exc).__name__}")
-                out = maybe_verify_output("protenix", op_name, self_mod, _orig_call, (s_out, z_out))
+                out = maybe_verify_output("protenix", op_name, self_mod, _orig_call_verify, (s_out, z_out))
                 if not is_verify_declined("protenix", op_name, self_mod):
                     record_dispatch("protenix", op_name, "cuda" if z_in.is_cuda else "cpu")
                 return out
@@ -1401,7 +1408,7 @@ def patch_module(
                 logger.debug("protenix %s native dispatch failed, falling back: %s", op_name, exc)
                 return _decline(op_name, f"dispatch_error:{type(exc).__name__}")
             cand_out = z_out if dict_call else (m_out, z_out)
-            out = maybe_verify_output("protenix", op_name, self_mod, _orig_call, cand_out)
+            out = maybe_verify_output("protenix", op_name, self_mod, _orig_call_verify, cand_out)
             if not is_verify_declined("protenix", op_name, self_mod):
                 record_dispatch("protenix", op_name, "cuda" if z_in.is_cuda else "cpu")
             return out

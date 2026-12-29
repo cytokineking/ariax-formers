@@ -25,6 +25,7 @@ import sys
 import threading
 from typing import Any
 
+from ariax_formers.core.contract import record_decline, record_dispatch
 from ariax_formers.core.env import native_trunk_enabled, package_uses_explicit_api
 from ariax_formers.core.patch_manager import (
     PATCH_MANAGER,
@@ -209,6 +210,7 @@ def _make_dist_wrapper(orig_fn: Any) -> Any:
         except Exception:
             use_native = False
         if not use_native:
+            record_decline("sparse_models", "ligandmpnn_dist", "ineligible")
             return orig_fn(self, *args, **kwargs)
 
         nbr_idx, nbr_dist, nbr_mask, _rbf, _uvec = edge_knn_build(
@@ -251,6 +253,7 @@ def _make_dist_wrapper(orig_fn: Any) -> Any:
         zero_row_idx = torch.arange(top_k, device=x.device, dtype=nbr_idx.dtype).view(1, 1, top_k).expand(b_sz, n_res, top_k)
         nbr_dist = torch.where(row_valid, d_filled, zero_d)
         nbr_idx = torch.where(row_valid, idx_filled, zero_row_idx)
+        record_dispatch("sparse_models", "ligandmpnn_dist", x.device.type)
         return nbr_dist, nbr_idx
 
     try:
@@ -298,9 +301,10 @@ def _make_cross_knn_wrapper(orig_fn: Any) -> Any:
         except Exception:
             plan = None
         if plan is None:
+            record_decline("sparse_models", "ligandmpnn_cross_knn", "ineligible")
             return orig_fn(self, *args, **kwargs)
         coords_q, coords_k, mask_q, mask_k, k, num_rbf, rbf_min, rbf_max, eps = plan
-        return edge_knn_build(
+        out = edge_knn_build(
             coords_q,
             coords_k,
             mask_q=mask_q,
@@ -313,6 +317,8 @@ def _make_cross_knn_wrapper(orig_fn: Any) -> Any:
             compute_unit_vec=False,
             eps=eps,
         )
+        record_dispatch("sparse_models", "ligandmpnn_cross_knn", coords_q.device.type)
+        return out
 
     try:
         functools.update_wrapper(_cross_knn_wrapped, orig_fn)
@@ -538,9 +544,13 @@ def _make_mpnn_layer_wrapper(orig_fn: Any, *, is_enc: bool) -> Any:
             plan = _prepare_mpnn_layer(self, is_enc=is_enc, args=args, kwargs=kwargs)
         except Exception:
             plan = None
+        op_name = "mpnn_enc" if is_enc else "mpnn_dec"
         if plan is None:
+            record_decline("sparse_models", op_name, "ineligible")
             return orig_fn(self, *args, **kwargs)
-        return _run_mpnn_layer(self, plan)
+        out = _run_mpnn_layer(self, plan)
+        record_dispatch("sparse_models", op_name, plan["h_V"].device.type)
+        return out
 
     try:
         functools.update_wrapper(_mpnn_wrapped, orig_fn)
@@ -700,8 +710,12 @@ def _make_sparse_attn_wrapper(orig_fn: Any) -> Any:
         except Exception:
             plan = None
         if plan is None:
+            record_decline("sparse_models", "sparse_knn_attn", "ineligible")
             return orig_fn(self, *args, **kwargs)
-        return _run_sparse_attn(self, plan)
+        out = _run_sparse_attn(self, plan)
+        ref_t = plan["q"] if plan["mode"] == "bare" else plan["x"]
+        record_dispatch("sparse_models", "sparse_knn_attn", ref_t.device.type)
+        return out
 
     try:
         functools.update_wrapper(_sparse_attn_wrapped, orig_fn)

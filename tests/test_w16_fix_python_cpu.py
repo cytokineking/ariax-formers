@@ -661,24 +661,43 @@ def test_p1_17_metal_dispatch_converted_module_and_cached_load(
     assert callable(getattr(_mps_dispatch, "dispatch_converted_module", None))
     assert _mps_dispatch.dispatch_converted_module(None, "unsupported_kind", nn.Linear(4, 4), {}) is None
 
-    # mps_build.load_metal_mps_ext(auto_build=False) loads a compatible cached artifact on disk.
+    # mps_build.load_metal_mps_ext(auto_build=False) refuses broad-glob fallback when sources are absent,
+    # and loads a digest + ABI verified cached artifact when sources and manifest match.
     monkeypatch.setenv("AFM_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(mps_build, "metal_source_files", lambda: (_ for _ in ()).throw(FileNotFoundError("no src")))
-    cache_dir = tmp_path / "metal_mps" / f"m{mps_build.AFM_METAL_ABI_VERSION}_deadbeef"
+    assert mps_build._find_cached_metal_mps_ext(str(torch.__version__)) is None
+
+    fake_src = tmp_path / "fake_metal_src"
+    fake_src.mkdir()
+    src_core = fake_src / "afm_metal_core.mm"
+    src_msl = fake_src / "afm_metal_kernels.metal"
+    src_bridge = fake_src / "afm_torch_mps_bridge.mm"
+    for p in (src_core, src_msl, src_bridge):
+        p.write_text("// stub\n", encoding="utf-8")
+    files_map = {"core_mm": src_core, "kernels_metal": src_msl, "torch_mps_mm": src_bridge}
+    monkeypatch.setattr(mps_build, "metal_source_files", lambda: files_map)
+    import platform as _plat
+
+    shader_mode = "metallib" if mps_build.probe_metal_toolchain().get("aot_metallib_supported") else "source"
+    digest = mps_build._compute_build_digest(files_map, str(torch.__version__), shader_mode)
+    cache_dir = tmp_path / "metal_mps" / f"m{mps_build.AFM_METAL_ABI_VERSION}_{digest}"
     cache_dir.mkdir(parents=True)
     fake_ext_so = cache_dir / mps_build._TORCH_EXT_NAME
     fake_core = cache_dir / mps_build._CORE_DYLIB_NAME
     fake_ext_so.write_bytes(b"fake")
     fake_core.write_bytes(b"fake")
-    import platform as _plat
 
     (cache_dir / mps_build._MANIFEST_NAME).write_text(
         json.dumps(
             {
                 "abi_version": mps_build.AFM_METAL_ABI_VERSION,
+                "digest": digest,
+                "shader_mode": shader_mode,
                 "torch_version": str(torch.__version__),
                 "machine": _plat.machine(),
                 "sys_platform": sys.platform,
+                "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
+                "os_release": _plat.release(),
             }
         ),
         encoding="utf-8",

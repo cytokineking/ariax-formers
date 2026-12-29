@@ -179,8 +179,12 @@ class TorchWeightSlabCache:
         self._max_per_module = max(1, int(max_entries_per_module))
         self.hits = 0
         self.misses = 0
+        self.packs = 0
+        self.frozen_local_hits = 0
         self.invalidations = 0
+        self.invalidation_reasons: dict[str, int] = {}
         self.evictions = 0
+        self._generation = 0
         self._alive_refs: set[int] = set()
 
     def _register_hooks_locked(self, module: nn.Module) -> None:
@@ -210,7 +214,7 @@ class TorchWeightSlabCache:
                 if m is not None:
                     _bump_module_weight_epoch(m)
                 if c is not None and m is not None:
-                    c.invalidate(m)
+                    c.invalidate(m, reason="load_state_dict")
 
             handle = register_post(_on_load_state_dict)
             if handle is not None:
@@ -304,10 +308,14 @@ class TorchWeightSlabCache:
         bypass_cache = has_inf and not allow_inf
         if not bypass_cache:
             with self._lock:
+                pub_gen = self._generation
                 bucket = self._store.get(module)
                 if bucket is not None and key in bucket:
                     self.hits += 1
                     return bucket[key]
+        else:
+            with self._lock:
+                pub_gen = self._generation
 
         if is_in_graph_capture():
             raise RuntimeError(
@@ -356,7 +364,8 @@ class TorchWeightSlabCache:
 
         with self._lock:
             self.misses += 1
-            if not bypass_cache:
+            self.packs += 1
+            if not bypass_cache and self._generation == pub_gen:
                 self._register_hooks_locked(module)
                 bucket = self._store.get(module)
                 if bucket is None:
@@ -373,24 +382,45 @@ class TorchWeightSlabCache:
         with self._lock:
             self._register_hooks_locked(module)
 
-    def invalidate(self, module: nn.Module) -> int:
+    def record_frozen_local_hit(self) -> None:
+        """Record a module-local frozen slab cache hit."""
+        with self._lock:
+            self.frozen_local_hits += 1
+
+    def _record_invalidation_reason_locked(self, reason: str, count: int) -> None:
+        if count <= 0:
+            return
+        r = str(reason or "manual")
+        self.invalidation_reasons[r] = self.invalidation_reasons.get(r, 0) + count
+
+    def invalidate(self, module: nn.Module, *, reason: str = "manual") -> int:
         """Explicitly drop all cached packed slabs associated with *module*."""
         with self._lock:
+            self._generation += 1
             bucket = self._store.pop(module, None)
             if not bucket:
                 return 0
             count = len(bucket)
             self.invalidations += count
+            self._record_invalidation_reason_locked(reason, count)
             return count
 
-    def evict_module(self, module: nn.Module, *, remove_hook: bool = False) -> int:
+    def evict_module(
+        self,
+        module: nn.Module,
+        *,
+        remove_hook: bool = False,
+        reason: str = "evict_module",
+    ) -> int:
         """Invalidate cached slabs for *module* and optionally detach its state-dict hook."""
         with self._lock:
+            self._generation += 1
             count = 0
             bucket = self._store.pop(module, None)
             if bucket:
                 count = len(bucket)
                 self.invalidations += count
+                self._record_invalidation_reason_locked(reason, count)
             if remove_hook:
                 handle = self._hook_handles.pop(module, None)
                 if handle is not None:
@@ -411,9 +441,13 @@ class TorchWeightSlabCache:
 
     def clear(self) -> None:
         with self._lock:
+            self._generation += 1
+            dropped = sum(len(b) for b in self._store.values())
             self._store.clear()
+            if dropped:
+                self._record_invalidation_reason_locked("clear", dropped)
 
-    def stats(self) -> dict[str, int]:
+    def stats(self) -> dict[str, Any]:
         with self._lock:
             live_entries = sum(len(b) for b in self._store.values())
             inf_entries = sum(
@@ -425,7 +459,10 @@ class TorchWeightSlabCache:
                 "inference_entries": inf_entries,
                 "hits": self.hits,
                 "misses": self.misses,
+                "packs": self.packs,
+                "frozen_local_hits": self.frozen_local_hits,
                 "invalidations": self.invalidations,
+                "invalidation_reasons": dict(self.invalidation_reasons),
                 "evictions": self.evictions,
             }
 
@@ -474,8 +511,12 @@ class TorchTensorDictCache:
         self._max_per_module = max(1, int(max_entries_per_module))
         self.hits = 0
         self.misses = 0
+        self.packs = 0
+        self.frozen_local_hits = 0
         self.invalidations = 0
+        self.invalidation_reasons: dict[str, int] = {}
         self.evictions = 0
+        self._generation = 0
         self._alive_refs: set[int] = set()
 
     def _register_hooks_locked(self, module: nn.Module) -> None:
@@ -505,7 +546,7 @@ class TorchTensorDictCache:
                 if m is not None:
                     _bump_module_weight_epoch(m)
                 if c is not None and m is not None:
-                    c.invalidate(m)
+                    c.invalidate(m, reason="load_state_dict")
 
             handle = register_post(_on_load_state_dict)
             if handle is not None:

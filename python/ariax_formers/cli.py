@@ -468,8 +468,10 @@ def main_accel(argv: Sequence[str] | None = None) -> int:
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
 
+    base_env = dict(os.environ)
     try:
         env = build_accel_env(
+            base_env,
             targets=ns.targets,
             backend=ns.backend,
             precision=ns.precision,
@@ -486,9 +488,9 @@ def main_accel(argv: Sequence[str] | None = None) -> int:
             "AFM_AUTO_PATCH": env["AFM_AUTO_PATCH"],
             "AFM_AUTO_PATCH_STRICT": env.get("AFM_AUTO_PATCH_STRICT", "0"),
         }
-        for key in ("AFM_BACKEND", "AFM_PRECISION", "AFM_VERBOSE", "AFM_VERIFY"):
-            if key in env:
-                payload[key] = env[key]
+        for key, val in sorted(env.items()):
+            if base_env.get(key) != val:
+                payload[key] = val
         print(json.dumps(payload, indent=2))
         return 0
 
@@ -613,7 +615,11 @@ _cmd_disable = _cmd_deactivate
 
 def _cmd_doctor(ns: argparse.Namespace) -> int:
     probe = afm_backends.probe_accelerators()
-    tools = afm_backends.discover_tools(str(probe["active_backend"]))
+    cuda_acc = next((a for a in probe["accelerators"] if a.get("kind") == "cuda"), None)
+    tools = afm_backends.discover_tools(
+        str(probe["active_backend"]),
+        cuda_arch=cuda_acc.get("arch") if isinstance(cuda_acc, dict) else None,
+    )
     autoload = _autoloader_status(site_packages=ns.site_packages)
     report: dict[str, object] = {
         "version": afm.__version__,
@@ -663,7 +669,12 @@ def _cmd_doctor(ns: argparse.Namespace) -> int:
     print("")
     print("Accelerators:")
     for acc in probe["accelerators"]:
-        mark = "OK  " if acc["available"] else "----"
+        if acc["available"]:
+            mark = "OK  "
+        elif acc.get("eligible"):
+            mark = "WARN"
+        else:
+            mark = "----"
         extra = f" — {acc['details']}" if acc.get("details") else ""
         print(f"  [{mark}] {acc['kind']:<5} {acc['name']}{extra}")
     print("")
@@ -707,6 +718,23 @@ def _cmd_prebuild(ns: argparse.Namespace) -> int:
         target = req
 
     if target in ("metal", "tpu"):
+        import platform
+
+        if (
+            target == "metal"
+            and sys.platform == "darwin"
+            and platform.machine().lower() in ("arm64", "aarch64")
+            and afm_backends._safe_find_spec("torch")
+        ):
+            try:
+                from ariax_formers.metal import mps_build
+
+                res = mps_build.build_metal_mps_backend(force_rebuild=bool(ns.force))
+                print(f"ariax-formers prebuild [metal_mps]: ready ({res.build_dir})")
+                return 0
+            except Exception as exc:
+                print(f"ariax-formers prebuild [metal_mps] failed: {exc}", file=sys.stderr)
+                return 0 if req == "auto" else 1
         mod_name = f"ariax_formers.{target}.backend"
         factory_name = f"get_{target}_af2_backend"
         try:
@@ -866,7 +894,9 @@ _METAL_MPS_OWNED_NAMES: frozenset[str] = frozenset(
     {
         "ariax_formers.metallib",
         "afm_metal_kernels.metal",
+        "afm_metal_kernels.air",
         "build_manifest.json",
+        ".build.lock",
     }
 )
 
@@ -895,9 +925,9 @@ def _kernel_cache_stats() -> dict[str, object]:
             files = 0
             nbytes = 0
             for p in entry.rglob("*"):
-                if p.is_file() and _is_owned_kernel_cache_file(name, p):
+                if (p.is_symlink() or p.is_file()) and _is_owned_kernel_cache_file(name, p):
                     try:
-                        nbytes += int(p.stat().st_size)
+                        nbytes += 0 if p.is_symlink() else int(p.lstat().st_size)
                         files += 1
                     except OSError:
                         pass
@@ -923,12 +953,20 @@ def _clear_kernel_cache() -> dict[str, int]:
         if not entry.is_dir():
             continue
         for p in list(entry.rglob("*")):
-            if not p.is_file() or not _is_owned_kernel_cache_file(name, p):
+            if not (p.is_symlink() or p.is_file()) or not _is_owned_kernel_cache_file(name, p):
                 continue
             try:
-                freed_bytes += int(p.stat().st_size)
+                is_link = p.is_symlink()
+                if not is_link:
+                    freed_bytes += int(p.lstat().st_size)
                 p.unlink()
                 removed_files += 1
+            except OSError:
+                pass
+        for sub in sorted((d for d in entry.rglob("*") if d.is_dir()), key=lambda d: len(d.parts), reverse=True):
+            try:
+                if not any(sub.iterdir()):
+                    sub.rmdir()
             except OSError:
                 pass
     return {"removed_files": removed_files, "freed_bytes": freed_bytes}

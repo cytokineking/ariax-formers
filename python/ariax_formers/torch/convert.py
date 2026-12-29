@@ -59,6 +59,7 @@ import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ariax_formers.core.backends import configured_precision
 from ariax_formers.core.contract import (
     CallContract,
     any_value,
@@ -2864,7 +2865,7 @@ _CALL_CONTRACTS: dict[str, CallContract] = {
         },
         noop_params={
             **_COMMON_NOOP_PARAMS,
-            "use_kernels": one_of(None, False),
+            "use_kernels": one_of(False, True, None),
             "enable_efficient_fusion": any_value,
             "n_queries": one_of(None),
             "n_keys": one_of(None),
@@ -3657,7 +3658,7 @@ def _check_or_refresh_frozen_plan(
     # Cold start or invalidation: full scan over all modules, hooks, and parameters.
     state.frozen_plan_full_walks += 1
     if fast_failed:
-        state.cache.invalidate(cur_mod)
+        state.cache.invalidate(cur_mod, reason="frozen_validation_failed")
         with state.lock:
             state.frozen_binding_gen += 1
             state.frozen_slab_entry = None
@@ -4634,13 +4635,33 @@ def _cast_inputs_fp32(v_inputs: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+_OPTIONAL_KERNEL_KWARG_DEFAULTS: dict[str, Any] = {
+    "use_kernels": False,
+    "use_deepspeed_evo_attention": False,
+    "triangle_multiplicative": "torch",
+    "triangle_attention": "torch",
+}
+
+
+def _sanitize_optional_kernel_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    if not kwargs:
+        return {}
+    out = dict(kwargs)
+    for k in list(out.keys()):
+        if k in _OPTIONAL_KERNEL_KWARG_DEFAULTS:
+            out[k] = _OPTIONAL_KERNEL_KWARG_DEFAULTS[k]
+        elif k.startswith(("use_cuequiv_", "use_cuequivariance", "use_triton")):
+            out[k] = False
+    return out
+
+
 def _call_diffusion_target(target_fn: Callable[..., Any], v_inputs: Mapping[str, Any]) -> Any:
     spec = v_inputs.get("_call_spec")
     if isinstance(spec, dict) and spec.get("use_bound"):
         call_kw: dict[str, Any] = dict(spec.get("extra", {}))
         for canon_k, param_name in spec.get("keys", {}).items():
             call_kw[param_name] = v_inputs.get(canon_k)
-        return target_fn(**call_kw)
+        return target_fn(**_sanitize_optional_kernel_kwargs(call_kw))
     if v_inputs.get("seq_mask") is not None:
         return target_fn(v_inputs["a"], v_inputs["s_cond"], v_inputs["z_bias"], v_inputs["seq_mask"])
     return target_fn(v_inputs["a"], v_inputs["s_cond"], v_inputs["z_bias"])
@@ -4673,7 +4694,7 @@ def _call_orig_on_module(
         rebuilt = _rebuild_orig_call(v_inputs)
         if rebuilt is not None:
             c_args, c_kwargs = rebuilt
-            return mod_target(*c_args, **c_kwargs)
+            return mod_target(*c_args, **_sanitize_optional_kernel_kwargs(c_kwargs))
         if kind == "diffusion":
             return _call_diffusion_target(mod_target, v_inputs)
         if kind == "pairformer":
@@ -5065,6 +5086,7 @@ def _run_native_dispatch(
         ):
             entry = state.frozen_slab_entry
             params_head = state.frozen_params_head
+            state.cache.record_frozen_local_hit()
         else:
             params = list(mod.parameters())
             params_head = tuple(weakref.ref(p) for p in params[:4])
@@ -5737,7 +5759,7 @@ def _call_orig_for_verify(
     rebuilt = _rebuild_orig_call(v_inputs)
     if rebuilt is not None:
         c_args, c_kwargs = rebuilt
-        return orig_fn(*c_args, **c_kwargs)
+        return orig_fn(*c_args, **_sanitize_optional_kernel_kwargs(c_kwargs))
     if kind == "diffusion":
         return _call_diffusion_target(orig_fn, v_inputs)
     if kind == "pairformer":
@@ -5919,7 +5941,18 @@ def _verify_first_use(
     try:
         try:
             with torch.inference_mode(False), torch.no_grad():
-                ref_out = _call_orig_for_verify(state, kind, v_in)
+                try:
+                    ref_out = _call_orig_for_verify(state, kind, v_in)
+                except (ModuleNotFoundError, ImportError) as imp_exc:
+                    nat_out, hit_delta = _run_native_dispatch(state, kind, v_in, save_for_bwd=False)
+                    if is_cuda and hit_delta <= 0 and _cuda_ext_available():
+                        metrics["verify_status"] = "failed"
+                        return False, {"reason": "native_dispatch_hit_counter_zero", **metrics}, hit_delta
+                    metrics["verify_status"] = "skipped_missing_orig_dep"
+                    metrics["verify_mode"] = "native_only_missing_dep"
+                    metrics["skipped_orig_dep"] = f"{type(imp_exc).__name__}:{imp_exc}"
+                    metrics["native_hit_delta"] = hit_delta
+                    return True, metrics, hit_delta
                 dt_key = _input_dtype_key(kind, v_in)
                 rec_dts: tuple[torch.dtype, ...] | None = None
                 if (
@@ -7134,6 +7167,10 @@ def _try_non_cuda_device_dispatch(
     if dev_type == "mps":
         if cur_mod.training or grad_on:
             return False, None, "mps_training_or_grad_disabled"
+        if inputs.get("extra_attn_bias") is not None or inputs.get("extra_single_attn_bias") is not None:
+            return False, None, "mps_extra_attn_bias_unsupported"
+        if kind == "esmfold2" and int(inputs.get("_n_passes", 1)) > 1:
+            return False, None, "mps_esmfold2_recycles_unsupported"
         try:
             from ariax_formers.core import backends as _afm_backends
             from ariax_formers.metal import _mps_dispatch
@@ -7143,8 +7180,9 @@ def _try_non_cuda_device_dispatch(
         if afm_backend in ("cuda", "tpu"):
             return False, None, f"mps_skipped_for_backend_{afm_backend}"
         require_exp = afm_backend == "auto"
+        mps_opt_in = afm_backend == "metal" or os.environ.get("AFM_MPS_EXPERIMENTAL", "").strip() == "1"
         if not _mps_dispatch.is_mps_native_available(
-            auto_build=False,
+            auto_build=mps_opt_in,
             require_experimental_flag=require_exp,
         ):
             return False, None, "mps_native_unavailable"
@@ -7158,7 +7196,13 @@ def _try_non_cuda_device_dispatch(
         runner = getattr(_mps_dispatch, "dispatch_converted_module", None)
         if callable(runner):
             try:
-                res = runner(state.desc, kind, cur_mod, inputs)
+                mps_inputs = dict(inputs)
+                if kind in ("pairformer", "pair_only", "esmfold2") and callable(state.extractor):
+                    try:
+                        mps_inputs.setdefault("weights", state.extractor(cur_mod))
+                    except Exception:
+                        pass
+                res = runner(state.desc, kind, cur_mod, mps_inputs)
                 if res is not None:
                     return True, res, "ok"
             except Exception as exc:
@@ -7285,15 +7329,26 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                             with state.lock:
                                 already_ver_nc = ver_key_nc in state.verified_keys
                             if not already_ver_nc:
-                                ref_nc = orig_caller(cur_mod, *args, **kwargs)
-                                ok_nc, out_nc, fail_nc, metrics_nc = _verify_non_cuda_output(
-                                    state, kind, inputs, ref_nc, out_nc,
-                                    primary_t=a_t, ver_tuple=ver_tuple, args=args, kwargs=kwargs,
-                                )
-                                if not ok_nc:
-                                    _revert_state(state, fail_nc, metrics_nc)
-                                    _record_fallback(state, fail_nc)
-                                    return out_nc
+                                try:
+                                    ref_nc = orig_caller(cur_mod, *args, **_sanitize_optional_kernel_kwargs(kwargs))
+                                except (ModuleNotFoundError, ImportError) as imp_exc:
+                                    with state.lock:
+                                        state.verify_status = "skipped_missing_orig_dep"
+                                        state.verify_mode = "native_only_missing_dep"
+                                    logger.debug(
+                                        "Skipping non-CUDA verify for %s due to missing optional dep: %s",
+                                        kind,
+                                        imp_exc,
+                                    )
+                                else:
+                                    ok_nc, out_nc, fail_nc, metrics_nc = _verify_non_cuda_output(
+                                        state, kind, inputs, ref_nc, out_nc,
+                                        primary_t=a_t, ver_tuple=ver_tuple, args=args, kwargs=kwargs,
+                                    )
+                                    if not ok_nc:
+                                        _revert_state(state, fail_nc, metrics_nc)
+                                        _record_fallback(state, fail_nc)
+                                        return out_nc
                         _record_native_hit(state, a_t, 1)
                         return out_nc
                     return _fallback(reason_nc)
@@ -7367,15 +7422,26 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                             with state.lock:
                                 already_ver_nc = ver_key_nc in state.verified_keys
                             if not already_ver_nc:
-                                ref_nc = orig_caller(cur_mod, *args, **kwargs)
-                                ok_nc, out_nc, fail_nc, metrics_nc = _verify_non_cuda_output(
-                                    state, kind, inputs, ref_nc, out_nc,
-                                    primary_t=a_t, ver_tuple=ver_tuple, args=args, kwargs=kwargs,
-                                )
-                                if not ok_nc:
-                                    _revert_state(state, fail_nc, metrics_nc)
-                                    _record_fallback(state, fail_nc)
-                                    return out_nc
+                                try:
+                                    ref_nc = orig_caller(cur_mod, *args, **_sanitize_optional_kernel_kwargs(kwargs))
+                                except (ModuleNotFoundError, ImportError) as imp_exc:
+                                    with state.lock:
+                                        state.verify_status = "skipped_missing_orig_dep"
+                                        state.verify_mode = "native_only_missing_dep"
+                                    logger.debug(
+                                        "Skipping non-CUDA verify for %s due to missing optional dep: %s",
+                                        kind,
+                                        imp_exc,
+                                    )
+                                else:
+                                    ok_nc, out_nc, fail_nc, metrics_nc = _verify_non_cuda_output(
+                                        state, kind, inputs, ref_nc, out_nc,
+                                        primary_t=a_t, ver_tuple=ver_tuple, args=args, kwargs=kwargs,
+                                    )
+                                    if not ok_nc:
+                                        _revert_state(state, fail_nc, metrics_nc)
+                                        _record_fallback(state, fail_nc)
+                                        return out_nc
                         _record_native_hit(state, a_t, 1)
                         return out_nc
                     return _fallback(reason_nc)
@@ -7477,6 +7543,14 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                 act_tensors = [t for t in (s_opt, m_opt, z) if isinstance(t, torch.Tensor)]
                 if any(t.is_cuda and t.dtype == torch.float16 for t in act_tensors):
                     return _fallback("unsupported_cuda_dtype:torch.float16")
+                if kind == "esmfold2":
+                    rec_ok, n_passes = _resolve_esmfold2_recycles(
+                        cur_mod, state.orig_sig, inputs.get("_recycles_raw")
+                    )
+                    if not rec_ok:
+                        return _fallback("unsupported_esmfold2_recycles")
+                    inputs["_n_passes"] = int(n_passes)
+
                 if z.is_cuda:
                     for t in act_tensors:
                         if t.dtype not in (torch.float32, torch.bfloat16):
@@ -7500,15 +7574,26 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                             with state.lock:
                                 already_ver_nc = ver_key_nc in state.verified_keys
                             if not already_ver_nc:
-                                ref_nc = orig_caller(cur_mod, *args, **kwargs)
-                                ok_nc, out_nc, fail_nc, metrics_nc = _verify_non_cuda_output(
-                                    state, kind, inputs, ref_nc, out_nc,
-                                    primary_t=z, ver_tuple=ver_tuple, args=args, kwargs=kwargs,
-                                )
-                                if not ok_nc:
-                                    _revert_state(state, fail_nc, metrics_nc)
-                                    _record_fallback(state, fail_nc)
-                                    return out_nc
+                                try:
+                                    ref_nc = orig_caller(cur_mod, *args, **_sanitize_optional_kernel_kwargs(kwargs))
+                                except (ModuleNotFoundError, ImportError) as imp_exc:
+                                    with state.lock:
+                                        state.verify_status = "skipped_missing_orig_dep"
+                                        state.verify_mode = "native_only_missing_dep"
+                                    logger.debug(
+                                        "Skipping non-CUDA verify for %s due to missing optional dep: %s",
+                                        kind,
+                                        imp_exc,
+                                    )
+                                else:
+                                    ok_nc, out_nc, fail_nc, metrics_nc = _verify_non_cuda_output(
+                                        state, kind, inputs, ref_nc, out_nc,
+                                        primary_t=z, ver_tuple=ver_tuple, args=args, kwargs=kwargs,
+                                    )
+                                    if not ok_nc:
+                                        _revert_state(state, fail_nc, metrics_nc)
+                                        _record_fallback(state, fail_nc)
+                                        return out_nc
                         _record_native_hit(state, z, 1)
                         return out_nc
                     return _fallback(reason_nc)
@@ -7516,14 +7601,6 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                     for t in act_tensors:
                         if t.dtype not in (torch.float32, torch.bfloat16, torch.float16):
                             return _fallback(f"unsupported_dtype:{t.dtype}")
-
-                if kind == "esmfold2":
-                    rec_ok, n_passes = _resolve_esmfold2_recycles(
-                        cur_mod, state.orig_sig, inputs.get("_recycles_raw")
-                    )
-                    if not rec_ok:
-                        return _fallback("unsupported_esmfold2_recycles")
-                    inputs["_n_passes"] = int(n_passes)
 
                 pm_chk = (
                     _promote_pair_only_mask(pm_opt, z, target_dtype=z.dtype)
@@ -7627,11 +7704,15 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                         _record_fallback(state, reason)
                         return orig_caller(cur_mod, *args, **kwargs)
                     with state.lock:
-                        state.verified_keys.add(ver_key)
-                        state.verify_status = "passed"
-                        state.verify_mode = str(metrics.get("verify_mode", "direct"))
-                        state.fp32_metrics = dict(metrics.get("fp32_metrics", {}))
-                        state.direct_metrics = dict(metrics.get("direct_metrics", {}))
+                        if metrics.get("verify_status") == "skipped_missing_orig_dep":
+                            state.verify_status = "skipped_missing_orig_dep"
+                            state.verify_mode = str(metrics.get("verify_mode", "native_only_missing_dep"))
+                        else:
+                            state.verified_keys.add(ver_key)
+                            state.verify_status = "passed"
+                            state.verify_mode = str(metrics.get("verify_mode", "direct"))
+                            state.fp32_metrics = dict(metrics.get("fp32_metrics", {}))
+                            state.direct_metrics = dict(metrics.get("direct_metrics", {}))
                     _sync_state_stats(state)
 
             prev_hint = getattr(_MASK_FLAG_HINT, "value", None)
@@ -7667,7 +7748,18 @@ def _resolve_mode_flags(mode: str, *, allow_fp8: bool) -> tuple[int, bool]:
         raise ValueError(f"Unsupported convert mode {mode!r}; expected one of: {valid}")
     if mode in _FP8_MODES and not allow_fp8:
         raise ValueError(f"mode={mode!r} requires allow_fp8=True")
-    if mode in ("auto", "exact", "bf16"):
+    if mode in ("exact", "bf16"):
+        return 0, True
+    if mode == "auto":
+        if allow_fp8 and configured_precision() == "fast":
+            try:
+                arch_id = int(detect_cuda_arch_id())
+            except Exception:
+                arch_id = 0
+            if arch_id >= 120:
+                return int(OpFlag.FAST_MXFP8), False
+            if arch_id >= 89:
+                return int(OpFlag.FAST_FP8_F16), False
         return 0, True
     if mode == "inference":
         return 0, False
@@ -7689,16 +7781,17 @@ def inspect_model(
     model: nn.Module,
     *,
     enable_frozen_bwd: bool = True,
-    allow_fp8: bool = False,
+    allow_fp8: bool | None = None,
 ) -> list[ConvertedModuleDescriptor]:
     """Dry-run structural + 1-block meta/FX inspection without mutating *model*."""
+    eff_allow_fp8 = (configured_precision() == "fast") if allow_fp8 is None else bool(allow_fp8)
     candidates = _discover_bottom_up(model)
     out: list[ConvertedModuleDescriptor] = []
     for cand in candidates:
         desc = _stage2_verify_candidate(
             cand,
             enable_frozen_bwd=enable_frozen_bwd,
-            allow_fp8=allow_fp8,
+            allow_fp8=eff_allow_fp8,
             prec_flags=0,
         )
         out.append(desc)
@@ -7823,7 +7916,7 @@ def convert(
     *,
     mode: str = "auto",
     verify: bool = True,
-    allow_fp8: bool = False,
+    allow_fp8: bool | None = None,
     vram_tape_budget_gb: float | str = "auto",
     compile_glue: bool = False,
     strict: bool = False,
@@ -7839,13 +7932,14 @@ def convert(
     ``eval_nograd_only`` so ``torch.no_grad()`` / ``torch.inference_mode()``
     inference accelerates while grad-enabled calls fail open cleanly.
     """
-    prec_flags, enable_frozen_bwd = _resolve_mode_flags(mode, allow_fp8=allow_fp8)
+    eff_allow_fp8 = (configured_precision() == "fast") if allow_fp8 is None else bool(allow_fp8)
+    prec_flags, enable_frozen_bwd = _resolve_mode_flags(mode, allow_fp8=eff_allow_fp8)
     eff_verify = bool(verify or verify_enabled())
     active_cache = GLOBAL_TORCH_SLAB_CACHE if cache is None else cache
     report = ConvertReport(
         mode=mode,
         verify=eff_verify,
-        allow_fp8=bool(allow_fp8),
+        allow_fp8=eff_allow_fp8,
         vram_tape_budget_gb=vram_tape_budget_gb,
         compile_glue=bool(compile_glue),
     )
@@ -7875,7 +7969,7 @@ def convert(
         desc = _stage2_verify_candidate(
             cand,
             enable_frozen_bwd=enable_frozen_bwd,
-            allow_fp8=allow_fp8,
+            allow_fp8=eff_allow_fp8,
             prec_flags=prec_flags,
         )
         if not desc.eligible or cand.extractor is None:

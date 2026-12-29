@@ -228,6 +228,7 @@ def build_metal_mps_backend(
                 [tc["metallib"], str(air_path), "-o", str(metallib_out)],
                 "xcrun metallib link",
             )
+            air_path.unlink(missing_ok=True)
 
         warn_flags = ["-Wall", "-Wextra"]
         if werror:
@@ -304,6 +305,8 @@ def build_metal_mps_backend(
             "digest": digest,
             "shader_mode": shader_mode,
             "torch_version": torch_ver,
+            "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
+            "os_release": platform.release(),
             "core_dylib": str(core_dylib),
             "torch_ext": str(torch_ext) if build_torch_ext else None,
             "metallib": str(metallib_out) if metallib_out is not None else None,
@@ -328,23 +331,21 @@ def build_metal_mps_backend(
 
 
 def _find_cached_metal_mps_ext(torch_version: str) -> Path | None:
-    """Locate a compatible prebuilt ``libariax_formers_torch_mps.so`` in cache."""
+    """Locate a digest-verified prebuilt ``libariax_formers_torch_mps.so`` in cache."""
     base = Path(afm_env.cache_root()) / "metal_mps"
     if not base.is_dir():
         return None
-    candidates: list[Path] = []
     try:
         files = metal_source_files()
-        tc = probe_metal_toolchain()
-        modes = ("metallib", "source") if tc["aot_metallib_supported"] else ("source", "metallib")
-        for sm in modes:
-            digest = _compute_build_digest(files, torch_version, sm)
-            candidates.append(base / f"m{AFM_METAL_ABI_VERSION}_{digest}")
     except FileNotFoundError:
-        pass
-    if not candidates:
-        candidates.extend(sorted(base.glob(f"m{AFM_METAL_ABI_VERSION}_*")))
-    for bdir in candidates:
+        return None
+    tc = probe_metal_toolchain()
+    modes = ("metallib", "source") if tc["aot_metallib_supported"] else ("source", "metallib")
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    os_rel = platform.release()
+    for sm in modes:
+        expected_digest = _compute_build_digest(files, torch_version, sm)
+        bdir = base / f"m{AFM_METAL_ABI_VERSION}_{expected_digest}"
         manifest_path = bdir / _MANIFEST_NAME
         torch_ext = bdir / _TORCH_EXT_NAME
         core_dylib = bdir / _CORE_DYLIB_NAME
@@ -356,9 +357,13 @@ def _find_cached_metal_mps_ext(torch_version: str) -> Path | None:
             continue
         if (
             int(manifest.get("abi_version", -1)) == AFM_METAL_ABI_VERSION
+            and str(manifest.get("digest", "")) == expected_digest
+            and str(manifest.get("shader_mode", "")) == sm
             and str(manifest.get("torch_version", "")) == str(torch_version)
             and str(manifest.get("machine", "")) == platform.machine()
             and str(manifest.get("sys_platform", "")) == sys.platform
+            and str(manifest.get("python_version", "")) == py_ver
+            and str(manifest.get("os_release", "")) == os_rel
         ):
             return torch_ext
     return None

@@ -145,13 +145,23 @@ def reset_build_failure_cache() -> None:
         _FATAL_BUILD_WARNED.clear()
 
 
-def _classify_fatal_build_error(exc: BaseException) -> tuple[str, str] | None:
-    low = str(exc).lower()
+def _classify_fatal_build_error(
+    exc: BaseException,
+    *,
+    stderr_text: str | None = None,
+) -> tuple[str, str] | None:
+    if stderr_text is not None:
+        raw = str(stderr_text)
+    elif hasattr(exc, "afm_stderr"):
+        raw = str(getattr(exc, "afm_stderr") or "")
+    else:
+        raw = str(exc)
+    low = raw.lower()
     if "nvcc not found" in low:
         return (
             "missing_nvcc",
             "NVIDIA CUDA compiler `nvcc` was not found on PATH or in CUDA_HOME. "
-            "Install the NVIDIA CUDA Toolkit (`nvcc`) or run `conda install -c nvidia cuda-nvcc`.",
+            "Install the NVIDIA CUDA Toolkit (`nvcc`) or run `conda install -c conda-forge 'cuda-nvcc>=12.8'`.",
         )
     if "python.h" in low and ("no such file" in low or "missing" in low):
         return (
@@ -159,7 +169,19 @@ def _classify_fatal_build_error(exc: BaseException) -> tuple[str, str] | None:
             "Python development headers (`Python.h`) are missing. "
             "Install them (e.g. `apt install python3-dev` or `conda install python`) to build the PyTorch bridge.",
         )
-    if "csrc" in low and ("not found" in low or "no such file" in low or "cannot locate" in low or "missing" in low):
+    if (
+        "crt/host_defines.h" in low
+        or "cuda_runtime.h" in low
+        or "cuda_bf16.h" in low
+        or "cublas_v2.h" in low
+    ) and ("no such file" in low or "not found" in low or "fatal error" in low):
+        return (
+            "missing_cuda_headers",
+            "CUDA development headers (e.g. `crt/host_defines.h` / `cuda_runtime.h`) were not found. "
+            "Install them via `conda install -c conda-forge 'cuda-nvcc>=12.8' cuda-cudart-dev libcublas-dev` "
+            "or point `CUDA_HOME` at a full CUDA Toolkit.",
+        )
+    if "bundled _csrc sources not found" in low or find_csrc_root() is None:
         return (
             "missing_csrc",
             "Bundled C++/CUDA sources (`_csrc`) are not available in this installation. "
@@ -1052,6 +1074,86 @@ def _cpp_ext_library_paths(cpp_extension: Any, device_type: str) -> list[str]:
         return [str(p) for p in cpp_extension.library_paths()]
 
 
+_CUDA_TARGET_SUBDIRS: tuple[str, ...] = (
+    "x86_64-linux",
+    "sbsa-linux",
+    "aarch64-linux",
+)
+
+
+def _is_stubs_lib_dir(path: str | Path) -> bool:
+    parts = [p.lower() for p in Path(path).parts]
+    return "stubs" in parts
+
+
+def _candidate_cuda_roots() -> list[Path]:
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: str | Path | None) -> None:
+        if not p:
+            return
+        cand = Path(p)
+        key = str(cand)
+        if key not in seen and cand.is_dir():
+            seen.add(key)
+            roots.append(cand)
+
+    for env_key in ("CUDA_HOME", "CUDA_PATH"):
+        _add(os.environ.get(env_key))
+    nvcc_bin = shutil.which("nvcc")
+    if nvcc_bin:
+        _add(Path(nvcc_bin).resolve().parent.parent)
+    _add(os.environ.get("CONDA_PREFIX"))
+    _add(sys.prefix)
+    try:
+        from torch.utils import cpp_extension
+
+        _add(getattr(cpp_extension, "CUDA_HOME", None))
+    except Exception:
+        pass
+    _add("/usr/local/cuda")
+    return roots
+
+
+def _resolve_cuda_include_dirs(*, include_torch_cpp_ext: bool = True) -> list[str]:
+    """Discover toolkit, conda ``targets/*/include``, and ``nvidia/*/include`` headers."""
+    incs: list[str] = []
+    seen: set[str] = set()
+
+    def _add_inc(p: str | Path | None) -> None:
+        if not p:
+            return
+        s = str(p)
+        if s and s not in seen and os.path.isdir(s):
+            seen.add(s)
+            incs.append(s)
+
+    if include_torch_cpp_ext:
+        try:
+            from torch.utils import cpp_extension
+
+            for inc in _cpp_ext_include_paths(cpp_extension, "cuda"):
+                _add_inc(inc)
+        except Exception:
+            pass
+
+    for root in _candidate_cuda_roots():
+        _add_inc(root / "include")
+        for sub in _CUDA_TARGET_SUBDIRS:
+            _add_inc(root / "targets" / sub / "include")
+
+    try:
+        import nvidia  # type: ignore[import-not-found]
+
+        for root in getattr(nvidia, "__path__", ()):
+            for p in sorted(Path(root).glob("*/include")):
+                _add_inc(p)
+    except Exception:
+        pass
+    return incs
+
+
 def _torch_lib_dirs(*, has_cuda: bool = False) -> list[str]:
     """Return deduplicated PyTorch shared-library directories for ELF linking/rpath."""
     import torch
@@ -1061,16 +1163,22 @@ def _torch_lib_dirs(*, has_cuda: bool = False) -> list[str]:
         from torch.utils import cpp_extension
 
         for s in _cpp_ext_library_paths(cpp_extension, "cpu"):
-            if s and s not in dirs:
+            if s and not _is_stubs_lib_dir(s) and s not in dirs:
                 dirs.append(s)
         if has_cuda:
             for s in _cpp_ext_library_paths(cpp_extension, "cuda"):
-                if s and s not in dirs:
+                if s and not _is_stubs_lib_dir(s) and s not in dirs:
                     dirs.append(s)
+            for root in _candidate_cuda_roots():
+                for rel in ("lib64", "lib", *(f"targets/{t}/lib" for t in _CUDA_TARGET_SUBDIRS)):
+                    cand = root / rel
+                    s = str(cand)
+                    if cand.is_dir() and not _is_stubs_lib_dir(cand) and s not in dirs:
+                        dirs.append(s)
     except Exception:
         pass
     fallback = str(Path(torch.__file__).resolve().parent / "lib")
-    if fallback not in dirs:
+    if fallback not in dirs and not _is_stubs_lib_dir(fallback):
         dirs.append(fallback)
     return dirs
 
@@ -1152,15 +1260,36 @@ def _torch_compile_flags(*, has_cuda: bool, module_name: str) -> list[str]:
 
 
 def _ensure_colocated_core(core_so: Path, dest_dir: Path) -> Path:
-    """Ensure ``core_so`` is reachable via ``$ORIGIN`` by symlinking into ``dest_dir``."""
+    """Ensure ``core_so`` is reachable via ``$ORIGIN`` by atomically symlinking into ``dest_dir``."""
+    target = core_so.resolve()
     if core_so.parent.resolve() == dest_dir.resolve():
         return core_so
+    dest_dir.mkdir(parents=True, exist_ok=True)
     link = dest_dir / core_so.name
-    if link.exists() or link.is_symlink():
-        if link.resolve() == core_so.resolve():
+    if link.is_symlink():
+        try:
+            if link.resolve() == target:
+                return link
+        except OSError:
+            pass
+    elif link.exists():
+        if link.resolve() == target:
             return link
-        link.unlink()
-    link.symlink_to(core_so.resolve())
+        raise RuntimeError(
+            f"Refusing to overwrite regular file {link} with symlink to {target}"
+        )
+    tmp_link = dest_dir / f".{core_so.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        if tmp_link.is_symlink():
+            tmp_link.unlink()
+        tmp_link.symlink_to(target)
+        os.replace(tmp_link, link)
+    finally:
+        if tmp_link.is_symlink():
+            try:
+                tmp_link.unlink()
+            except OSError:
+                pass
     return link
 
 
@@ -1191,12 +1320,14 @@ def _torch_ext_build_spec(
         has_cuda=bool(has_cuda),
         version_script=version_script,
     )
+    cuda_incs = _resolve_cuda_include_dirs() if has_cuda else []
+    digest_cflags = [*cflags, *(f"-isystem{p}" for p in cuda_incs)]
     digest = torch_ext_source_digest(
         arch_tag=norm_arch,
         core_digest=core_digest,
         host_cxx_tag=cxx_tag,
         torch_abi_tag=torch_abi_tag,
-        compile_flags=cflags,
+        compile_flags=digest_cflags,
         link_flags=lflags,
     )
     out_path = out_dir / torch_ext_filename(norm_arch, short_ver, digest)
@@ -1207,6 +1338,7 @@ def _torch_ext_build_spec(
         "torch_abi_tag": torch_abi_tag,
         "core_digest": core_digest,
         "cflags": cflags,
+        "cuda_incs": cuda_incs,
         "out_dir": out_dir,
         "digest": digest,
         "out_path": out_path,
@@ -1282,19 +1414,24 @@ def build_torch_ext(
     out_dir = spec["out_dir"]
     out_path = spec["out_path"]
     if out_path.is_file() and not force:
-        if not torch_ext_manifest_path(out_path).is_file():
-            write_torch_ext_manifest(
-                out_path,
-                arch_tag=arch_tag,
-                full_digest=spec["digest"],
-                core_digest=spec["core_digest"],
-                short_torch_ver=spec["short_ver"],
-                torch_abi_tag=spec["torch_abi_tag"],
-            )
+        with _destination_lock(out_path):
+            if core_path is not None:
+                _ensure_colocated_core(core_path, out_dir)
+            if not torch_ext_manifest_path(out_path).is_file():
+                write_torch_ext_manifest(
+                    out_path,
+                    arch_tag=arch_tag,
+                    full_digest=spec["digest"],
+                    core_digest=spec["core_digest"],
+                    short_torch_ver=spec["short_ver"],
+                    torch_abi_tag=spec["torch_abi_tag"],
+                )
         return out_path
 
     with _destination_lock(out_path):
         if out_path.is_file() and not force:
+            if core_path is not None:
+                _ensure_colocated_core(core_path, out_dir)
             if not torch_ext_manifest_path(out_path).is_file():
                 write_torch_ext_manifest(
                     out_path,
@@ -1313,18 +1450,7 @@ def build_torch_ext(
             *_torch_include_flags(),
         ]
         if has_cuda:
-            from torch.utils import cpp_extension
-
-            cuda_incs: list[str] = _cpp_ext_include_paths(cpp_extension, "cuda")
-            try:
-                import nvidia  # type: ignore[import-not-found]
-
-                for root in getattr(nvidia, "__path__", ()):
-                    for p in sorted(Path(root).glob("*/include")):
-                        if p.is_dir():
-                            cuda_incs.append(str(p))
-            except Exception:
-                pass
+            cuda_incs: list[str] = list(spec.get("cuda_incs") or _resolve_cuda_include_dirs())
             seen_incs = {inc_flags[i + 1] for i in range(len(inc_flags) - 1) if inc_flags[i] == "-isystem"}
             for flag in cuda_incs:
                 if flag and os.path.isdir(flag) and flag not in seen_incs:
@@ -1342,7 +1468,8 @@ def build_torch_ext(
                     f"PyTorch bridge compile failed ({' '.join(compile_cmd)}):\n"
                     f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
                 )
-                info = _classify_fatal_build_error(err)
+                setattr(err, "afm_stderr", proc.stderr)
+                info = _classify_fatal_build_error(err, stderr_text=proc.stderr)
                 if info is not None:
                     _record_fatal_build_failure(arch_tag, info[0], info[1])
                 raise err
@@ -1416,8 +1543,6 @@ def load_torch_ext(
     target_arch = norm_arch or (f"cpu-{platform.machine()}" if allow_cpu_stub else detect_cuda_arch_tag())
     if not env_ext and target_arch is None:
         return None
-    if not env_ext and allow_build and _has_fatal_build_failure(target_arch):
-        return None
     cache_key = env_ext or f"{target_arch}:{core_so_path or 'auto'}:{int(allow_cpu_stub)}"
 
     with _LOAD_LOCK:
@@ -1449,16 +1574,21 @@ def load_torch_ext(
                     if pkg_ext is not None and pkg_ext.name != _PACKAGED_TORCH_EXT_STABLE_ABI3_NAME:
                         ext_path = pkg_ext
                 else:
-                    try:
-                        core_path = find_core_library(target_arch, auto_build=allow_build)
-                    except Exception as exc:
-                        info = _classify_fatal_build_error(exc)
-                        if info is not None and allow_build:
-                            _record_fatal_build_failure(target_arch, info[0], info[1])
-                            return None
-                        raise
+                    # Check prebuilt/cached core libraries before honoring fatal build cache.
+                    core_path = find_core_library(target_arch, auto_build=False)
                     if core_path is None:
-                        return None
+                        if not allow_build or _has_fatal_build_failure(target_arch):
+                            return None
+                        try:
+                            core_path = find_core_library(target_arch, auto_build=True)
+                        except Exception as exc:
+                            info = _classify_fatal_build_error(exc)
+                            if info is not None:
+                                _record_fatal_build_failure(target_arch, info[0], info[1])
+                                return None
+                            raise
+                        if core_path is None:
+                            return None
         if ext_path is None:
             out_dir = torch_cache_dir("torch_ext")
             short_ver, torch_abi_tag = get_torch_abi_tag()
@@ -1477,6 +1607,8 @@ def load_torch_ext(
             if manifest_ext is not None:
                 ext_path = manifest_ext
             else:
+                if allow_build and _has_fatal_build_failure(target_arch):
+                    return None
                 try:
                     spec = _torch_ext_build_spec(
                         arch_tag=target_arch,
@@ -1501,7 +1633,12 @@ def load_torch_ext(
                 expected_ext: Path = spec["out_path"]
                 if expected_ext.is_file():
                     ext_path = expected_ext
+                    if core_path is not None:
+                        with _destination_lock(expected_ext):
+                            _ensure_colocated_core(core_path, out_dir)
                 elif allow_build:
+                    if _has_fatal_build_failure(target_arch):
+                        return None
                     try:
                         ext_path = build_torch_ext(
                             arch_tag=target_arch,

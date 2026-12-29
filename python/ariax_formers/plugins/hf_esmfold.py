@@ -39,6 +39,7 @@ from ariax_formers.core.contract import (
     bind_strict,
     is_verify_declined,
     maybe_verify_output,
+    one_of,
     record_decline,
     record_dispatch,
 )
@@ -128,6 +129,7 @@ _MAX_TRUNK_GRAPHS_PER_MOD = 4
 _TRUNK_GRAPH_CACHES: weakref.WeakKeyDictionary[Any, OrderedDict[tuple[Any, ...], dict[str, Any]]] = (
     weakref.WeakKeyDictionary()
 )
+_TRUNK_GRAPH_LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = weakref.WeakKeyDictionary()
 _ESM2_VRAM_BUDGET_CACHE: dict[str, int] = {}
 _ESM2_CACHE_LOCK = threading.RLock()
 _ACTIVE_PAIR_STACK = threading.local()
@@ -919,6 +921,10 @@ def patch_module(
                 if graph_cache is None:
                     graph_cache = OrderedDict()
                     _TRUNK_GRAPH_CACHES[self] = graph_cache
+                runner_lock = _TRUNK_GRAPH_LOCKS.get(self)
+                if runner_lock is None:
+                    runner_lock = threading.RLock()
+                    _TRUNK_GRAPH_LOCKS[self] = runner_lock
 
             if (
                 not enable_cudagraph
@@ -952,116 +958,106 @@ def patch_module(
                     gen_key=weight_gen,
                 )
 
-            with _ESM2_CACHE_LOCK:
-                cached = graph_cache.get(key)
-                if cached is not None and ("graph" in cached or cached.get("graph_failed")):
-                    graph_cache.move_to_end(key)
-            if cached is not None and cached.get("graph_failed"):
-                cand_out = _run_static_recycle_step(self, seq_feats, pair_feats, true_aa, residx, mask, pass_recycles)
-                return maybe_verify_output(
-                    "hf_esmfold",
-                    "trunk",
-                    self,
-                    lambda: _call_orig_unbound_or_attr(orig_attr, self, args, kwargs),
-                    cand_out,
-                    gen_key=weight_gen,
-                )
-            if cached is not None and "graph" in cached:
-                cached["seq_feats"].copy_(seq_feats)
-                cached["pair_feats"].copy_(pair_feats)
-                if cached["true_aa"] is not None:
-                    if true_aa is not None:
-                        cached["true_aa"].copy_(true_aa)
-                    else:
-                        cached["true_aa"].zero_()
-                if cached["residx"] is not None:
-                    if residx is not None:
-                        cached["residx"].copy_(residx)
-                    else:
-                        cached["residx"].copy_(build_residx_zero_item(None, b, seq_len, seq_feats.device))
-                if cached["mask"] is not None:
-                    if mask is not None:
-                        cached["mask"].copy_(mask)
-                    else:
-                        cached["mask"].fill_(1)
-                cached["graph"].replay()
-                _stat_inc("graph_hits")
-                return _clone_output_tree(cached["out"])
+            with runner_lock:
+                with _ESM2_CACHE_LOCK:
+                    cached = graph_cache.get(key)
+                    if cached is not None and ("graph" in cached or cached.get("graph_failed")):
+                        graph_cache.move_to_end(key)
+                if cached is not None and cached.get("graph_failed"):
+                    failed_verify_cand = _run_static_recycle_step(self, seq_feats, pair_feats, true_aa, residx, mask, pass_recycles)
+                    cached_mode = "failed"
+                elif cached is not None and "graph" in cached:
+                    cached["seq_feats"].copy_(seq_feats)
+                    cached["pair_feats"].copy_(pair_feats)
+                    if cached["true_aa"] is not None:
+                        if true_aa is not None:
+                            cached["true_aa"].copy_(true_aa)
+                        else:
+                            cached["true_aa"].zero_()
+                    if cached["residx"] is not None:
+                        if residx is not None:
+                            cached["residx"].copy_(residx)
+                        else:
+                            cached["residx"].copy_(build_residx_zero_item(None, b, seq_len, seq_feats.device))
+                    if cached["mask"] is not None:
+                        if mask is not None:
+                            cached["mask"].copy_(mask)
+                        else:
+                            cached["mask"].fill_(1)
+                    cached["graph"].replay()
+                    _stat_inc("graph_hits")
+                    return _clone_output_tree(cached["out"])
+                else:
+                    cached_mode = "miss"
+                    failed_verify_cand = None
 
-            warmup_out: Any = None
-            side_stream: Any = None
-            cur_stream: Any = None
-            try:
-                s_buf = seq_feats.detach().clone().contiguous()
-                p_buf = pair_feats.detach().clone().contiguous()
-                aa_buf = true_aa.detach().clone().contiguous() if isinstance(true_aa, torch.Tensor) else None
-                r_buf = build_residx_zero_item(residx, b, seq_len, seq_feats.device).clone().contiguous()
-                m_buf = (
-                    mask.detach().clone().contiguous()
-                    if isinstance(mask, torch.Tensor)
-                    else torch.ones((b, seq_len), device=seq_feats.device, dtype=seq_feats.dtype)
-                )
-                cur_stream = torch.cuda.current_stream(seq_feats.device)
-                side_stream = torch.cuda.Stream(device=seq_feats.device)
-                side_stream.wait_stream(cur_stream)
-                with torch.cuda.stream(side_stream):
-                    warmup_out = _run_static_recycle_step(self, s_buf, p_buf, aa_buf, r_buf, m_buf, pass_recycles)
-                cur_stream.wait_stream(side_stream)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=side_stream):
-                    out_buf = _run_static_recycle_step(self, s_buf, p_buf, aa_buf, r_buf, m_buf, pass_recycles)
-                cur_stream.wait_stream(side_stream)
-                graph.replay()
-                with _ESM2_CACHE_LOCK:
-                    graph_cache[key] = {
-                        "graph": graph,
-                        "stream": side_stream,
-                        "seq_feats": s_buf,
-                        "pair_feats": p_buf,
-                        "true_aa": aa_buf,
-                        "residx": r_buf,
-                        "mask": m_buf,
-                        "out": out_buf,
-                    }
-                    graph_cache.move_to_end(key)
-                    while len(graph_cache) > _MAX_TRUNK_GRAPHS_PER_MOD:
-                        graph_cache.popitem(last=False)
-                _stat_inc("graph_captures")
-                cand_out = _clone_output_tree(out_buf)
-                return maybe_verify_output(
-                    "hf_esmfold",
-                    "trunk",
-                    self,
-                    lambda: _call_orig_unbound_or_attr(orig_attr, self, args, kwargs),
-                    cand_out,
-                    gen_key=weight_gen,
-                )
-            except Exception:
-                # Negative-cache this shape key so capture is never retried, and reuse
-                # warmup_out directly instead of running all 48*N blocks a second time!
-                if cur_stream is not None and side_stream is not None:
+                if cached_mode == "miss":
+                    warmup_out: Any = None
+                    side_stream: Any = None
+                    cur_stream: Any = None
                     try:
+                        s_buf = seq_feats.detach().clone().contiguous()
+                        p_buf = pair_feats.detach().clone().contiguous()
+                        aa_buf = true_aa.detach().clone().contiguous() if isinstance(true_aa, torch.Tensor) else None
+                        r_buf = build_residx_zero_item(residx, b, seq_len, seq_feats.device).clone().contiguous()
+                        m_buf = (
+                            mask.detach().clone().contiguous()
+                            if isinstance(mask, torch.Tensor)
+                            else torch.ones((b, seq_len), device=seq_feats.device, dtype=seq_feats.dtype)
+                        )
+                        cur_stream = torch.cuda.current_stream(seq_feats.device)
+                        side_stream = torch.cuda.Stream(device=seq_feats.device)
+                        side_stream.wait_stream(cur_stream)
+                        with torch.cuda.stream(side_stream):
+                            warmup_out = _run_static_recycle_step(self, s_buf, p_buf, aa_buf, r_buf, m_buf, pass_recycles)
                         cur_stream.wait_stream(side_stream)
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph, stream=side_stream):
+                            out_buf = _run_static_recycle_step(self, s_buf, p_buf, aa_buf, r_buf, m_buf, pass_recycles)
+                        cur_stream.wait_stream(side_stream)
+                        graph.replay()
+                        with _ESM2_CACHE_LOCK:
+                            graph_cache[key] = {
+                                "graph": graph,
+                                "stream": side_stream,
+                                "seq_feats": s_buf,
+                                "pair_feats": p_buf,
+                                "true_aa": aa_buf,
+                                "residx": r_buf,
+                                "mask": m_buf,
+                                "out": out_buf,
+                            }
+                            graph_cache.move_to_end(key)
+                            while len(graph_cache) > _MAX_TRUNK_GRAPHS_PER_MOD:
+                                graph_cache.popitem(last=False)
+                        _stat_inc("graph_captures")
+                        failed_verify_cand = _clone_output_tree(out_buf)
                     except Exception:
-                        pass
-                with _ESM2_CACHE_LOCK:
-                    graph_cache[key] = {"graph_failed": True}
-                    graph_cache.move_to_end(key)
-                    while len(graph_cache) > _MAX_TRUNK_GRAPHS_PER_MOD:
-                        graph_cache.popitem(last=False)
-                cand_out = (
-                    warmup_out
-                    if warmup_out is not None
-                    else _run_static_recycle_step(self, seq_feats, pair_feats, true_aa, residx, mask, pass_recycles)
-                )
-                return maybe_verify_output(
-                    "hf_esmfold",
-                    "trunk",
-                    self,
-                    lambda: _call_orig_unbound_or_attr(orig_attr, self, args, kwargs),
-                    cand_out,
-                    gen_key=weight_gen,
-                )
+                        # Negative-cache this shape key so capture is never retried, and reuse
+                        # warmup_out directly instead of running all 48*N blocks a second time!
+                        if cur_stream is not None and side_stream is not None:
+                            try:
+                                cur_stream.wait_stream(side_stream)
+                            except Exception:
+                                pass
+                        with _ESM2_CACHE_LOCK:
+                            graph_cache[key] = {"graph_failed": True}
+                            graph_cache.move_to_end(key)
+                            while len(graph_cache) > _MAX_TRUNK_GRAPHS_PER_MOD:
+                                graph_cache.popitem(last=False)
+                        failed_verify_cand = (
+                            warmup_out
+                            if warmup_out is not None
+                            else _run_static_recycle_step(self, seq_feats, pair_feats, true_aa, residx, mask, pass_recycles)
+                        )
+            return maybe_verify_output(
+                "hf_esmfold",
+                "trunk",
+                self,
+                lambda: _call_orig_unbound_or_attr(orig_attr, self, args, kwargs),
+                failed_verify_cand,
+                gen_key=weight_gen,
+            )
 
         return _wrapped_trunk_fwd
 
@@ -2330,6 +2326,14 @@ def accelerate_hf_esm2(
                 "output_attentions": ("output_attentions",),
                 "output_hidden_states": ("output_hidden_states",),
                 "return_dict": ("return_dict",),
+            },
+            noop_params={
+                "position_embeddings": None,
+                "cache_position": None,
+                "is_causal": one_of(None, False),
+                "num_items_in_batch": None,
+                "output_router_logits": one_of(None, False),
+                "tie_last_hidden_states": one_of(None, True),
             },
             allow_unknown_kwargs=False,
         )

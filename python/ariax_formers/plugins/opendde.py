@@ -149,6 +149,8 @@ def _partition_opendde_call(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     torch_mod: Any,
+    *,
+    opaque_out: dict[str, frozenset[Any]] | None = None,
 ) -> tuple[
     tuple[Any, ...],
     dict[str, Any],
@@ -218,6 +220,19 @@ def _partition_opendde_call(
                 if name in pos_only_names:
                     pos_order.append((name, True))
             continue
+        if opaque_out is not None and isinstance(val, dict) and name == "input_feature_dict":
+            from ariax_formers.plugins.boltz2 import _split_mixed_mapping_for_graph
+
+            sub_semi, sub_static, sub_op = _split_mixed_mapping_for_graph(val, torch_mod)
+            if sub_op:
+                opaque_out[name] = sub_op
+                if sub_semi:
+                    semi_kw[f"__mixed_semi__{name}"] = sub_semi
+                static_kw[f"__mixed_static__{name}"] = sub_static
+                static_kw[f"__mixed_opaque__{name}"] = tuple(sorted(str(x) for x in sub_op))
+                if name in pos_only_names:
+                    pos_order.append((name, True))
+                continue
         if _contains_tensor(val, torch_mod):
             semi_kw[name] = val
         else:
@@ -231,8 +246,18 @@ def _build_opendde_call(
     d_args: tuple[Any, ...],
     all_kw: Mapping[str, Any],
     pos_order: list[tuple[str, bool]],
+    *,
+    opaque_map: Mapping[str, frozenset[Any]] | None = None,
+    read_log: list[Any] | None = None,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    call_kw = dict(all_kw)
+    if opaque_map:
+        from ariax_formers.plugins.boltz2 import _reconstruct_mixed_kwargs
+
+        call_kw = _reconstruct_mixed_kwargs(
+            all_kw, opaque_map, read_log if read_log is not None else []
+        )
+    else:
+        call_kw = dict(all_kw)
     if not pos_order:
         return d_args, call_kw
     call_args: list[Any] = []
@@ -307,28 +332,44 @@ def _install_opendde_graph_forward(
                     with _enter_opendde_hoist_scope(self_mod, target, args, kwargs):
                         return target(*args, **kwargs)
                 return target(*args, **kwargs)
-            part = _partition_opendde_call(target, self_mod, args, kwargs, _torch)
+            opaque_map: dict[str, frozenset[Any]] = {}
+            part = _partition_opendde_call(
+                target, self_mod, args, kwargs, _torch, opaque_out=opaque_map
+            )
             if part is None:
                 with _enter_opendde_hoist_scope(self_mod, target, args, kwargs):
                     return target(*args, **kwargs)
             dyn_args, dyn_kw, semi_kw, static_kw, pos_order = part
+            read_log: list[Any] = []
 
             def _opendde_step(*d_args: Any, **all_kw: Any) -> Any:
-                call_args, call_kw = _build_opendde_call(d_args, all_kw, pos_order)
+                call_args, call_kw = _build_opendde_call(
+                    d_args, all_kw, pos_order, opaque_map=opaque_map, read_log=read_log
+                )
                 with _enter_opendde_hoist_scope(self_mod, target, call_args, call_kw):
                     return target(*call_args, **call_kw)
 
-            return runner.run_step(
-                _opendde_step,
-                dyn_args,
-                dynamic_kwargs=dyn_kw,
-                semi_static_kwargs=semi_kw,
-                static_kwargs=static_kw,
-                epoch_key=_opendde_diffusion_epoch(self_mod),
-                clone_output=True,
-                allow_inference_semi_static=hoist_inference_tensors_enabled(),
-                weight_module=self_mod,
-            )
+            from ariax_formers.plugins.boltz2 import _OpaqueMetadataRead
+
+            try:
+                step_out = runner.run_step(
+                    _opendde_step,
+                    dyn_args,
+                    dynamic_kwargs=dyn_kw,
+                    semi_static_kwargs=semi_kw,
+                    static_kwargs=static_kw,
+                    epoch_key=_opendde_diffusion_epoch(self_mod),
+                    clone_output=True,
+                    allow_inference_semi_static=hoist_inference_tensors_enabled(),
+                    weight_module=self_mod,
+                )
+            except _OpaqueMetadataRead:
+                with _enter_opendde_hoist_scope(self_mod, target, args, kwargs):
+                    return target(*args, **kwargs)
+            if read_log:
+                with _enter_opendde_hoist_scope(self_mod, target, args, kwargs):
+                    return target(*args, **kwargs)
+            return step_out
 
         try:
             functools.update_wrapper(_graph_forward, target)

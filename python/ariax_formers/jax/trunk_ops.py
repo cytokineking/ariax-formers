@@ -1520,6 +1520,25 @@ def _external_physical_budget(lib: ctypes.CDLL, dev_ord: int) -> tuple[int, int,
     return phys_total, phys_free, mapped_main, mapped_extra
 
 
+def _jax_in_use_bytes(dev_ord: int) -> int:
+    try:
+        dev = _gpu_device_for_ordinal(dev_ord) or _target_cuda_device()
+        if dev is None:
+            return 0
+        return max(0, int((dev.memory_stats() or {}).get("bytes_in_use") or 0))
+    except Exception:
+        return 0
+
+
+def _ext_slot_vmm_flags(lib: ctypes.CDLL, dev_ord: int) -> tuple[bool, bool]:
+    """Return ``(main_is_vmm, extra_is_vmm)``; unmapped slots default to ``True``."""
+    m_info = _ext_tape_query_raw(lib, dev_ord, _EXT_TAPE_SLOT_MAIN)
+    e_info = _ext_tape_query_raw(lib, dev_ord, _EXT_TAPE_SLOT_EXTRA)
+    main_vmm = True if (m_info is None or int(m_info["mapped_bytes"]) == 0) else bool(m_info["used_vmm"])
+    extra_vmm = True if (e_info is None or int(e_info["mapped_bytes"]) == 0) else bool(e_info["used_vmm"])
+    return main_vmm, extra_vmm
+
+
 def _ext_incremental_bytes_fit(
     *,
     phys_free: int,
@@ -1528,15 +1547,32 @@ def _ext_incremental_bytes_fit(
     req_main: int,
     req_extra: int,
     non_tape_overhead: int,
+    main_is_vmm: bool = True,
+    extra_is_vmm: bool = True,
 ) -> bool:
-    """Charge only unshrinkable retained capacity plus incremental growth against live phys_free."""
-    grow_main = max(0, int(req_main) - int(mapped_main))
-    grow_extra = max(0, int(req_extra) - int(mapped_extra))
+    """Charge incremental VMM growth (or full replacement peak for growing non-VMM slots)."""
+    m_map = int(mapped_main)
+    e_map = int(mapped_extra)
+    m_req = int(req_main)
+    e_req = int(req_extra)
+    if m_req <= m_map:
+        charge_main = 0
+    elif main_is_vmm or m_map == 0:
+        charge_main = m_req - m_map
+    else:
+        # Non-VMM fallback allocates the full replacement buffer before freeing the old one.
+        charge_main = m_req
+    if e_req <= e_map:
+        charge_extra = 0
+    elif extra_is_vmm or e_map == 0:
+        charge_extra = e_req - e_map
+    else:
+        charge_extra = e_req
     round_slack = (
-        (_EXT_TAPE_VMM_ROUND_SLACK if grow_main > 0 else 0)
-        + (_EXT_TAPE_VMM_ROUND_SLACK if grow_extra > 0 else 0)
+        (_EXT_TAPE_VMM_ROUND_SLACK if (main_is_vmm and m_req > m_map) else 0)
+        + (_EXT_TAPE_VMM_ROUND_SLACK if (extra_is_vmm and e_req > e_map) else 0)
     )
-    return (grow_main + grow_extra + round_slack + int(non_tape_overhead)) <= int(phys_free)
+    return (charge_main + charge_extra + round_slack + int(non_tape_overhead)) <= int(phys_free)
 
 
 def _ext_non_tape_overhead_bytes(
@@ -1550,17 +1586,36 @@ def _ext_non_tape_overhead_bytes(
     extra_scratch_bytes: int,
     extra_harness_bytes: int,
     jax_in_use_bytes: int = 0,
+    mapped_main_bytes: int = 0,
+    mapped_extra_bytes: int = 0,
 ) -> int:
-    """Estimate peak physical non-tape HBM3 bytes needed alongside Main+Extra tapes."""
-    _ = extra_tape_bytes, num_blocks, n_msa, jax_in_use_bytes
+    """Estimate peak physical non-tape HBM3 bytes needed alongside Main+Extra tapes.
+
+    When a VMM tape slot is already mapped (warm trajectory reuse), driver
+    ``phys_free`` already excludes the initialized CUDA context and any already-
+    resident JAX weight storage, so neither is double-charged against ``phys_free``.
+    Genuine future safety margin, heads/carry allocations, peak scratch, harness,
+    and explicit reserve overrides are always preserved.
+    """
+    _ = extra_tape_bytes, num_blocks, n_msa
     pair_bytes = int(L) * int(L) * 128 * 2
     override = _external_tape_reserve_override_bytes()
     if override is not None:
         peak_sc = max(int(plan.peak_scratch_bytes) + int(extra_harness_bytes), int(extra_scratch_bytes))
         return override + peak_sc
-    ctx_and_safety = max(int(2.5 * (1 << 30)), int(phys_total * 0.04))
+    has_resident_slot = int(mapped_main_bytes) > 0 or int(mapped_extra_bytes) > 0
+    if has_resident_slot:
+        ctx_and_safety = max(1 << 30, int(phys_total * 0.03))
+    else:
+        ctx_and_safety = max(int(2.5 * (1 << 30)), int(phys_total * 0.04))
     heads_tmpl_sm = max(1 << 30, 36 * pair_bytes)
-    weights_and_rec0 = int(plan.raw_plan.weight_slab_bytes) + int(plan.raw_plan.rec0_carry_bytes)
+    weight_bytes = int(plan.raw_plan.weight_slab_bytes)
+    rec0_bytes = int(plan.raw_plan.rec0_carry_bytes)
+    if has_resident_slot and int(jax_in_use_bytes) > 0:
+        unallocated_weights = max(0, weight_bytes - min(weight_bytes, int(jax_in_use_bytes)))
+    else:
+        unallocated_weights = weight_bytes
+    weights_and_rec0 = unallocated_weights + rec0_bytes
     peak_sc = max(int(plan.peak_scratch_bytes) + int(extra_harness_bytes), int(extra_scratch_bytes))
     return ctx_and_safety + heads_tmpl_sm + weights_and_rec0 + peak_sc
 
@@ -1583,6 +1638,9 @@ def _plan_external_main_for_budget(
     phys_free_bytes: int | None = None,
     mapped_main_bytes: int = 0,
     mapped_extra_bytes: int = 0,
+    jax_in_use_bytes: int = 0,
+    main_is_vmm: bool = True,
+    extra_is_vmm: bool = True,
     fp8_tape_mode_override: int | None = None,
 ) -> trunk_build.TapePlanResult | None:
     """Binary-search highest fitting Evoformer tape tier against real free HBM3."""
@@ -1626,6 +1684,9 @@ def _plan_external_main_for_budget(
             phys_total=phys_total, L=L, num_blocks=num_blocks, n_msa=n_msa, plan=p,
             extra_tape_bytes=0, extra_scratch_bytes=extra_scratch_bytes,
             extra_harness_bytes=main_harness_bytes,
+            jax_in_use_bytes=jax_in_use_bytes,
+            mapped_main_bytes=mapped_main_bytes,
+            mapped_extra_bytes=mapped_extra_bytes,
         )
         return _ext_incremental_bytes_fit(
             phys_free=eff_phys_free,
@@ -1634,6 +1695,8 @@ def _plan_external_main_for_budget(
             req_main=int(p.total_tape_bytes),
             req_extra=int(extra_tape_bytes),
             non_tape_overhead=non_tape_ov,
+            main_is_vmm=main_is_vmm,
+            extra_is_vmm=extra_is_vmm,
         )
 
     def _try_mixed(low_tier: int, low_mask: int, high_tier: int, high_mask: int) -> trunk_build.TapePlanResult | None:
@@ -1915,6 +1978,8 @@ def _plan_joint_main_and_extra(
         return None
     phys_total, phys_free, mapped_main, mapped_extra = bud
     reclaimable = phys_free + mapped_main + mapped_extra
+    jax_in_use = _jax_in_use_bytes(dev_ord)
+    main_is_vmm, extra_is_vmm = _ext_slot_vmm_flags(lib, dev_ord)
     main_harness = int(lib.tc2_trunk_extra_scratch_bytes(int(L), int(n_msa), 1))
     graded_on = _extra_graded_enabled()
     valid_forced = (1, 2, 3, 4) if graded_on else (1, 4)
@@ -1940,6 +2005,9 @@ def _plan_joint_main_and_extra(
             phys_free_bytes=phys_free,
             mapped_main_bytes=mapped_main,
             mapped_extra_bytes=mapped_extra,
+            jax_in_use_bytes=jax_in_use,
+            main_is_vmm=main_is_vmm,
+            extra_is_vmm=extra_is_vmm,
             fp8_tape_mode_override=fp8_tape_mode_override,
         )
         if mp is None:
@@ -3104,31 +3172,41 @@ def trunk_evoformer_stack(
             if joint is not None:
                 ex_p_sel, ext_p = joint
                 ext_fp8 = int(getattr(ext_p, "fp8_tape_mode", 0))
-                bfc_fp8 = int(getattr(plan, "fp8_tape_mode", 0))
-                if ext_fp8 == bfc_fp8:
-                    ext_wins = int(ext_p.total_tape_bytes) >= int(plan.total_tape_bytes)
+                # Never compare external reuse against a JAX plan relying on hypothetical reclamation.
+                has_mapped_main = _same_process_ext_mapped_bytes(dev_ord, (_EXT_TAPE_SLOT_MAIN,)) > 0
+                jax_cmp = (
+                    _plan_jax_main(False)
+                    if (has_mapped_main or plan.status != trunk_build.TC2_OK or not plan.fits_budget)
+                    else plan
+                )
+                jax_cmp_feasible = jax_cmp.status == trunk_build.TC2_OK and bool(jax_cmp.fits_budget)
+                bfc_fp8 = int(getattr(jax_cmp, "fp8_tape_mode", 0))
+                if not jax_cmp_feasible:
+                    ext_wins = True
+                elif ext_fp8 == bfc_fp8:
+                    ext_wins = int(ext_p.total_tape_bytes) >= int(jax_cmp.total_tape_bytes)
                 elif hybb_auto_gate and ext_fp8 == 0 and bfc_fp8 == 1 and _main_t1_blocks(ext_p) == 0:
                     # Under HybB+ AUTO, external BF16 already achieved 0 T1 blocks (so
                     # _plan_joint_main_and_extra_auto intentionally kept BF16 over HybB+);
                     # never fall back to slower BFC HybB+ merely because BFC needed T1 relief.
                     ext_wins = True
                 else:
-                    ext_wins = _main_tier_score(ext_p) >= _main_tier_score(plan)
+                    ext_wins = _main_tier_score(ext_p) >= _main_tier_score(jax_cmp)
                 if ext_wins:
                     ext_candidate_plan = ext_p
                     _set_ext_tape_last_plan({
                         "used": True, "reason": "auto_ext_ok", "L": l_dim,
                         "extra_preset": int(ex_p_sel),
                         "ext_tape_gib": round(int(ext_p.total_tape_bytes) / (1 << 30), 3),
-                        "jax_tape_gib": round(int(plan.total_tape_bytes) / (1 << 30), 3),
+                        "jax_tape_gib": round(int(jax_cmp.total_tape_bytes) / (1 << 30), 3),
                         "ext_t1_blocks": _main_t1_blocks(ext_p),
-                        "jax_t1_blocks": _main_t1_blocks(plan),
+                        "jax_t1_blocks": _main_t1_blocks(jax_cmp),
                     })
                 else:
                     _set_ext_tape_last_plan({
                         "used": False, "reason": "jax_plan_larger_or_preallocated", "L": l_dim,
                         "ext_tape_gib": round(int(ext_p.total_tape_bytes) / (1 << 30), 3),
-                        "jax_tape_gib": round(int(plan.total_tape_bytes) / (1 << 30), 3),
+                        "jax_tape_gib": round(int(jax_cmp.total_tape_bytes) / (1 << 30), 3),
                     })
             else:
                 _set_ext_tape_last_plan({"used": False, "reason": "phys_budget_unavailable_or_preallocated", "L": l_dim})
@@ -3136,14 +3214,18 @@ def trunk_evoformer_stack(
         bud = _external_physical_budget(lib, dev_ord)
         if bud is not None:
             phys_total, phys_free, mapped_main, mapped_extra = bud
+            jax_in_use = _jax_in_use_bytes(dev_ord)
+            main_is_vmm, extra_is_vmm = _ext_slot_vmm_flags(lib, dev_ord)
             main_harness = int(lib.tc2_trunk_extra_scratch_bytes(l_dim, n_msa, 1))
             non_tape_ov = _ext_non_tape_overhead_bytes(
                 phys_total=phys_total, L=l_dim, num_blocks=int(num_blocks), n_msa=n_msa,
                 plan=plan, extra_tape_bytes=0, extra_scratch_bytes=0, extra_harness_bytes=main_harness,
+                jax_in_use_bytes=jax_in_use, mapped_main_bytes=mapped_main, mapped_extra_bytes=mapped_extra,
             )
             if _ext_incremental_bytes_fit(
                 phys_free=phys_free, mapped_main=mapped_main, mapped_extra=mapped_extra,
                 req_main=int(plan.total_tape_bytes), req_extra=0, non_tape_overhead=non_tape_ov,
+                main_is_vmm=main_is_vmm, extra_is_vmm=extra_is_vmm,
             ):
                 ext_candidate_plan = plan
                 _set_ext_tape_last_plan({
@@ -3270,36 +3352,42 @@ def trunk_evoformer_stack(
                                 if bud_now is None:
                                     raise RuntimeError("mps_phys_budget_unavailable")
                                 pt_n, pf_n, mm_n, me_n = bud_now
+                                jiu_n = _jax_in_use_bytes(dev_ord)
+                                mv_n, ev_n = _ext_slot_vmm_flags(lib, dev_ord)
                                 ov_n = _ext_non_tape_overhead_bytes(
                                     phys_total=pt_n, L=l_dim, num_blocks=int(num_blocks), n_msa=n_msa,
                                     plan=ext_candidate_plan, extra_tape_bytes=0, extra_scratch_bytes=0,
                                     extra_harness_bytes=extra,
+                                    jax_in_use_bytes=jiu_n, mapped_main_bytes=mm_n, mapped_extra_bytes=me_n,
                                 )
                                 if not _ext_incremental_bytes_fit(
                                     phys_free=pf_n, mapped_main=mm_n, mapped_extra=me_n,
                                     req_main=int(ext_candidate_plan.total_tape_bytes), req_extra=0,
-                                    non_tape_overhead=ov_n,
+                                    non_tape_overhead=ov_n, main_is_vmm=mv_n, extra_is_vmm=ev_n,
                                 ):
                                     raise RuntimeError("mps_phys_budget_raced")
                                 if fork_tail > 0 and _ext_incremental_bytes_fit(
                                     phys_free=pf_n, mapped_main=mm_n, mapped_extra=me_n,
                                     req_main=int(ext_candidate_plan.total_tape_bytes), req_extra=0,
-                                    non_tape_overhead=ov_n + fork_tail,
+                                    non_tape_overhead=ov_n + fork_tail, main_is_vmm=mv_n, extra_is_vmm=ev_n,
                                 ):
                                     e_sc_bytes += fork_tail
                             elif fork_tail > 0:
                                 bud_now = _external_physical_budget(lib, dev_ord)
                                 if bud_now is not None:
                                     pt_n, pf_n, mm_n, me_n = bud_now
+                                    jiu_n = _jax_in_use_bytes(dev_ord)
+                                    mv_n, ev_n = _ext_slot_vmm_flags(lib, dev_ord)
                                     ov_n = _ext_non_tape_overhead_bytes(
                                         phys_total=pt_n, L=l_dim, num_blocks=int(num_blocks), n_msa=n_msa,
                                         plan=ext_candidate_plan, extra_tape_bytes=0, extra_scratch_bytes=0,
                                         extra_harness_bytes=extra,
+                                        jax_in_use_bytes=jiu_n, mapped_main_bytes=mm_n, mapped_extra_bytes=me_n,
                                     )
                                     if _ext_incremental_bytes_fit(
                                         phys_free=pf_n, mapped_main=mm_n, mapped_extra=me_n,
                                         req_main=int(ext_candidate_plan.total_tape_bytes), req_extra=0,
-                                        non_tape_overhead=ov_n + fork_tail,
+                                        non_tape_overhead=ov_n + fork_tail, main_is_vmm=mv_n, extra_is_vmm=ev_n,
                                     ):
                                         e_sc_bytes += fork_tail
                             slot_info = reserve_external_tape_slot(
@@ -5652,10 +5740,16 @@ def trunk_extra_msa_stack(
                 bud = _external_physical_budget(lib, dev_ord)
                 if bud is not None:
                     phys_total, phys_free, mapped_main, mapped_extra = bud
-                    safety = max(int(2.5 * (1 << 30)), int(phys_total * 0.04))
+                    main_is_vmm, extra_is_vmm = _ext_slot_vmm_flags(lib, dev_ord)
+                    safety = (
+                        max(1 << 30, int(phys_total * 0.03))
+                        if (mapped_main > 0 or mapped_extra > 0)
+                        else max(int(2.5 * (1 << 30)), int(phys_total * 0.04))
+                    )
                     if _ext_incremental_bytes_fit(
                         phys_free=phys_free, mapped_main=mapped_main, mapped_extra=mapped_extra,
                         req_main=0, req_extra=int(tape_b), non_tape_overhead=int(sc_b) + safety,
+                        main_is_vmm=main_is_vmm, extra_is_vmm=extra_is_vmm,
                     ):
                         trace_key = _claim_ext_slot_for_trace(z, dev_ord, _EXT_TAPE_SLOT_EXTRA)
                         if trace_key is not None:

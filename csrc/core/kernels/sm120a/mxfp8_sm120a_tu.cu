@@ -8,18 +8,22 @@
 // ZERO global transpose kernels in TM backward (fused in-SMEM transpose + UE8M0 re-quant!).
 // Zero cudaMalloc / cudaFree / ScratchPool; 100% CMDBUF=1 capture-safe.
 
+#include <stdint.h>
+
+#include "abi/tc2_arch_ops.h"
+#include "abi/tc2_weights_abi.h"
+
+#if !defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 120)
+
 #include <cuda_bf16.h>
 #include "afm_env.hpp"
 #include <cuda_runtime.h>
-#include <stdint.h>
 
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <mutex>
 
-#include "abi/tc2_arch_ops.h"
-#include "abi/tc2_weights_abi.h"
 #include "core/tc2_trunk_internal.hpp"
 #include "core/tc2_weight_layout.hpp"
 #include "kernels/sm120a/mxfp8_sm120a.cuh"
@@ -926,3 +930,35 @@ TC2_EXPORT Tc2Status tc2_trunk_w7_mxfp8_sm120a_tm_bwd_q(
 }
 
 }  // extern "C"
+
+#else  // defined(TC2_ARCH_ID) && (TC2_ARCH_ID < 120)
+
+extern "C" {
+
+TC2_EXPORT int tc2_trunk_w7_mxfp8_sm120a_enabled() { return 0; }
+TC2_EXPORT uint64_t tc2_trunk_w7_mxfp8_sm120a_pt_packed_bytes() { return 0ULL; }
+TC2_EXPORT uint64_t tc2_trunk_w7_mxfp8_sm120a_tm_packed_bytes() { return 0ULL; }
+TC2_EXPORT uint64_t tc2_trunk_w17_mxfp8_sm120a_tm_fwd_ws_bytes(int) { return 0ULL; }
+TC2_EXPORT uint64_t tc2_trunk_w17_mxfp8_sm120a_tm_bwd_ws_bytes(int) { return 0ULL; }
+TC2_EXPORT uint64_t tc2_trunk_w17_mxfp8_sm120a_tm_bwd_v2_ws_bytes(int) { return 0ULL; }
+TC2_EXPORT Tc2Status tc2_trunk_w7_mxfp8_sm120a_warmup(int) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w7_mxfp8_sm120a_probe_sf_map(uint32_t*, uint32_t*, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w7_mxfp8_sm120a_probe_peak(int, int, int, float*, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w7_mxfp8_sm120a_pt_quant_weights(const void*, void*, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w17_mxfp8_sm120a_pt_quant_weights_batch(const void* const*, void* const*, int, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w17_mxfp8_sm120a_pt_fwd_cfg(const void*, void*, const void*, const uint8_t*, uint32_t*, float*, int, int, int, int, float, int, void*, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w7_mxfp8_sm120a_pt_fwd_q(const void*, void*, const void*, const void*, const uint8_t*, uint32_t*, float*, int, int, int, int, float, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w18_mxfp8_sm120a_pt_fwd_skip_out(const void*, const void*, const uint8_t*, uint32_t*, float*, int, int, float, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w17_mxfp8_sm120a_pt_bwd_cfg(const void*, const void*, void*, const void*, const uint8_t*, const uint32_t*, const float*, int, int, int, void*, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w7_mxfp8_sm120a_pt_bwd_q(const void*, const void*, void*, const void*, const void*, const uint8_t*, const uint32_t*, const float*, int, int, int, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w7_mxfp8_sm120a_tm_quant_weights(const void*, void*, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w17_mxfp8_sm120a_tm_quant_weights_batch(const void* const*, void* const*, int, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w17_mxfp8_sm120a_tm_fwd_sat(const void*, void*, const void*, const uint8_t*, const uint8_t*, const float*, void*, void*, uint8_t*, uint8_t*, void*, uint8_t*, float*, float*, int, int, int, float, float, int, void*, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w7_mxfp8_sm120a_tm_fwd_q(const void*, void*, const void*, const uint8_t*, const uint8_t*, const float*, void*, void*, uint8_t*, uint8_t*, void*, uint8_t*, float*, float*, int, int, int, float, float, int, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w17_mxfp8_sm120a_tm_bwd_sat(const void*, const void*, void*, const void*, const uint8_t*, const uint8_t*, const float*, const void*, const void*, const uint8_t*, const uint8_t*, const void*, const uint8_t*, const float*, const float*, void*, uint8_t*, void*, void*, uint8_t*, void*, uint8_t*, int, int, int, int, int, void*, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w17_mxfp8_sm120a_tm_bwd_v2(const void*, const void*, void*, const void*, const uint8_t*, const uint8_t*, const float*, const void*, const void*, const uint8_t*, const uint8_t*, const void*, const uint8_t*, const float*, const float*, void*, uint8_t*, void*, void*, uint8_t*, void*, uint8_t*, void*, uint8_t*, void*, uint8_t*, void*, uint8_t*, int, int, int, int, int, void*, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_w7_mxfp8_sm120a_tm_bwd_q(const void*, const void*, void*, const void*, const uint8_t*, const uint8_t*, const float*, const void*, const void*, const uint8_t*, const uint8_t*, const void*, const uint8_t*, const float*, const float*, void*, uint8_t*, void*, void*, uint8_t*, void*, uint8_t*, void*, uint8_t*, void*, uint8_t*, void*, uint8_t*, int, int, int, int, int, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+
+}  // extern "C"
+
+#endif  // !defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 120)

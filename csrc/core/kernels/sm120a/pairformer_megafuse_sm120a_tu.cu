@@ -117,7 +117,7 @@ int32_t launch_seam1_tm_out_k3_to_tm_in_k1(
     return AFM_PF_ERR_INVALID_ARG;
   }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 120))
   const dim3 grid((p.L + static_cast<uint32_t>(kSeamBm) - 1u) / static_cast<uint32_t>(kSeamBm),
                   p.L, 1u);
   const FastDiv fdL = FastDiv::make(p.L);
@@ -228,7 +228,7 @@ int32_t launch_seam25_swiglu_dual_emit(
     return AFM_PF_ERR_INVALID_ARG;
   }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 120))
   const uint64_t total_pairs = static_cast<uint64_t>(p.L) * static_cast<uint64_t>(p.L);
   const FastDiv fdL = FastDiv::make(p.L);
   cudaStream_t stream = static_cast<cudaStream_t>(stream_v);
@@ -343,7 +343,7 @@ int32_t launch_pair_trans_wide_sm120a(
     return AFM_PF_ERR_INVALID_ARG;
   }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 120))
   const FastDiv fdL = FastDiv::make(p.L > 0u ? p.L : 1u);
   cudaStream_t stream = static_cast<cudaStream_t>(stream_v);
 
@@ -448,7 +448,7 @@ int32_t launch_seam_tmin_k3_to_pt_sm120a(
       !ptr_aligned(p.b_op, 8u) || !ptr_aligned(p.b_og, 8u)) {
     return AFM_PF_ERR_INVALID_ARG;
   }
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 120))
   const dim3 grid((p.L + static_cast<uint32_t>(kSeamWideBm) - 1u) / static_cast<uint32_t>(kSeamWideBm),
                   p.L, 1u);
   constexpr size_t kSmem = static_cast<size_t>(SeamTmInPtSmemBytes<256>::kTotal);

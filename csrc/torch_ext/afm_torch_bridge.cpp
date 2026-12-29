@@ -103,6 +103,51 @@ inline const char* route_kind_name(uint32_t rk) {
   }
 }
 
+[[maybe_unused]] inline std::string afm_pf_status_str(
+    int32_t rc, uint32_t arch_id = 0u, uint64_t op_flags = 0ULL) {
+  const char* base = "UNKNOWN";
+  switch (rc) {
+    case AFM_PF_OK: base = "OK"; break;
+    case AFM_PF_ERR_INVALID_ARG: base = "INVALID_ARG"; break;
+    case AFM_PF_ERR_UNSUPPORTED_ARCH: base = "UNSUPPORTED_ARCH"; break;
+    case AFM_PF_ERR_OOM: base = "OOM"; break;
+    case AFM_PF_ERR_OVERFLOW: base = "OVERFLOW"; break;
+    case AFM_PF_ERR_CAPTURE_UNSAFE: base = "CAPTURE_UNSAFE"; break;
+    case AFM_PF_ERR_CUDA: base = "CUDA"; break;
+    case AFM_PF_ERR_UNSUPPORTED: base = "UNSUPPORTED"; break;
+    default: base = "UNKNOWN"; break;
+  }
+  if (rc != AFM_PF_ERR_UNSUPPORTED_ARCH) {
+    return std::string(base);
+  }
+  std::string msg(base);
+  if (op_flags != 0ULL) {
+    const uint64_t sm120_mask = AFM_PF_OP_FAST_MXFP8 | AFM_PF_OP_TRIMUL_MXFP8;
+    const uint64_t sm89_mask =
+        AFM_PF_OP_FAST_FP8_F16 | AFM_PF_OP_COMP_HBM_STORAGE | AFM_PF_OP_DIFF_PRECOMP_E4M3_BIAS;
+    if ((op_flags & sm120_mask) != 0ULL) {
+      msg += " (FAST_MXFP8/TRIMUL_MXFP8 requires sm_120a";
+      if (arch_id > 0u) {
+        msg += ", got arch_id=" + std::to_string(arch_id);
+      }
+      msg += ")";
+      return msg;
+    }
+    if ((op_flags & sm89_mask) != 0ULL) {
+      msg += " (FAST_FP8_F16/COMP_HBM_STORAGE/DIFF_PRECOMP_E4M3_BIAS requires sm_89+";
+      if (arch_id > 0u) {
+        msg += ", got arch_id=" + std::to_string(arch_id);
+      }
+      msg += ")";
+      return msg;
+    }
+  }
+  if (arch_id > 0u) {
+    msg += " (arch_id=" + std::to_string(arch_id) + ")";
+  }
+  return msg;
+}
+
 inline bool is_aligned_ptr(const void* ptr, uint64_t align) {
   if (ptr == nullptr || align == 0) {
     return ptr != nullptr;
@@ -813,7 +858,8 @@ inline void normalize_atom_slab_config(AfmPfConfig& cfg) {
   if ((f & kAfmOpAtomSwaRope) != 0ULL) {
     constexpr uint64_t kKeepSwaSlabFlags =
         AFM_PF_OP_SINGLE_Q_BIAS | AFM_PF_OP_SINGLE_GO_BIAS |
-        kAfmOpDiffSwigluSwapAb | AFM_PF_OP_FAST_MXFP8 | AFM_PF_OP_FAST_FP8_F16;
+        kAfmOpDiffSwigluSwapAb | kAfmOpDiffQkNorm |
+        AFM_PF_OP_FAST_MXFP8 | AFM_PF_OP_FAST_FP8_F16;
     cfg.op_flags = (f & kKeepSwaSlabFlags) | AFM_PF_OP_SINGLE_APB |
                    AFM_PF_OP_SINGLE_PRECOMPUTED_BIAS |
                    AFM_PF_OP_SINGLE_PER_BLOCK_BIAS | AFM_PF_OP_TRANS_SWIGLU;
@@ -889,7 +935,13 @@ inline AfmPfAtomLayoutV2 query_atom_v2_layout_checked(const AfmPfAtomSpecV2& spe
   AfmPfAtomLayoutV2 lay{};
 #ifdef AFM_TORCH_HAS_CUDA
   const int32_t rc = afm_pf_atom_query_v2(&spec, &lay);
-  TORCH_CHECK(rc == AFM_PF_OK, "afm_pf_atom_query_v2 failed with status ", rc);
+  TORCH_CHECK(
+      rc == AFM_PF_OK,
+      "afm_pf_atom_query_v2 failed with status ",
+      rc,
+      " (",
+      afm_pf_status_str(rc, spec.arch_id, spec.op_flags),
+      ")");
 #else
   (void)spec;
   TORCH_CHECK(false, "ariax_formers torch bridge compiled without AFM_TORCH_HAS_CUDA");
@@ -901,7 +953,13 @@ inline AfmPfSizes query_sizes_checked(const AfmPfConfig& cfg) {
   AfmPfSizes sizes{};
 #ifdef AFM_TORCH_HAS_CUDA
   const int32_t rc = afm_pf_query_sizes(&cfg, &sizes);
-  TORCH_CHECK(rc == AFM_PF_OK, "afm_pf_query_sizes failed with status ", rc);
+  TORCH_CHECK(
+      rc == AFM_PF_OK,
+      "afm_pf_query_sizes failed with status ",
+      rc,
+      " (",
+      afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
+      ")");
 #else
   (void)cfg;
   TORCH_CHECK(false, "ariax_formers torch bridge compiled without AFM_TORCH_HAS_CUDA");
@@ -1299,10 +1357,19 @@ inline void populate_pack_args_from_dict(
           args.single_trans, static_cast<int64_t>(cfg.C_s), st_tf, fld, t, key, dev_idx,
           c_cond, acc.swap_swiglu_ab, acc.has_post_ln, &acc.keepalive, single_trans_fp32);
     } else if (sub == "msa_opm") {
+      TORCH_CHECK(
+          cfg.model_kind == AFM_PF_MODEL_MSA_PAIRFORMER,
+          "MSA weight key '", key, "' supplied for non-MSA model_kind=", cfg.model_kind);
       ok = assign_msa_opm_field(args.msa_opm, cfg, fld, t, key, dev_idx);
     } else if (sub == "msa_pwa") {
+      TORCH_CHECK(
+          cfg.model_kind == AFM_PF_MODEL_MSA_PAIRFORMER,
+          "MSA weight key '", key, "' supplied for non-MSA model_kind=", cfg.model_kind);
       ok = assign_msa_pwa_field(args.msa_pwa, cfg, fld, t, key, dev_idx);
     } else if (sub == "msa_trans") {
+      TORCH_CHECK(
+          cfg.model_kind == AFM_PF_MODEL_MSA_PAIRFORMER,
+          "MSA weight key '", key, "' supplied for non-MSA model_kind=", cfg.model_kind);
       ok = assign_trans_field(args.msa_trans, static_cast<int64_t>(cfg.C_m), tf, fld, t, key, dev_idx);
     }
     TORCH_CHECK(ok, "Unknown pack_block_weights key: ", key);
@@ -1453,6 +1520,12 @@ void py_pack_block_weights(
   (void)opm_eps;
   check_api_version();
   validate_c_opm(model_kind, c_opm);
+  TORCH_CHECK(
+      model_kind == AFM_PF_MODEL_MSA_PAIRFORMER || c_m == 0,
+      "c_m > 0 is only valid for model_kind=MSA_PAIRFORMER (9), got model_kind=",
+      model_kind,
+      ", c_m=",
+      c_m);
   TORCH_CHECK(n_blocks > 0, "n_blocks must be > 0, got ", n_blocks);
   TORCH_CHECK(block_index >= 0 && block_index < n_blocks, "block_index out of range");
   TORCH_CHECK(slab_dst.is_cuda(), "slab_dst must be a CUDA tensor");
@@ -1511,7 +1584,13 @@ void py_pack_block_weights(
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev_idx));
   const int32_t rc = afm_pf_pack_block_weights(
       reinterpret_cast<const AfmPfPackBlockArgs*>(&args_v2), current_stream_ptr(dev_idx));
-  TORCH_CHECK(rc == AFM_PF_OK, "afm_pf_pack_block_weights failed with status ", rc);
+  TORCH_CHECK(
+      rc == AFM_PF_OK,
+      "afm_pf_pack_block_weights failed with status ",
+      rc,
+      " (",
+      afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
+      ")");
 #else
   TORCH_CHECK(false, "ariax_formers torch bridge compiled without AFM_TORCH_HAS_CUDA");
 #endif
@@ -1677,7 +1756,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> py_pairformer_fwd(
   }
   const int32_t rc = afm_pf_pairformer_fwd(
       reinterpret_cast<const AfmPfPairformerFwdArgs*>(&args_v2), current_stream_ptr(dev_idx));
-  TORCH_CHECK(rc == AFM_PF_OK, "afm_pf_pairformer_fwd failed with status ", rc);
+  TORCH_CHECK(
+      rc == AFM_PF_OK,
+      "afm_pf_pairformer_fwd failed with status ",
+      rc,
+      " (",
+      afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
+      ")");
   g_last_pf_tape_tier = eff_save ? static_cast<uint32_t>(sizes.reserved[0]) : 0u;
   g_last_pf_tape_bytes = tape_bytes;
   return {s_out, z_out, tape};
@@ -1857,7 +1942,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> py_msa_module_fwd(
   args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws.numel());
   args.flags = 0u;
   const int32_t rc = afm_pf_msa_module_fwd(&args, current_stream_ptr(dev_idx));
-  TORCH_CHECK(rc == AFM_PF_OK, "afm_pf_msa_module_fwd failed with status ", rc);
+  TORCH_CHECK(
+      rc == AFM_PF_OK,
+      "afm_pf_msa_module_fwd failed with status ",
+      rc,
+      " (",
+      afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
+      ")");
   return {m_out, z_out, tape};
 #else
   TORCH_CHECK(false, "ariax_formers torch bridge compiled without AFM_TORCH_HAS_CUDA");
@@ -2134,7 +2225,13 @@ std::tuple<at::Tensor, at::Tensor> py_diff_transformer_fwd(
     args.flags = 0u;
     rc = afm_pf_diff_transformer_fwd(&args, current_stream_ptr(dev_idx));
   }
-  TORCH_CHECK(rc == AFM_PF_OK, "afm_pf_diff_transformer_fwd failed with status ", rc);
+  TORCH_CHECK(
+      rc == AFM_PF_OK,
+      "afm_pf_diff_transformer_fwd failed with status ",
+      rc,
+      " (",
+      afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
+      ")");
   return {a_out, tape};
 #else
   TORCH_CHECK(false, "ariax_formers torch bridge compiled without AFM_TORCH_HAS_CUDA");
@@ -2268,7 +2365,13 @@ std::tuple<at::Tensor, at::Tensor> py_pairformer_bwd(
   args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws.numel());
   args.flags = 0u;
   const int32_t rc = afm_pf_pairformer_bwd(&args, current_stream_ptr(dev_idx));
-  TORCH_CHECK(rc == AFM_PF_OK, "afm_pf_pairformer_bwd failed with status ", rc);
+  TORCH_CHECK(
+      rc == AFM_PF_OK,
+      "afm_pf_pairformer_bwd failed with status ",
+      rc,
+      " (",
+      afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
+      ")");
   g_last_pf_tape_tier = static_cast<uint32_t>(sizes.reserved[0]);
   g_last_pf_tape_bytes = static_cast<uint64_t>(tape.numel());
   return {ds_in, dz_in};
@@ -2286,7 +2389,13 @@ py::dict py_get_last_route_stats() {
   st.struct_bytes = static_cast<uint32_t>(sizeof(AfmPfRouteStats));
 #ifdef AFM_TORCH_HAS_CUDA
   const int32_t rc = afm_pf_get_last_route_stats(&st);
-  TORCH_CHECK(rc == AFM_PF_OK, "afm_pf_get_last_route_stats failed with status ", rc);
+  TORCH_CHECK(
+      rc == AFM_PF_OK,
+      "afm_pf_get_last_route_stats failed with status ",
+      rc,
+      " (",
+      afm_pf_status_str(rc),
+      ")");
 #endif
   py::dict d;
   d["struct_bytes"] = st.struct_bytes;
@@ -7121,10 +7230,20 @@ inline AfmPfGradSpecV1 parse_pf_grad_spec_dict(const py::dict& d) {
   AfmPfGradSpecV1 s{};
   s.struct_bytes = static_cast<uint32_t>(sizeof(AfmPfGradSpecV1));
   auto get_u32 = [&](const char* k, uint32_t def = 0u) -> uint32_t {
-    return d.contains(k) && !d[k].is_none() ? static_cast<uint32_t>(d[k].cast<int64_t>()) : def;
+    if (!d.contains(k) || d[k].is_none()) return def;
+    const int64_t v = d[k].cast<int64_t>();
+    TORCH_CHECK(
+        v >= 0 && v <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
+        "pf_grad spec field '", k, "' out of uint32 range: ", v);
+    return static_cast<uint32_t>(v);
   };
   auto get_u8 = [&](const char* k, uint8_t def = 0u) -> uint8_t {
-    return d.contains(k) && !d[k].is_none() ? static_cast<uint8_t>(d[k].cast<int64_t>()) : def;
+    if (!d.contains(k) || d[k].is_none()) return def;
+    const int64_t v = d[k].cast<int64_t>();
+    TORCH_CHECK(
+        v >= 0 && v <= static_cast<int64_t>(std::numeric_limits<uint8_t>::max()),
+        "pf_grad spec field '", k, "' out of uint8 range: ", v);
+    return static_cast<uint8_t>(v);
   };
   s.kind = get_u32("kind", 0u);
   s.flags = get_u32("flags", 0u);
@@ -7155,6 +7274,8 @@ inline AfmPfConfig parse_pf_cfg_dict(const py::dict& d, bool has_dev, int64_t de
   auto get_bool = [&](const char* k, bool def = false) -> bool {
     return d.contains(k) && !d[k].is_none() ? d[k].cast<bool>() : def;
   };
+  const int64_t c_s = get_i64("C_s", 0);
+  const int64_t tf_i = get_i64("trans_factor", 4);
   AfmPfConfig cfg = make_config(
       get_i64("model_kind", AFM_PF_MODEL_AF3),
       get_i64("op_flags", 0),
@@ -7164,7 +7285,7 @@ inline AfmPfConfig parse_pf_cfg_dict(const py::dict& d, bool has_dev, int64_t de
       get_i64("num_blocks", 1),
       get_i64("C_z", 0),
       get_i64("C_z_mid", 0),
-      get_i64("C_s", 0),
+      c_s,
       get_i64("C_m", 0),
       get_i64("H_tri", 0),
       get_i64("D_tri", 0),
@@ -7172,7 +7293,7 @@ inline AfmPfConfig parse_pf_cfg_dict(const py::dict& d, bool has_dev, int64_t de
       get_i64("D_s", 0),
       get_i64("H_m", 0),
       get_i64("D_m", 0),
-      get_i64("trans_factor", 4),
+      tf_i,
       get_f64("ln_eps_f32", 1e-5),
       get_bool("norm_has_offset", true),
       get_i64("arch_id", 0),
@@ -7180,7 +7301,18 @@ inline AfmPfConfig parse_pf_cfg_dict(const py::dict& d, bool has_dev, int64_t de
       dev_idx,
       get_i64("vram_budget_bytes", 0));
   if (d.contains("c_s_cond") && !d["c_s_cond"].is_none()) {
-    set_cfg_c_s_cond_if_asym(cfg, get_i64("C_s", 0), get_i64("c_s_cond", 0));
+    set_cfg_c_s_cond_if_asym(cfg, c_s, get_i64("c_s_cond", 0));
+  }
+  if (d.contains("single_trans_factor") && !d["single_trans_factor"].is_none()) {
+    const int64_t st_tf = get_i64("single_trans_factor", 0);
+    TORCH_CHECK(st_tf == 0 || st_tf == 2 || st_tf == 4 || (st_tf > 0 && st_tf <= 8),
+                "pf_grad cfg field 'single_trans_factor' out of supported range: ", st_tf);
+    if (st_tf > 0 && st_tf != tf_i) {
+      afm_pf_set_single_trans_factor(&cfg, static_cast<uint32_t>(st_tf));
+    }
+  } else if (d.contains("single_trans_hidden") && !d["single_trans_hidden"].is_none()) {
+    set_cfg_single_trans_factor_if_asym(
+        cfg, c_s, get_i64("single_trans_hidden", 0), static_cast<uint32_t>(tf_i));
   }
   return cfg;
 }
@@ -7286,17 +7418,33 @@ inline void validate_pf_grad_tensors(
                          ((cfg.op_flags & AFM_PF_OP_DIFF_SCOND_BROADCAST_B) != 0ULL);
     const bool per_blk = ((spec.flags & AFM_PF_GRAD_FLAG_PER_BLOCK_BIAS) != 0u) ||
                          ((cfg.op_flags & AFM_PF_OP_SINGLE_PER_BLOCK_BIAS) != 0ULL);
+    const bool eff_precomp = ((spec.flags & AFM_PF_GRAD_FLAG_PRECOMP_BIAS) != 0u) ||
+                             ((cfg.op_flags & AFM_PF_OP_SINGLE_PRECOMPUTED_BIAS) != 0ULL);
     cond_required = true;
     cond_numel = (bcast_s ? L : B * L) * Cc;
-    aux_numel = L * L * C_z;
+    if (eff_precomp) {
+      TORCH_CHECK(!is_nonempty_opt(x_aux),
+                  "DIFF x_aux (z_in) is unused when precomputed bias is enabled");
+    } else {
+      aux_required = true;
+      aux_numel = L * L * C_z;
+    }
     bias_numel = (per_blk ? static_cast<int64_t>(cfg.num_blocks) : 1) * H_s * L * L;
   } else if (spec.kind == AFM_PF_GRAD_KIND_ATOM_WINDOW) {
     prim_numel = B * n_atoms * C_s;
     const bool bcast_s = ((spec.flags & AFM_PF_GRAD_FLAG_BROADCAST_SCOND) != 0u);
     const bool per_blk = ((spec.flags & AFM_PF_GRAD_FLAG_PER_BLOCK_BIAS) != 0u);
+    const bool eff_precomp = ((spec.flags & AFM_PF_GRAD_FLAG_PRECOMP_BIAS) != 0u) ||
+                             ((cfg.op_flags & AFM_PF_OP_SINGLE_PRECOMPUTED_BIAS) != 0ULL);
     cond_required = true;
     cond_numel = (bcast_s ? n_atoms : B * n_atoms) * Cc;
-    aux_numel = W * 32 * 128 * C_z;
+    if (eff_precomp) {
+      TORCH_CHECK(!is_nonempty_opt(x_aux),
+                  "ATOM_WINDOW x_aux (z_atom) is unused when precomputed bias is enabled");
+    } else {
+      aux_required = true;
+      aux_numel = W * 32 * 128 * C_z;
+    }
     bias_numel = (per_blk ? static_cast<int64_t>(cfg.num_blocks) : 1) * W * H_s * 32 * 128;
   } else if (spec.kind == AFM_PF_GRAD_KIND_ATOM_SWA) {
     prim_numel = B * n_atoms * C_s;
@@ -7425,7 +7573,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> py_pf_grad_save_v1(
   AfmPfGradSizesV1 sz{};
   sz.struct_bytes = static_cast<uint32_t>(sizeof(AfmPfGradSizesV1));
   const int32_t qrc = q_fn(&spec, &cfg, &sz);
-  TORCH_CHECK(qrc == AFM_PF_OK, "afm_pf_grad_query_v1 failed with status ", qrc);
+  TORCH_CHECK(
+      qrc == AFM_PF_OK,
+      "afm_pf_grad_query_v1 failed with status ",
+      qrc,
+      " (",
+      afm_pf_status_str(qrc, cfg.arch_id, cfg.op_flags),
+      ")");
 
   const at::TensorOptions u8_opts = x_primary.options().dtype(at::kByte);
   at::Tensor x_primary_c, unused_dy_c;
@@ -7466,7 +7620,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> py_pf_grad_save_v1(
   call.y_or_dy_aux = (y_aux.numel() > 0) ? y_aux.data_ptr() : nullptr;
 
   const int32_t rc = s_fn(&call, current_stream_ptr(dev_idx));
-  TORCH_CHECK(rc == AFM_PF_OK, "afm_pf_grad_save_v1 failed with status ", rc);
+  TORCH_CHECK(
+      rc == AFM_PF_OK,
+      "afm_pf_grad_save_v1 failed with status ",
+      rc,
+      " (",
+      afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
+      ")");
   return {y_primary, y_aux, tape};
 #else
   (void)spec_dict; (void)cfg_dict; (void)slab; (void)cublas_ws;
@@ -7511,7 +7671,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> py_pf_grad_bwd_v1(
   AfmPfGradSizesV1 sz{};
   sz.struct_bytes = static_cast<uint32_t>(sizeof(AfmPfGradSizesV1));
   const int32_t qrc = q_fn(&spec, &cfg, &sz);
-  TORCH_CHECK(qrc == AFM_PF_OK, "afm_pf_grad_query_v1 failed with status ", qrc);
+  TORCH_CHECK(
+      qrc == AFM_PF_OK,
+      "afm_pf_grad_query_v1 failed with status ",
+      qrc,
+      " (",
+      afm_pf_status_str(qrc, cfg.arch_id, cfg.op_flags),
+      ")");
 
   if (spec.kind == AFM_PF_GRAD_KIND_ATOM_SWA) {
     TORCH_CHECK(!need_dx_cond && !need_dx_bias,
@@ -7530,19 +7696,33 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> py_pf_grad_bwd_v1(
       &seq_m_c, &pair_m_c, &msa_m_c, &seq_w_c, &pf_has_single);
   const bool accum_dx = (spec.flags & AFM_PF_GRAD_FLAG_ACCUM_DX) != 0u;
   const bool require_dx_aux_buf = pf_has_single || (spec.kind == AFM_PF_GRAD_KIND_MSA);
+  const bool eff_precomp =
+      (spec.kind == AFM_PF_GRAD_KIND_DIFF || spec.kind == AFM_PF_GRAD_KIND_ATOM_WINDOW) &&
+      (((spec.flags & AFM_PF_GRAD_FLAG_PRECOMP_BIAS) != 0u) ||
+       ((cfg.op_flags & AFM_PF_OP_SINGLE_PRECOMPUTED_BIAS) != 0ULL));
+  const bool aux_grad_supported =
+      require_dx_aux_buf ||
+      (spec.kind == AFM_PF_GRAD_KIND_ATOM_SWA) ||
+      ((spec.kind == AFM_PF_GRAD_KIND_DIFF || spec.kind == AFM_PF_GRAD_KIND_ATOM_WINDOW) &&
+       !eff_precomp);
+  if (need_dx_aux && !aux_grad_supported) {
+    TORCH_CHECK(false, "dx_aux requested for a gradient mode that does not produce an aux gradient");
+  }
   auto alloc_grad_like = [&](const at::Tensor& ref) {
     return accum_dx ? at::zeros_like(ref) : at::empty_like(ref);
   };
   at::Tensor scratch = alloc_aligned_u8(u8_opts, sz.bwd_scratch_bytes);
   at::Tensor dx_primary = alloc_grad_like(x_primary_c);
-  at::Tensor dx_aux = ((need_dx_aux || require_dx_aux_buf) && is_nonempty_opt(x_aux_c))
-                          ? alloc_grad_like(*x_aux_c)
+  at::Tensor dx_aux = ((need_dx_aux || require_dx_aux_buf) && aux_grad_supported && is_nonempty_opt(x_aux_c))
+                          ? (accum_dx || (need_dx_aux && !require_dx_aux_buf)
+                                 ? at::zeros_like(*x_aux_c)
+                                 : alloc_grad_like(*x_aux_c))
                           : at::empty({0}, x_primary_c.options());
   at::Tensor dx_cond = (need_dx_cond && is_nonempty_opt(x_cond_c))
-                           ? alloc_grad_like(*x_cond_c)
+                           ? at::zeros_like(*x_cond_c)
                            : at::empty({0}, x_primary_c.options());
   at::Tensor dx_bias = (need_dx_bias && is_nonempty_opt(x_bias_c))
-                           ? alloc_grad_like(*x_bias_c)
+                           ? at::zeros_like(*x_bias_c)
                            : at::empty({0}, x_primary_c.options());
 
   AfmPfGradCallV1 call{};
@@ -7570,7 +7750,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> py_pf_grad_bwd_v1(
   call.dx_bias = (dx_bias.numel() > 0) ? dx_bias.data_ptr() : nullptr;
 
   const int32_t rc = b_fn(&call, current_stream_ptr(dev_idx));
-  TORCH_CHECK(rc == AFM_PF_OK, "afm_pf_grad_bwd_v1 failed with status ", rc);
+  TORCH_CHECK(
+      rc == AFM_PF_OK,
+      "afm_pf_grad_bwd_v1 failed with status ",
+      rc,
+      " (",
+      afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
+      ")");
   if (!need_dx_aux && require_dx_aux_buf) {
     dx_aux = at::empty({0}, x_primary_c.options());
   }
@@ -7593,7 +7779,13 @@ py::dict py_pf_grad_route_stats_v1(bool reset = false) {
   AfmPfGradRouteStatsV1 st{};
   st.struct_bytes = static_cast<uint32_t>(sizeof(AfmPfGradRouteStatsV1));
   const int32_t rc = fn(&st, reset ? 1u : 0u);
-  TORCH_CHECK(rc == AFM_PF_OK, "afm_pf_grad_route_stats_v1 failed with status ", rc);
+  TORCH_CHECK(
+      rc == AFM_PF_OK,
+      "afm_pf_grad_route_stats_v1 failed with status ",
+      rc,
+      " (",
+      afm_pf_status_str(rc),
+      ")");
   py::dict out;
   out["last_kind"] = static_cast<int64_t>(st.last_kind);
   out["last_route_reason"] = static_cast<int64_t>(st.last_route_reason);

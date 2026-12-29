@@ -36,6 +36,7 @@ from ariax_formers.core.contract import (
     one_of,
     record_decline,
     record_dispatch,
+    sanitize_verify_kwargs,
 )
 from ariax_formers.core.env import (
     get_env_str,
@@ -73,6 +74,7 @@ _ORIGINAL_INST_FORWARDS: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDi
 _AUTO_PATCHED_INSTANCES: weakref.WeakSet[Any] = weakref.WeakSet()
 _WS_LOCK = threading.RLock()
 _WS_CACHE: dict[tuple[Any, ...], Any] = {}
+_WS_CLEAR_HOOK_REGISTERED = False
 
 
 def _capture_orig_forward(mod: Any) -> tuple[str, Any]:
@@ -1009,10 +1011,34 @@ def _infer_heads(mod: nn.Module, total_dim: int, default_h: int) -> tuple[int, i
     return 1, total_dim
 
 
+def clear_boltz2_workspaces() -> int:
+    """Release cached per-stream cuBLAS workspaces for Boltz-2."""
+    with _WS_LOCK:
+        removed = len(_WS_CACHE)
+        _WS_CACHE.clear()
+        return removed
+
+
+def _register_ws_clear_hook() -> None:
+    global _WS_CLEAR_HOOK_REGISTERED
+    if _WS_CLEAR_HOOK_REGISTERED:
+        return
+    try:
+        from ariax_formers.torch import diffusion_graph as _dg
+
+        reg = getattr(_dg, "register_graph_clear_hook", None)
+        if callable(reg):
+            reg(clear_boltz2_workspaces)
+            _WS_CLEAR_HOOK_REGISTERED = True
+    except Exception:
+        pass
+
+
 def _get_workspace(device: Any) -> Any:
     torch = _require_torch()
     from ariax_formers.torch.graphs import DEFAULT_CUBLAS_WS_BYTES, allocate_cublas_workspace
 
+    _register_ws_clear_hook()
     dev = torch.device(device)
     if dev.type == "cuda" and torch.cuda.is_available():
         dev_idx = int(dev.index if dev.index is not None else torch.cuda.current_device())
@@ -3824,19 +3850,281 @@ def _has_live_precond_hooks(mod: Any) -> bool:
     return _module_has_live_descendant_hooks(mod)
 
 
+_SAFE_DICT_KEY_TYPES = (str, int, float, bool, type(None), tuple)
+
+
+class _OpaqueMetadataRead(Exception):
+    """Raised when a graph-captured step accesses an omitted opaque non-tensor metadata key."""
+
+
+class _ReadTrackingOverlay(dict):
+    """Lightweight dict overlay trapping reads of omitted non-tensor metadata keys."""
+
+    def __init__(
+        self,
+        base: Mapping[Any, Any],
+        opaque_keys: frozenset[Any],
+        read_log: list[Any],
+    ) -> None:
+        super().__init__(base)
+        self._opaque_keys = opaque_keys
+        self._read_log = read_log
+
+    def _mark_opaque(self, key: Any) -> None:
+        self._read_log.append(key)
+
+    def _trap(self, key: Any) -> Any:
+        self._mark_opaque(key)
+        raise _OpaqueMetadataRead(f"opaque metadata key read: {key!r}")
+
+    def _trap_enumerate(self) -> Any:
+        return self._trap("<enumerate>")
+
+    def __getitem__(self, key: Any) -> Any:
+        if key in self._opaque_keys:
+            self._trap(key)
+        return super().__getitem__(key)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key in self._opaque_keys:
+            self._trap(key)
+        return super().get(key, default)
+
+    def __contains__(self, key: object) -> bool:
+        if key in self._opaque_keys:
+            return True
+        return super().__contains__(key)
+
+    def __bool__(self) -> bool:
+        return bool(self._opaque_keys) or (dict.__len__(self) > 0)
+
+    def __iter__(self) -> Any:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().__iter__()
+
+    def __reversed__(self) -> Any:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().__reversed__()
+
+    def __len__(self) -> int:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().__len__()
+
+    def keys(self) -> Any:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().keys()
+
+    def items(self) -> Any:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().items()
+
+    def values(self) -> Any:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().values()
+
+    def copy(self) -> dict[Any, Any]:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().copy()
+
+    def __eq__(self, other: object) -> bool:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().__eq__(other)
+
+    def __ne__(self, other: object) -> bool:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().__ne__(other)
+
+    def pop(self, key: Any, *default: Any) -> Any:
+        if key in self._opaque_keys:
+            self._trap(key)
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().pop(key, *default)
+
+    def popitem(self) -> Any:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().popitem()
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        if key in self._opaque_keys:
+            self._trap(key)
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().setdefault(key, default)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        super().update(*args, **kwargs)
+
+    def clear(self) -> None:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        super().clear()
+
+    def __or__(self, other: Any) -> Any:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().__or__(other)
+
+    def __ror__(self, other: Any) -> Any:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().__ror__(other)
+
+    def __ior__(self, other: Any) -> Any:
+        if self._opaque_keys:
+            self._trap_enumerate()
+        return super().__ior__(other)
+
+
+def _is_graph_safe_scalar(val: Any) -> bool:
+    return val is None or isinstance(val, (bool, int, float, str, bytes))
+
+
+def _classify_graph_leaf(
+    val: Any,
+    torch: Any,
+    _seen: set[int] | None = None,
+) -> tuple[bool, bool]:
+    """Return ``(has_tensor, is_graph_safe)`` for a tree leaf or container."""
+    if _is_graph_safe_scalar(val):
+        return False, True
+    if isinstance(val, torch.Tensor):
+        return True, True
+    if isinstance(val, functools.partial):
+        seen = set() if _seen is None else _seen
+        oid = id(val)
+        if oid in seen:
+            return False, False
+        seen.add(oid)
+        try:
+            has_a, ok_a = _classify_graph_leaf(val.args, torch, seen)
+            has_k, ok_k = _classify_graph_leaf(val.keywords or {}, torch, seen)
+            if ok_a and ok_k:
+                # Preserve tensor presence so functools.partial with captured tensors
+                # (e.g. Boltz 2.2.1 diffusion_conditioning["to_keys"]) routes into
+                # semi_part / dyn_part where DiffusionGraphRunner natively owns and
+                # syncs its tensor leaves across rollouts without forcing re-capture.
+                return bool(has_a or has_k), True
+            return False, False
+        finally:
+            seen.remove(oid)
+    if callable(val) and not isinstance(val, torch.nn.Module):
+        return False, True
+    if isinstance(val, (list, tuple, dict)):
+        seen = set() if _seen is None else _seen
+        oid = id(val)
+        if oid in seen:
+            return False, False
+        seen.add(oid)
+        has_t = False
+        try:
+            if isinstance(val, dict):
+                for dk, dv in val.items():
+                    if not isinstance(dk, _SAFE_DICT_KEY_TYPES):
+                        return False, False
+                    ct, cok = _classify_graph_leaf(dv, torch, seen)
+                    if not cok:
+                        return False, False
+                    has_t = has_t or ct
+            else:
+                for item in val:
+                    ct, cok = _classify_graph_leaf(item, torch, seen)
+                    if not cok:
+                        return False, False
+                    has_t = has_t or ct
+        finally:
+            seen.remove(oid)
+        return has_t, True
+    return False, False
+
+
+def _split_mixed_mapping_for_graph(
+    mapping: Mapping[Any, Any],
+    torch: Any,
+) -> tuple[dict[Any, Any], dict[Any, Any], frozenset[Any]]:
+    """Split a mixed mapping into ``(semi_tensors, safe_static, opaque_keys)``."""
+    semi_part: dict[Any, Any] = {}
+    static_part: dict[Any, Any] = {}
+    opaque_keys: set[Any] = set()
+    for mk, mv in mapping.items():
+        if not isinstance(mk, _SAFE_DICT_KEY_TYPES):
+            opaque_keys.add(mk)
+            continue
+        has_t, is_safe = _classify_graph_leaf(mv, torch)
+        if not is_safe:
+            opaque_keys.add(mk)
+        elif has_t:
+            semi_part[mk] = mv
+        else:
+            static_part[mk] = mv
+    return semi_part, static_part, frozenset(opaque_keys)
+
+
 def _partition_atom_diffusion_inputs(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
+    *,
+    opaque_out: dict[str, frozenset[Any]] | None = None,
 ) -> tuple[tuple[Any, ...], dict[str, Any], dict[str, Any]]:
     torch = _require_torch()
     dyn_kw: dict[str, Any] = {}
     static_kw: dict[str, Any] = {}
     for k, v in kwargs.items():
+        if (
+            opaque_out is not None
+            and isinstance(v, dict)
+            and k in ("feats", "network_condition_kwargs", "input_feature_dict")
+        ):
+            semi_p, static_p, op_keys = _split_mixed_mapping_for_graph(v, torch)
+            if op_keys:
+                opaque_out[k] = op_keys
+                static_kw[f"__mixed_static__{k}"] = static_p
+                static_kw[f"__mixed_opaque__{k}"] = tuple(sorted(str(x) for x in op_keys))
+                if semi_p:
+                    dyn_kw[f"__mixed_semi__{k}"] = semi_p
+                continue
         if k in _ATOM_DIFF_DYNAMIC_KWARGS or _contains_versionless_tensor(v, torch):
             dyn_kw[k] = v
         else:
             static_kw[k] = v
     return args, dyn_kw, static_kw
+
+
+def _reconstruct_mixed_kwargs(
+    all_kw: Mapping[str, Any],
+    opaque_map: Mapping[str, frozenset[Any]],
+    read_log: list[Any],
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    mixed_semi: dict[str, dict[Any, Any]] = {}
+    mixed_static: dict[str, dict[Any, Any]] = {}
+    for k, v in all_kw.items():
+        if k.startswith("__mixed_semi__"):
+            mixed_semi[k[len("__mixed_semi__") :]] = dict(v)
+        elif k.startswith("__mixed_static__"):
+            mixed_static[k[len("__mixed_static__") :]] = dict(v)
+        elif k.startswith("__mixed_opaque__"):
+            continue
+        else:
+            out[k] = v
+    for orig_k, op_keys in opaque_map.items():
+        merged: dict[Any, Any] = {}
+        merged.update(mixed_static.get(orig_k, {}))
+        merged.update(mixed_semi.get(orig_k, {}))
+        out[orig_k] = _ReadTrackingOverlay(merged, op_keys, read_log)
+    return out
 
 
 def _promote_sigma_scalar(sigma: Any, ref_tensor: Any, torch: Any) -> Any:
@@ -3860,6 +4148,8 @@ def _partition_preconditioned_inputs(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     torch: Any,
+    *,
+    opaque_out: dict[str, frozenset[Any]] | None = None,
 ) -> tuple[
     tuple[Any, ...],
     dict[str, Any],
@@ -3936,6 +4226,15 @@ def _partition_preconditioned_inputs(
             nc_semi: dict[str, Any] = {}
             nc_static: dict[str, Any] = {}
             for nk, nv in val.items():
+                if opaque_out is not None and isinstance(nv, dict):
+                    sub_semi, sub_static, sub_op = _split_mixed_mapping_for_graph(nv, torch)
+                    if sub_op:
+                        opaque_out[f"nc:{nk}"] = sub_op
+                        if sub_semi:
+                            nc_semi[f"__mixed_semi__{nk}"] = sub_semi
+                        nc_static[f"__mixed_static__{nk}"] = sub_static
+                        nc_static[f"__mixed_opaque__{nk}"] = tuple(sorted(str(x) for x in sub_op))
+                        continue
                 if _contains_tensor(nv, torch):
                     nc_semi[nk] = nv
                 else:
@@ -3956,6 +4255,17 @@ def _partition_preconditioned_inputs(
             else:
                 static_kw[name] = val
             continue
+        if opaque_out is not None and isinstance(val, dict):
+            sub_semi, sub_static, sub_op = _split_mixed_mapping_for_graph(val, torch)
+            if sub_op:
+                opaque_out[name] = sub_op
+                if sub_semi:
+                    semi_kw[f"__mixed_semi__{name}"] = sub_semi
+                static_kw[f"__mixed_static__{name}"] = sub_static
+                static_kw[f"__mixed_opaque__{name}"] = tuple(sorted(str(x) for x in sub_op))
+                if name in pos_only_names:
+                    pos_order.append((name, True))
+                continue
         if _contains_tensor(val, torch):
             semi_kw[name] = val
         else:
@@ -3977,11 +4287,19 @@ def _build_precond_call(
     all_kw: dict[str, Any],
     pos_order: list[tuple[str, bool]],
     has_nc: bool,
+    *,
+    opaque_map: Mapping[str, frozenset[Any]] | None = None,
+    read_log: list[Any] | None = None,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
     """Reconstruct ``(args, kwargs)`` for ``preconditioned_network_forward`` from partitioned buffers."""
-    call_kw: dict[str, Any] = {
+    op_map = opaque_map or {}
+    rlog = read_log if read_log is not None else []
+    top_op = {k: v for k, v in op_map.items() if not k.startswith("nc:")}
+    nc_op = {k[3:]: v for k, v in op_map.items() if k.startswith("nc:")}
+    raw_top = {
         k: v for k, v in all_kw.items() if k not in ("__nc_semi__", "__nc_static__")
     }
+    call_kw: dict[str, Any] = _reconstruct_mixed_kwargs(raw_top, top_op, rlog) if top_op else raw_top
     if has_nc:
         nc_merged: dict[str, Any] = {}
         nc_st = all_kw.get("__nc_static__")
@@ -3990,6 +4308,8 @@ def _build_precond_call(
         nc_sm = all_kw.get("__nc_semi__")
         if isinstance(nc_sm, Mapping):
             nc_merged.update(nc_sm)
+        if nc_op:
+            nc_merged = _reconstruct_mixed_kwargs(nc_merged, nc_op, rlog)
         call_kw["network_condition_kwargs"] = nc_merged
     if not pos_order:
         return d_args, call_kw
@@ -4074,17 +4394,32 @@ def patch_atom_diffusion_module(
                     epoch_key: tuple[Any, ...] = (id(self_mod), _module_weight_epoch(self_mod))
                 except Exception:
                     epoch_key = (id(self_mod), 0)
-                dyn_args, dyn_kw, static_kw = _partition_atom_diffusion_inputs(args, kwargs)
+                opaque_map: dict[str, frozenset[Any]] = {}
+                dyn_args, dyn_kw, static_kw = _partition_atom_diffusion_inputs(
+                    args, kwargs, opaque_out=opaque_map
+                )
+                read_log: list[Any] = []
+
+                def _atom_diff_step(*da: Any, **dk: Any) -> Any:
+                    eff_kw = _reconstruct_mixed_kwargs(dk, opaque_map, read_log) if opaque_map else dk
+                    return _invoke_orig_attr(orig_attr, orig_kind, self_mod, da, eff_kw)
+
                 with _enter_boltz2_hoist_scope(self_mod, bind_fn, args, kwargs):
-                    return active_runner.run_step(
-                        lambda *da, **dk: _invoke_orig_attr(orig_attr, orig_kind, self_mod, da, dk),
-                        dyn_args,
-                        dynamic_kwargs=dyn_kw,
-                        static_kwargs=static_kw,
-                        epoch_key=epoch_key,
-                        clone_output=True,
-                        weight_module=self_mod,
-                    )
+                    try:
+                        step_out = active_runner.run_step(
+                            _atom_diff_step,
+                            dyn_args,
+                            dynamic_kwargs=dyn_kw,
+                            static_kwargs=static_kw,
+                            epoch_key=epoch_key,
+                            clone_output=True,
+                            weight_module=self_mod,
+                        )
+                    except _OpaqueMetadataRead:
+                        return _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs)
+                    if read_log:
+                        return _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs)
+                    return step_out
 
             if callable(target_for_meta):
                 try:
@@ -4153,7 +4488,10 @@ def patch_atom_diffusion_module(
                     if p_runner is None or _has_live_precond_hooks(self_mod):
                         with _enter_boltz2_hoist_scope(self_mod, p_bind_fn, args, kwargs):
                             return _invoke_orig_attr(orig_p_attr, p_kind, self_mod, args, kwargs)
-                    part = _partition_preconditioned_inputs(p_bind_fn, self_mod, args, kwargs, torch)
+                    opaque_map: dict[str, frozenset[Any]] = {}
+                    part = _partition_preconditioned_inputs(
+                        p_bind_fn, self_mod, args, kwargs, torch, opaque_out=opaque_map
+                    )
                     if part is None:
                         with _enter_boltz2_hoist_scope(self_mod, p_bind_fn, args, kwargs):
                             return _invoke_orig_attr(orig_p_attr, p_kind, self_mod, args, kwargs)
@@ -4165,24 +4503,39 @@ def patch_atom_diffusion_module(
                     except Exception:
                         epoch_key = (id(self_mod), 0)
 
+                    read_log: list[Any] = []
+
                     def _precond_step(*d_args: Any, **all_kw: Any) -> Any:
                         call_args, call_kwargs = _build_precond_call(
-                            d_args, all_kw, pos_order, has_nc
+                            d_args,
+                            all_kw,
+                            pos_order,
+                            has_nc,
+                            opaque_map=opaque_map,
+                            read_log=read_log,
                         )
                         with _enter_boltz2_hoist_scope(self_mod, p_bind_fn, call_args, call_kwargs):
                             return _invoke_orig_attr(orig_p_attr, p_kind, self_mod, call_args, call_kwargs)
 
-                    return p_runner.run_step(
-                        _precond_step,
-                        dyn_args,
-                        dynamic_kwargs=dyn_kw,
-                        semi_static_kwargs=semi_kw,
-                        static_kwargs=static_kw,
-                        epoch_key=epoch_key,
-                        clone_output=True,
-                        allow_inference_semi_static=hoist_inference_tensors_enabled(),
-                        weight_module=self_mod,
-                    )
+                    try:
+                        step_out = p_runner.run_step(
+                            _precond_step,
+                            dyn_args,
+                            dynamic_kwargs=dyn_kw,
+                            semi_static_kwargs=semi_kw,
+                            static_kwargs=static_kw,
+                            epoch_key=epoch_key,
+                            clone_output=True,
+                            allow_inference_semi_static=hoist_inference_tensors_enabled(),
+                            weight_module=self_mod,
+                        )
+                    except _OpaqueMetadataRead:
+                        with _enter_boltz2_hoist_scope(self_mod, p_bind_fn, args, kwargs):
+                            return _invoke_orig_attr(orig_p_attr, p_kind, self_mod, args, kwargs)
+                    if read_log:
+                        with _enter_boltz2_hoist_scope(self_mod, p_bind_fn, args, kwargs):
+                            return _invoke_orig_attr(orig_p_attr, p_kind, self_mod, args, kwargs)
+                    return step_out
 
                 if callable(p_meta):
                     try:
@@ -5735,7 +6088,7 @@ def patch_diffusion_transformer_module(
                 plugin_name,
                 op_name,
                 self_mod,
-                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs),
+                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
                 a_out,
             )
             if not is_verify_declined(plugin_name, op_name, self_mod):
@@ -6678,7 +7031,7 @@ def patch_module(
                     "boltz2",
                     op_name,
                     self_mod,
-                    lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs),
+                    lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
                     (s_out, z_out),
                 )
                 if not is_verify_declined("boltz2", op_name, self_mod):
@@ -6783,7 +7136,7 @@ def patch_module(
                     "boltz2",
                     op_name,
                     self_mod,
-                    lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs),
+                    lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
                     z_out,
                 )
                 if not is_verify_declined("boltz2", op_name, self_mod):
@@ -6928,7 +7281,7 @@ def patch_module(
                 "boltz2",
                 op_name,
                 self_mod,
-                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs),
+                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
                 cand_out,
             )
             if not is_verify_declined("boltz2", op_name, self_mod):
@@ -7367,6 +7720,7 @@ class Boltz2Plugin(UpstreamPlugin):
         for inst in insts:
             _reset_diff_graph_runner(inst)
             unpatch_module(inst)
+        clear_boltz2_workspaces()
         PATCH_MANAGER.unpatch_plugin(self.name)
         self._patched_symbols.clear()
         self._active = False

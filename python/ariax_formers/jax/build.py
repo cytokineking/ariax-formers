@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -26,6 +27,39 @@ from ariax_formers.core.paths import csrc_root as _afm_csrc_root, find_csrc_root
 
 CORE_SONAME_MAJOR = _wheel.CORE_API_VERSION
 _PACKAGED_LIB_DIR = _wheel.LIB_DIR
+
+_HEAVY_DEVICE_TU_EXACT: tuple[str, ...] = (
+    "triattn_sm90a_w8_tu.cu",
+    "trimul_sm90a_k2_tma_tu.cu",
+    "pair_trans_sm90a_tu.cu",
+    "pf_wide_diff_sm90a_tu.cu",
+    "msa_diff_atom_bwd_tu.cu",
+)
+_HEAVY_DEVICE_TU_PREFIXES: tuple[str, ...] = (
+    "triattn_sm120a_",
+    "trimul_sm120a_",
+)
+
+
+def _lpt_tu_sort_key(item: dict[str, Any]) -> tuple[int, int, int, str]:
+    src = Path(item["src"])
+    name = src.name
+    try:
+        size = int(src.stat().st_size)
+    except OSError:
+        size = 0
+    if item.get("kind") == "device":
+        if name in _HEAVY_DEVICE_TU_EXACT:
+            return (0, _HEAVY_DEVICE_TU_EXACT.index(name), -size, name)
+        if name.startswith(_HEAVY_DEVICE_TU_PREFIXES):
+            return (0, len(_HEAVY_DEVICE_TU_EXACT), -size, name)
+        return (1, 0, -size, name)
+    return (2, 0, -size, name)
+
+
+def _sort_tus_lpt(to_compile: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order TUs longest-processing-time-first so multi-minute Hopper/Blackwell kernels start at t=0."""
+    return sorted(to_compile, key=_lpt_tu_sort_key)
 
 
 def _csrc_paths() -> dict[str, Path]:
@@ -125,8 +159,69 @@ _PTXAS_REGS_RE = re.compile(r"ptxas\s+info\s*:\s*Used\s+(\d+)\s+registers")
 # Process-wide build concurrency & atomic locking (mirrors cuda_foldjet)
 # ---------------------------------------------------------------------------
 
+def _available_ram_gib() -> float:
+    """Return available host RAM in GiB respecting Linux cgroup v2/v1 limits."""
+    avail_bytes: int | None = None
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        avail_bytes = int(parts[1]) * 1024
+                    break
+    except Exception:
+        pass
+    for max_path, cur_path in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ):
+        try:
+            mp = Path(max_path)
+            cp = Path(cur_path)
+            if not (mp.is_file() and cp.is_file()):
+                continue
+            raw_max = mp.read_text(encoding="utf-8").strip()
+            if not raw_max or raw_max == "max":
+                continue
+            lim = int(raw_max)
+            if lim <= 0 or lim >= (1 << 50):
+                continue
+            used = int(cp.read_text(encoding="utf-8").strip())
+            if max_path == "/sys/fs/cgroup/memory.max":
+                try:
+                    stat_p = Path("/sys/fs/cgroup/memory.stat")
+                    if stat_p.is_file():
+                        for line in stat_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            if line.startswith("inactive_file "):
+                                parts = line.split()
+                                if len(parts) >= 2 and parts[1].isdigit():
+                                    used = max(0, used - int(parts[1]))
+                                break
+                except Exception:
+                    pass
+            cg_avail = max(0, lim - used)
+            avail_bytes = cg_avail if avail_bytes is None else min(avail_bytes, cg_avail)
+            break
+        except Exception:
+            continue
+    if avail_bytes is None:
+        return 0.0
+    return avail_bytes / float(1 << 30)
+
+
+def _auto_nvcc_jobs() -> int:
+    cpu_avail = os.cpu_count() or 4
+    avail_gib = _available_ram_gib()
+    if avail_gib > 0.0:
+        return max(2, min(16, cpu_avail, int(avail_gib // 2.5)))
+    return max(2, min(16, cpu_avail))
+
+
 def _nvcc_jobs() -> int:
     from ariax_formers.core import env as _afm_env
+
     raw = (_afm_env.get_env_str("AFM_NVCC_JOBS", ("BC2_CUDA_FOLDJET_NVCC_JOBS",), "") or "").strip()
     if raw:
         try:
@@ -135,7 +230,17 @@ def _nvcc_jobs() -> int:
                 return n
         except ValueError:
             pass
-    return 4
+    # Delegate to afm_env.nvcc_jobs() when it provides auto-scaling; fall back to
+    # the local RAM/cgroup-v2-safe formula pre-merge (where afm_env hardcoded 4).
+    afm_fn = getattr(_afm_env, "nvcc_jobs", None)
+    if callable(afm_fn):
+        try:
+            val = int(afm_fn())
+            if val != 4:
+                return max(1, val)
+        except Exception:
+            pass
+    return _auto_nvcc_jobs()
 
 
 _nvcc_slots = threading.Condition()
@@ -578,44 +683,76 @@ def _cuda_include_major(inc_dir: Path | str, *, is_nvidia_pkg: bool = False) -> 
     return None
 
 
+_REQUIRED_CUDA_HEADERS = ("cuda_runtime.h", "cublas_v2.h", "crt/host_defines.h")
+
+
+def _has_required_cuda_headers(inc_dirs: Sequence[str]) -> bool:
+    return all(any((Path(d) / rel).is_file() for d in inc_dirs) for rel in _REQUIRED_CUDA_HEADERS)
+
+
 def _cuda_include_dirs(*, nvcc: str | None = None) -> list[str]:
     dirs: list[str] = []
+
+    def _add_dir(p: Path, *, check_major: int | None = None, is_nvidia_pkg: bool = False) -> bool:
+        if not p.is_dir():
+            return False
+        sp = str(p)
+        if sp in dirs:
+            return False
+        if check_major is not None:
+            cand_maj = _cuda_include_major(p, is_nvidia_pkg=is_nvidia_pkg)
+            if cand_maj is not None and cand_maj != check_major:
+                return False
+        dirs.append(sp)
+        return True
+
     toolkit = _nvcc_toolkit_root(nvcc)
-    tk_has_crt_or_rt = False
-    if toolkit is not None:
-        tk_inc = toolkit / "include"
-        if (tk_inc / "cuda_runtime.h").is_file() and (tk_inc / "cublas_v2.h").is_file():
-            return [str(tk_inc)]
-        if tk_inc.is_dir():
-            dirs.append(str(tk_inc))
-            tk_has_crt_or_rt = (
-                (tk_inc / "cuda_runtime.h").is_file()
-                or (tk_inc / "crt" / "host_config.h").is_file()
-            )
     nvcc_major = _detect_nvcc_cuda_major(nvcc)
     if nvcc_major is None and toolkit is not None:
         nvcc_major = _cuda_include_major(toolkit / "include")
-    for cand in ("/usr/local/cuda/include", "/usr/local/cuda-13/include", "/usr/local/cuda-12/include"):
-        if not os.path.isdir(cand) or cand in dirs:
+    tk_has_crt_or_rt = False
+    if toolkit is not None:
+        tk_cands = [toolkit / "include", *sorted(toolkit.glob("targets/*/include"))]
+        for tk_inc in tk_cands:
+            if _add_dir(tk_inc):
+                if (
+                    (tk_inc / "cuda_runtime.h").is_file()
+                    or (tk_inc / "crt" / "host_config.h").is_file()
+                    or (tk_inc / "crt" / "host_defines.h").is_file()
+                ):
+                    tk_has_crt_or_rt = True
+        if _has_required_cuda_headers(dirs):
+            return dirs
+    seen_prefixes: set[str] = set()
+    for raw_prefix in (sys.prefix, os.environ.get("CONDA_PREFIX", "")):
+        if not raw_prefix:
             continue
-        if nvcc_major is not None:
-            cand_maj = _cuda_include_major(cand)
-            if cand_maj is not None and cand_maj != nvcc_major:
-                continue
-        dirs.append(cand)
+        pref = Path(raw_prefix)
+        pref_key = str(pref)
+        if pref_key in seen_prefixes or not pref.is_dir():
+            continue
+        seen_prefixes.add(pref_key)
+        for p_inc in (pref / "include", *sorted(pref.glob("targets/*/include"))):
+            if _add_dir(p_inc, check_major=nvcc_major):
+                if (
+                    (p_inc / "cuda_runtime.h").is_file()
+                    or (p_inc / "crt" / "host_config.h").is_file()
+                    or (p_inc / "crt" / "host_defines.h").is_file()
+                ):
+                    tk_has_crt_or_rt = True
+        if _has_required_cuda_headers(dirs):
+            return dirs
+    for cand in ("/usr/local/cuda/include", "/usr/local/cuda-13/include", "/usr/local/cuda-12/include"):
+        _add_dir(Path(cand), check_major=nvcc_major)
+    if _has_required_cuda_headers(dirs):
+        return dirs
     try:
         import nvidia  # type: ignore[import-not-found]
         for root in getattr(nvidia, "__path__", ()):
             for p in sorted(Path(root).glob("*/include")):
-                if not p.is_dir() or str(p) in dirs:
-                    continue
                 if p.parent.name == "cuda_nvcc" and tk_has_crt_or_rt:
                     continue
-                if nvcc_major is not None:
-                    cand_maj = _cuda_include_major(p, is_nvidia_pkg=True)
-                    if cand_maj is not None and cand_maj != nvcc_major:
-                        continue
-                dirs.append(str(p))
+                _add_dir(p, check_major=nvcc_major, is_nvidia_pkg=True)
     except Exception:
         pass
     return dirs
@@ -1251,6 +1388,365 @@ def jax_ffi_source_digest(
     return h.hexdigest()[:16]
 
 
+def write_jax_ffi_manifest(
+    so_path: Path,
+    *,
+    arch_tag: str,
+    core_so_path: Path,
+    core_digest: str,
+    jax_tag: str | None = None,
+    jaxlib_tag: str | None = None,
+    ffi_digest: str | None = None,
+    abi_version: int = TC2_TRUNK_ABI_VERSION,
+) -> Path:
+    """Write validated sidecar ``.manifest.json`` alongside ``libariax_formers_jax_ffi_*.so``."""
+    raw_jtag = _jax_version_tag() if jax_tag is None else str(jax_tag)
+    raw_jltag = _jaxlib_abi_tag() if jaxlib_tag is None else str(jaxlib_tag)
+    mpath = core_manifest_path(so_path)
+    _write_json_atomic(
+        mpath,
+        {
+            "kind": "jax_ffi",
+            "arch": arch_tag,
+            "jax_tag": _sanitize_tag(raw_jtag),
+            "jax_version": raw_jtag,
+            "jaxlib_tag": raw_jltag,
+            "core_digest": core_digest,
+            "core_so_filename": core_so_path.name,
+            "ffi_digest": ffi_digest or "",
+            "abi_version": int(abi_version),
+            "so_filename": so_path.name,
+        },
+    )
+    return mpath
+
+
+def _read_dso_sidecar(so_path: Path) -> dict[str, Any] | None:
+    mpath = core_manifest_path(so_path)
+    if not mpath.is_file():
+        return None
+    try:
+        data = json.loads(mpath.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _detect_target_arch_tag_safe() -> str | None:
+    try:
+        from ariax_formers.core import cuda_env as _cuda_env
+
+        cc = _cuda_env.cuda_compute_capability()
+        if cc and len(cc) >= 2 and int(cc[0]) > 0:
+            return arch_flags((int(cc[0]), int(cc[1])))[0]
+    except Exception:
+        pass
+    return None
+
+
+def _filter_so_candidates_clean(matches: Sequence[str]) -> list[Path]:
+    seen: set[str] = set()
+    out: list[Path] = []
+    for raw in sorted(matches):
+        p = Path(raw)
+        if p.name.endswith((".lock", ".tmp")):
+            continue
+        sp = str(p)
+        if sp not in seen:
+            seen.add(sp)
+            out.append(p)
+    return out
+
+
+_FFI_NAME_RE = re.compile(r"^libariax_formers_jax_ffi_([^_]+)_([^_]+)_([0-9a-zA-Z]+)\.so$")
+
+
+def select_core_so_compatible(
+    directory: Path,
+    *,
+    arch_tag: str | None,
+    expected_source_digest: str | None = None,
+    abi_version: int = TC2_TRUNK_ABI_VERSION,
+) -> Path | None:
+    """Select a manifest-verified compatible core DSO from *directory* (never lexical ``matches[-1]``)."""
+    if not arch_tag or not directory.is_dir():
+        return None
+    matches: list[str] = []
+    for pat in (
+        f"libariax_formers_core_{arch_tag}.so*",
+        f"libariax_formers_core_{arch_tag}_*.so*",
+        f"libariax_formers_core_{arch_tag}*.dylib",
+    ):
+        matches.extend(glob.glob(str(directory / pat)))
+    cands = _filter_so_candidates_clean(matches)
+    valid: list[Path] = []
+    for cand in cands:
+        sidecar = _read_dso_sidecar(cand)
+        if sidecar is None:
+            continue
+        if sidecar.get("kind") != "core":
+            continue
+        if sidecar.get("arch") != arch_tag:
+            continue
+        try:
+            if int(sidecar.get("abi_version", -1)) != int(abi_version):
+                continue
+        except (TypeError, ValueError):
+            continue
+        if expected_source_digest is not None and sidecar.get("source_only_digest") != expected_source_digest:
+            continue
+        valid.append(cand)
+    if not valid:
+        return None
+    if len(valid) == 1:
+        return valid[0]
+    if expected_source_digest is None:
+        # Refuse ambiguous selection without source_only_digest verification.
+        return None
+    return max(valid, key=lambda p: p.stat().st_mtime_ns if p.exists() else 0)
+
+
+def resolve_core_so(
+    explicit_path: str | Path | None = None,
+    *,
+    arch_tag: str | None = None,
+    expected_source_digest: str | None = None,
+    pkg_lib_dir: Path | None = None,
+    cache_dir: Path | None = None,
+) -> Path | None:
+    """Shared compatible-core DSO resolver for ``pairformer_ops`` and ``mpnn_ops``."""
+    from ariax_formers.core import env as _afm_env
+
+    eff_explicit = explicit_path
+    if eff_explicit is None:
+        env_override = _afm_env.get_env_str("AFM_CORE_SO", default=None)
+        eff_explicit = env_override if env_override else None
+    if eff_explicit is not None:
+        p = Path(eff_explicit)
+        if not p.is_file():
+            return None
+        sidecar = _read_dso_sidecar(p)
+        if sidecar is not None:
+            if sidecar.get("kind") not in (None, "core"):
+                return None
+            if arch_tag is not None and sidecar.get("arch") not in (None, arch_tag):
+                return None
+            if expected_source_digest is not None and sidecar.get("source_only_digest") != expected_source_digest:
+                return None
+        return p
+
+    target_arch = arch_tag if arch_tag is not None else _detect_target_arch_tag_safe()
+    eff_pkg_dir = _PACKAGED_LIB_DIR if pkg_lib_dir is None else Path(pkg_lib_dir)
+    if eff_pkg_dir.is_dir():
+        manifest_path = eff_pkg_dir / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                core_candidates: list[Path] = []
+                for entry in manifest.get("binaries", ()):
+                    if not isinstance(entry, dict) or entry.get("kind") != "core":
+                        continue
+                    fname = entry.get("filename")
+                    if not isinstance(fname, str) or Path(fname).name != fname:
+                        continue
+                    cand = eff_pkg_dir / fname
+                    if not cand.is_file():
+                        continue
+                    if (
+                        expected_source_digest is not None
+                        and entry.get("source_only_digest") not in (None, expected_source_digest)
+                    ):
+                        continue
+                    if target_arch is not None:
+                        if entry.get("arch_tag") == target_arch:
+                            return cand
+                    else:
+                        core_candidates.append(cand)
+                if target_arch is None and len(core_candidates) == 1:
+                    return core_candidates[0]
+            except Exception:
+                pass
+        elif target_arch is not None:
+            found = select_core_so_compatible(
+                eff_pkg_dir,
+                arch_tag=target_arch,
+                expected_source_digest=expected_source_digest,
+            )
+            if found is not None:
+                return found
+
+    if target_arch is None:
+        return None
+    eff_cache_dir = (Path(_afm_env.cache_root()) / "cuda_trunk") if cache_dir is None else Path(cache_dir)
+    if not eff_cache_dir.is_dir():
+        return None
+    exp_src = expected_source_digest
+    if exp_src is None:
+        try:
+            exp_src = core_source_only_digest(arch_tag=target_arch)
+        except Exception:
+            exp_src = None
+    return select_core_so_compatible(
+        eff_cache_dir,
+        arch_tag=target_arch,
+        expected_source_digest=exp_src,
+    )
+
+
+def select_jax_ffi_so(
+    matches: Sequence[str],
+    *,
+    arch_tag: str | None,
+    jax_tag: str | None,
+    expected_core_digest: str | None = None,
+    expected_jaxlib_tag: str | None = None,
+    abi_version: int = TC2_TRUNK_ABI_VERSION,
+) -> Path | None:
+    """Strictly select a JAX FFI DSO matching exact ``arch_tag``, ``jax_tag``, and metadata."""
+    if not matches or not arch_tag or not jax_tag or jax_tag == "nojax":
+        return None
+    norm_jax_tag = _sanitize_tag(jax_tag)
+    cands = _filter_so_candidates_clean(matches)
+    matched: list[Path] = []
+    for p in cands:
+        m = _FFI_NAME_RE.match(p.name)
+        if m is not None:
+            if m.group(1) != arch_tag or m.group(2) != norm_jax_tag:
+                continue
+        else:
+            if f"_{arch_tag}_" not in p.name or f"_{norm_jax_tag}_" not in p.name:
+                continue
+        sidecar = _read_dso_sidecar(p)
+        if sidecar is not None:
+            if sidecar.get("kind") != "jax_ffi":
+                continue
+            if sidecar.get("arch") != arch_tag:
+                continue
+            sc_jtag = sidecar.get("jax_tag") or _sanitize_tag(str(sidecar.get("jax_version", "")))
+            if sc_jtag != norm_jax_tag:
+                continue
+            try:
+                if int(sidecar.get("abi_version", -1)) != int(abi_version):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if expected_jaxlib_tag and sidecar.get("jaxlib_tag") and sidecar.get("jaxlib_tag") != expected_jaxlib_tag:
+                continue
+            if expected_core_digest is not None and sidecar.get("core_digest") != expected_core_digest:
+                continue
+            core_name = sidecar.get("core_so_filename")
+            if isinstance(core_name, str) and core_name and Path(core_name).name == core_name:
+                if not (p.parent / core_name).is_file():
+                    continue
+        elif expected_core_digest is not None:
+            # Cannot confirm expected core digest without sidecar metadata.
+            continue
+        matched.append(p)
+    if not matched:
+        return None
+    if len(matched) == 1:
+        return matched[0]
+    verified = [p for p in matched if _read_dso_sidecar(p) is not None]
+    if verified:
+        return max(verified, key=lambda p: p.stat().st_mtime_ns if p.exists() else 0)
+    # Refuse ambiguous lexical matches[-1] selection across unidentified binaries.
+    return None
+
+
+def resolve_jax_ffi_so(
+    explicit_path: str | Path | None = None,
+    *,
+    arch_tag: str | None = None,
+    jax_tag: str | None = None,
+    expected_core_digest: str | None = None,
+    expected_jaxlib_tag: str | None = None,
+    pkg_lib_dir: Path | None = None,
+    cache_dir: Path | None = None,
+) -> Path | None:
+    """Shared compatible JAX FFI DSO resolver for ``pairformer_ops`` and ``mpnn_ops``."""
+    from ariax_formers.core import env as _afm_env
+
+    eff_explicit = explicit_path
+    if eff_explicit is None:
+        env_override = _afm_env.get_env_str("AFM_JAX_FFI_SO", default=None)
+        eff_explicit = env_override if env_override else None
+    target_arch = arch_tag if arch_tag is not None else _detect_target_arch_tag_safe()
+    target_jax = _sanitize_tag(jax_tag) if jax_tag is not None else _sanitize_tag(_jax_version_tag())
+    eff_jaxlib = expected_jaxlib_tag
+    if eff_jaxlib is None and "jax" in sys.modules:
+        eff_jaxlib = _jaxlib_abi_tag()
+    if eff_explicit is not None:
+        p = Path(eff_explicit)
+        if not p.is_file():
+            return None
+        sidecar = _read_dso_sidecar(p)
+        if sidecar is not None:
+            if sidecar.get("kind") not in (None, "jax_ffi"):
+                return None
+            if target_arch is not None and sidecar.get("arch") not in (None, target_arch):
+                return None
+            if target_jax not in ("", "nojax"):
+                sc_jtag = sidecar.get("jax_tag") or _sanitize_tag(str(sidecar.get("jax_version", "")))
+                if sc_jtag and sc_jtag != target_jax:
+                    return None
+            if expected_core_digest is not None and sidecar.get("core_digest") != expected_core_digest:
+                return None
+        return p
+
+    eff_pkg_dir = _PACKAGED_LIB_DIR if pkg_lib_dir is None else Path(pkg_lib_dir)
+    if eff_pkg_dir.is_dir():
+        manifest_path = eff_pkg_dir / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                ffi_cands: list[Path] = []
+                for entry in manifest.get("binaries", ()):
+                    if not isinstance(entry, dict) or entry.get("kind") != "jax_ffi":
+                        continue
+                    fname = entry.get("filename")
+                    if not isinstance(fname, str) or Path(fname).name != fname:
+                        continue
+                    cand = eff_pkg_dir / fname
+                    if not cand.is_file():
+                        continue
+                    if target_arch is not None and entry.get("arch_tag") not in (None, target_arch):
+                        continue
+                    ent_jax = entry.get("jax_version") or entry.get("jax_tag")
+                    if ent_jax and target_jax not in ("", "nojax") and _sanitize_tag(str(ent_jax)) != target_jax:
+                        continue
+                    if expected_core_digest is not None and entry.get("core_digest") not in (None, expected_core_digest):
+                        continue
+                    ffi_cands.append(cand)
+                if len(ffi_cands) == 1:
+                    return ffi_cands[0]
+            except Exception:
+                pass
+        else:
+            wheel_so = eff_pkg_dir / "libariax_formers_jax_ffi.so"
+            if wheel_so.is_file():
+                sidecar = _read_dso_sidecar(wheel_so)
+                if sidecar is None:
+                    return wheel_so
+                if (
+                    (target_arch is None or sidecar.get("arch") in (None, target_arch))
+                    and (target_jax in ("", "nojax") or sidecar.get("jax_tag") in (None, target_jax))
+                    and (expected_core_digest is None or sidecar.get("core_digest") == expected_core_digest)
+                ):
+                    return wheel_so
+
+    eff_cache_dir = (Path(_afm_env.cache_root()) / "cuda_trunk") if cache_dir is None else Path(cache_dir)
+    if not eff_cache_dir.is_dir():
+        return None
+    matches = glob.glob(str(eff_cache_dir / "libariax_formers_jax_ffi*.so"))
+    return select_jax_ffi_so(
+        matches,
+        arch_tag=target_arch,
+        jax_tag=target_jax,
+        expected_core_digest=expected_core_digest,
+        expected_jaxlib_tag=eff_jaxlib,
+    )
+
+
 def prebuilt_trunk_libs(arch_tag: str) -> tuple[Path, Path] | None:
     """Resolve a complete core + JAX FFI DSO pair without importing a framework or compiler.
 
@@ -1777,19 +2273,20 @@ def build_core_lib(
             errors: list[str] = []
             ptxas_stderr_chunks: list[str] = []
             if to_compile:
+                workers = max(1, min(len(to_compile), _nvcc_jobs()))
                 if not _afm_env.get_env_bool("AFM_QUIET", default=False) and not _afm_env.no_banner_enabled():
                     try:
                         sys.stderr.write(
                             f"[ariax-formers] Compiling native CUDA kernels for {arch_tag} "
-                            f"(one-time build into {so_path.parent}, ~60-90s)...\n"
+                            f"({len(to_compile)} TUs across {workers} workers into {so_path.parent})...\n"
                         )
                         sys.stderr.flush()
                     except Exception:
                         pass
-                workers = max(1, min(len(to_compile), _nvcc_jobs()))
+                ordered_compile = _sort_tus_lpt(to_compile)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                     futs: list[tuple[dict[str, Any], concurrent.futures.Future[Any]]] = []
-                    for item in to_compile:
+                    for item in ordered_compile:
                         if item["kind"] == "host":
                             fut = pool.submit(
                                 _compile_host_tu, cxx, h_flags, item["src"], obj_dir,
@@ -1934,6 +2431,15 @@ def build_jax_ffi_lib(
                         f"JAX FFI link failed ({' '.join(link_cmd)}):\nSTDOUT:\n{lproc.stdout}\nSTDERR:\n{lproc.stderr}"
                     )
             os.replace(tmp_so, ffi_so_path)
+            write_jax_ffi_manifest(
+                ffi_so_path,
+                arch_tag=arch_tag,
+                core_so_path=core_so_path,
+                core_digest=core_digest,
+                jax_tag=_jax_version_tag(),
+                jaxlib_tag=_jaxlib_abi_tag(),
+                ffi_digest=ffi_digest,
+            )
         finally:
             if tmp_so.exists():
                 try:

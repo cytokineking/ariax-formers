@@ -181,6 +181,87 @@ class FallbackReason(IntFlag):
     C_Z_NOT_128 = 1 << 6
 
 
+class AfmPfStatus(IntEnum):
+    """Exact mirror of ``AfmPfStatus`` in ``csrc/core/abi/afm_pairformer_v2_api.h``."""
+
+    OK = 0
+    ERR_INVALID_ARG = 1
+    ERR_UNSUPPORTED = 2
+    ERR_OOM = 3
+    ERR_CUDA = 4
+    ERR_OVERFLOW = 5
+    ERR_UNSUPPORTED_ARCH = 6
+    ERR_INTERNAL = 7
+
+
+_AFM_PF_STATUS_NAMES: dict[int, str] = {
+    int(AfmPfStatus.OK): "OK",
+    int(AfmPfStatus.ERR_INVALID_ARG): "INVALID_ARG",
+    int(AfmPfStatus.ERR_UNSUPPORTED): "UNSUPPORTED",
+    int(AfmPfStatus.ERR_OOM): "OOM",
+    int(AfmPfStatus.ERR_CUDA): "CUDA",
+    int(AfmPfStatus.ERR_OVERFLOW): "OVERFLOW",
+    int(AfmPfStatus.ERR_UNSUPPORTED_ARCH): "UNSUPPORTED_ARCH",
+    int(AfmPfStatus.ERR_INTERNAL): "INTERNAL",
+}
+
+
+def afm_pf_status_str(rc: int, *, arch_id: int = 0, op_flags: int = 0) -> str:
+    """Decode an ``AfmPfStatus`` integer into a human-readable message with SM hints."""
+    code = int(rc)
+    name = _AFM_PF_STATUS_NAMES.get(code, f"UNKNOWN({code})")
+    flags = int(op_flags)
+    if code == int(AfmPfStatus.ERR_UNSUPPORTED_ARCH) and flags:
+        if flags & int(OpFlag.FAST_MXFP8 | OpFlag.TRIMUL_MXFP8):
+            return f"{name} (code={code}, arch_id={int(arch_id)}; FAST_MXFP8/TRIMUL_MXFP8 require sm_120a)"
+        if flags & int(OpFlag.FAST_FP8_F16 | OpFlag.COMP_HBM_STORAGE | OpFlag.DIFF_PRECOMP_E4M3_BIAS):
+            return f"{name} (code={code}, arch_id={int(arch_id)}; FP8/E4M3 flags require sm_89+)"
+    if int(arch_id) > 0:
+        return f"{name} (code={code}, arch_id={int(arch_id)})"
+    return f"{name} (code={code})"
+
+
+def _arch_tag_from_id(arch_id: int) -> str | None:
+    aid = int(arch_id)
+    if aid <= 0:
+        return None
+    if aid in (90, 100, 120):
+        return f"sm_{aid}a"
+    return f"sm_{aid}"
+
+
+def _load_torch_ext_for_device(device: torch.device, *, allow_build: bool = False) -> Any | None:
+    arch_tag = _detect_arch_tag_for_device(device) if device.type == "cuda" else None
+    if arch_tag is not None:
+        return load_torch_ext(arch_tag=arch_tag, allow_build=allow_build)
+    return load_torch_ext(allow_build=allow_build)
+
+
+def _check_cuda_sm_requirement(
+    device: torch.device,
+    *,
+    min_arch: int,
+    feature: str,
+    arch_id: int = 0,
+) -> None:
+    if device.type != "cuda" and int(arch_id) <= 0:
+        return
+    eff_arch = int(arch_id) if int(arch_id) > 0 else _detect_arch_id_for_device(device)
+    if eff_arch is not None and int(eff_arch) < int(min_arch):
+        tag = "sm_120a" if int(min_arch) >= 120 else f"sm_{int(min_arch)}+"
+        raise UnsupportedCudaArchError(
+            f"{feature} requires {tag} (got sm_{int(eff_arch)} on {device})"
+        )
+
+
+def _check_esmc_fp8_sm(device: torch.device, fp8_weight_mode: int, *, arch_id: int = 0) -> None:
+    mode = int(fp8_weight_mode)
+    if mode == int(EsmcFp8Mode.WEIGHT_E4M3):
+        _check_cuda_sm_requirement(device, min_arch=89, feature="EsmcFp8Mode.WEIGHT_E4M3", arch_id=arch_id)
+    elif mode == int(EsmcFp8Mode.MXFP8_BLK32):
+        _check_cuda_sm_requirement(device, min_arch=120, feature="EsmcFp8Mode.MXFP8_BLK32", arch_id=arch_id)
+
+
 _NATIVE_PF_LOCK = threading.RLock()
 _ROUTE_STATE = threading.local()
 _LAST_CUDA_EXT: Any | None = None
@@ -820,6 +901,50 @@ def _adaln_ref(
     gamma = torch.sigmoid(_linear_f32(s_norm, weights[f"{prefix}.gamma.w"], weights.get(f"{prefix}.gamma.b")))
     beta = _linear_f32(s_norm, weights[f"{prefix}.beta.w"], weights.get(f"{prefix}.beta.b"))
     return gamma * a_norm + beta
+
+
+_KV_ADALN_REF_ALIASES: dict[str, tuple[str, ...]] = {
+    "ln_s.w": ("ln_s.w", "s_ln_s", "ln_s_scale"),
+    "gamma.w": ("gamma.w", "g_w", "gamma_w"),
+    "gamma.b": ("gamma.b", "g_b", "gamma_b"),
+    "beta.w": ("beta.w", "b_w", "beta_w"),
+    "beta.b": ("beta.b", "b_b", "beta_b"),
+}
+
+
+def _adaln_kv_ref(
+    a: torch.Tensor,
+    s_cond: torch.Tensor,
+    weights: Mapping[str, torch.Tensor],
+    block_idx: int,
+    *,
+    eps: float,
+    is_rms: bool = False,
+) -> torch.Tensor:
+    prefixes = (
+        f"b{block_idx}.apb.adaln_kv",
+        f"b{block_idx}.kv_adaln",
+        f"b{block_idx}.adaln_kv",
+    )
+    resolved: dict[str, torch.Tensor] = {}
+    chosen_prefix = prefixes[0]
+    for pfx in prefixes:
+        if any(
+            f"{pfx}.{alias}" in weights
+            for aliases in _KV_ADALN_REF_ALIASES.values()
+            for alias in aliases
+        ):
+            chosen_prefix = pfx
+            for canon, aliases in _KV_ADALN_REF_ALIASES.items():
+                for alias in aliases:
+                    key = f"{pfx}.{alias}"
+                    if key in weights:
+                        resolved[f"{pfx}.{canon}"] = weights[key]
+                        break
+            break
+    if not resolved:
+        return _adaln_ref(a, s_cond, weights, chosen_prefix, eps=eps, is_rms=is_rms)
+    return _adaln_ref(a, s_cond, resolved, chosen_prefix, eps=eps, is_rms=is_rms)
 
 
 def _apb_ref(
@@ -1607,10 +1732,15 @@ def pack_pairformer_slab(
 ) -> torch.Tensor:
     """Pack block weights into a native CUDA C-ABI v2.1 slab (or CPU ref slab fallback)."""
     dev = torch.device(device)
+    if int(c_m) > 0 and int(model_kind) != int(ModelKind.MSA_PAIRFORMER):
+        raise ValueError(
+            f"c_m={int(c_m)} > 0 is only valid for ModelKind.MSA_PAIRFORMER ({int(ModelKind.MSA_PAIRFORMER)}), "
+            f"got model_kind={int(model_kind)}"
+        )
     eff_c_cond = int(c_s_cond) if (int(c_s_cond) > 0 and int(c_s_cond) != int(c_s)) else 0
     _ = norm_kind  # Passed explicitly to CUDA/ref dispatch when NormKind.RMS is used.
     if dev.type == "cuda":
-        ext = load_torch_ext(allow_build=True)
+        ext = _load_torch_ext_for_device(dev, allow_build=True)
         if ext is not None and int(ext.afm_torch_has_cuda()) == 1:
             if int(trans_factor) not in (2, 4):
                 raise ValueError(f"trans_factor must be 2 or 4 for native CUDA packing, got {trans_factor}")
@@ -2411,28 +2541,33 @@ def diff_transformer_fwd(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     _validate_mask_flags(op_flags)
     eff_c_s_cond = int(c_s_cond) if int(c_s_cond) > 0 else int(s_cond.shape[-1])
+    eff_z_bias = z_bias
+    eff_flags = int(op_flags)
+    if (eff_flags & int(OpFlag.SINGLE_PRECOMPUTED_BIAS)) and eff_z_bias.ndim == 4:
+        if int(eff_z_bias.shape[0]) == int(n_blocks):
+            eff_flags |= int(OpFlag.SINGLE_PER_BLOCK_BIAS)
+        elif int(eff_z_bias.shape[0]) == 1 and int(n_blocks) > 1:
+            eff_z_bias = eff_z_bias.squeeze(0)
+            eff_flags &= ~int(OpFlag.SINGLE_PER_BLOCK_BIAS)
     ext = _maybe_cuda_ext(a)
     if ext is not None:
-        eff_flags = int(op_flags)
-        if (eff_flags & int(OpFlag.SINGLE_PRECOMPUTED_BIAS)) and z_bias.ndim == 4:
-            eff_flags |= int(OpFlag.SINGLE_PER_BLOCK_BIAS)
         sm_arg, _ = _strip_redundant_masks_for_cuda(seq_mask, None, eff_flags, a.device)
         if int(c_s_cond) == 0 and int(norm_kind) == 0 and eff_c_s_cond == int(a.shape[-1]):
             if pair_bias_scales is None:
                 out = ext.afm_torch_diff_transformer_fwd(
-                    a, s_cond, z_bias, sm_arg, weight_slab, cublas_ws,
+                    a, s_cond, eff_z_bias, sm_arg, weight_slab, cublas_ws,
                     model_kind, eff_flags, n_blocks, h_s, d_s, single_trans_hidden,
                     eps_norm, attn_mask_bias, save_for_bwd,
                 )
             else:
                 out = ext.afm_torch_diff_transformer_fwd(
-                    a, s_cond, z_bias, sm_arg, weight_slab, cublas_ws,
+                    a, s_cond, eff_z_bias, sm_arg, weight_slab, cublas_ws,
                     model_kind, eff_flags, n_blocks, h_s, d_s, single_trans_hidden,
                     eps_norm, attn_mask_bias, save_for_bwd, pair_bias_scales,
                 )
         else:
             out = ext.afm_torch_diff_transformer_fwd(
-                a, s_cond, z_bias, sm_arg, weight_slab, cublas_ws,
+                a, s_cond, eff_z_bias, sm_arg, weight_slab, cublas_ws,
                 model_kind, eff_flags, n_blocks, h_s, d_s, single_trans_hidden,
                 eps_norm, attn_mask_bias, save_for_bwd, pair_bias_scales,
                 eff_c_s_cond, int(norm_kind),
@@ -2441,8 +2576,8 @@ def diff_transformer_fwd(
         return out
     _, weights = unpack_ref_slab(weight_slab, device=a.device)
     a_out = _run_diff_transformer_ref(
-        a, s_cond, z_bias, seq_mask, weights,
-        op_flags=op_flags, n_blocks=n_blocks, h_s=h_s, d_s=d_s,
+        a, s_cond, eff_z_bias, seq_mask, weights,
+        op_flags=eff_flags, n_blocks=n_blocks, h_s=h_s, d_s=d_s,
         eps_norm=eps_norm, attn_mask_bias=attn_mask_bias,
         pair_bias_scales=pair_bias_scales,
         c_s_cond=eff_c_s_cond,
@@ -2540,7 +2675,7 @@ def _run_pairformer_bwd_ref(
         "float eps_norm, float attn_mask_bias, bool norm_has_offset, int vram_budget_bytes=0) -> (Tensor, Tensor)"
     ),
 )
-def pairformer_bwd(
+def _pairformer_bwd_custom_op(
     ds_out: torch.Tensor,
     dz_out: torch.Tensor,
     s: torch.Tensor,
@@ -2588,6 +2723,47 @@ def pairformer_bwd(
         )
         _record_native_pf_hit("pairformer_bwd", ext)
         return out
+    raise RuntimeError(
+        "Direct torch.ops.ariax_formers.pairformer_bwd requires a loaded CUDA extension; "
+        "call ariax_formers.torch.ops.pairformer_bwd(...) for CPU/reference fallback "
+        "(PyTorch custom_op excludes Autograd dispatch keys)."
+    )
+
+
+def pairformer_bwd(
+    ds_out: torch.Tensor,
+    dz_out: torch.Tensor,
+    s: torch.Tensor,
+    z: torch.Tensor,
+    seq_mask: torch.Tensor,
+    pair_mask: torch.Tensor,
+    weight_slab: torch.Tensor,
+    cublas_ws: torch.Tensor,
+    tape: torch.Tensor,
+    model_kind: int,
+    op_flags: int,
+    n_blocks: int,
+    c_z_mid: int,
+    h_tri: int,
+    d_tri: int,
+    h_s: int,
+    d_s: int,
+    pair_trans_hidden: int,
+    single_trans_hidden: int,
+    eps_norm: float,
+    attn_mask_bias: float,
+    norm_has_offset: bool,
+    vram_budget_bytes: int = 0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Dispatch Pairformer backward: CPU/non-native runs outside ``@custom_op`` TLS."""
+    _validate_mask_flags(op_flags)
+    if _maybe_cuda_ext(z) is not None:
+        return torch.ops.ariax_formers.pairformer_bwd(
+            ds_out, dz_out, s, z, seq_mask, pair_mask, weight_slab, cublas_ws, tape,
+            model_kind, op_flags, n_blocks, c_z_mid, h_tri, d_tri, h_s, d_s,
+            pair_trans_hidden, single_trans_hidden, eps_norm, attn_mask_bias, norm_has_offset,
+            int(vram_budget_bytes),
+        )
     return _run_pairformer_bwd_ref(
         ds_out, dz_out, s, z, seq_mask, pair_mask, weight_slab,
         op_flags=op_flags, n_blocks=n_blocks, h_tri=h_tri, d_tri=d_tri,
@@ -2818,7 +2994,8 @@ def pack_esmc_slab(
             raise UnsupportedCudaArchError(
                 f"Unsupported or unknown CUDA architecture for device {dev}"
             )
-        ext = load_torch_ext(allow_build=True)
+        _check_esmc_fp8_sm(dev, int(fp8_weight_mode), arch_id=int(eff_arch_chk))
+        ext = _load_torch_ext_for_device(dev, allow_build=True)
         if ext is not None and int(ext.afm_torch_has_cuda()) == 1:
             eff_arch = int(eff_arch_chk)
             sz = ext.afm_torch_esmc_query_sizes(
@@ -3060,6 +3237,7 @@ def esmc_fwd(
     op_flags: int = 0,
     vram_budget_bytes: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _check_esmc_fp8_sm(x.device, int(fp8_weight_mode))
     ext = _maybe_cuda_ext(x)
     if ext is not None:
         out = ext.afm_torch_esmc_fwd(
@@ -3141,6 +3319,45 @@ def _esmc_fwd_fake(
         "int op_flags=0, int vram_budget_bytes=0) -> Tensor"
     ),
 )
+def _esmc_bwd_custom_op(
+    dx_out: torch.Tensor,
+    x: torch.Tensor,
+    sequence_id: torch.Tensor,
+    weight_slab: torch.Tensor,
+    cublas_ws: torch.Tensor,
+    tape: torch.Tensor,
+    n_layers: int,
+    n_heads: int,
+    ff_hidden: int,
+    fp8_weight_mode: int,
+    seq_id_kind: int,
+    residue_scaling_factor: float,
+    rope_base: float,
+    ln_eps: float,
+    attn_ln_has_bias: bool,
+    ffn_ln_has_bias: bool,
+    x_in_is_fp32: bool,
+    op_flags: int = 0,
+    vram_budget_bytes: int = 0,
+) -> torch.Tensor:
+    _check_esmc_fp8_sm(dx_out.device, int(fp8_weight_mode))
+    ext = _maybe_cuda_ext(dx_out)
+    if ext is not None:
+        out = ext.afm_torch_esmc_bwd(
+            dx_out.contiguous(), sequence_id, weight_slab, cublas_ws, tape,
+            n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
+            residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias,
+            x_in_is_fp32, op_flags, vram_budget_bytes,
+        )
+        _record_native_pf_hit("esmc_bwd", ext)
+        return out
+    raise RuntimeError(
+        "Direct torch.ops.ariax_formers.esmc_bwd requires a loaded CUDA extension; "
+        "call ariax_formers.torch.ops.esmc_bwd(...) for CPU/reference fallback "
+        "(PyTorch custom_op excludes Autograd dispatch keys)."
+    )
+
+
 def esmc_bwd(
     dx_out: torch.Tensor,
     x: torch.Tensor,
@@ -3162,16 +3379,15 @@ def esmc_bwd(
     op_flags: int = 0,
     vram_budget_bytes: int = 0,
 ) -> torch.Tensor:
-    ext = _maybe_cuda_ext(dx_out)
-    if ext is not None:
-        out = ext.afm_torch_esmc_bwd(
-            dx_out.contiguous(), sequence_id, weight_slab, cublas_ws, tape,
+    """Dispatch ESMC backward: CPU/non-native runs outside ``@custom_op`` TLS."""
+    _check_esmc_fp8_sm(dx_out.device, int(fp8_weight_mode))
+    if _maybe_cuda_ext(dx_out) is not None:
+        return torch.ops.ariax_formers.esmc_bwd(
+            dx_out, x, sequence_id, weight_slab, cublas_ws, tape,
             n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
             residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias,
             x_in_is_fp32, op_flags, vram_budget_bytes,
         )
-        _record_native_pf_hit("esmc_bwd", ext)
-        return out
     return _run_esmc_bwd_ref(
         dx_out, x, sequence_id, weight_slab,
         n_layers=n_layers, n_heads=n_heads, seq_id_kind=seq_id_kind,
@@ -4425,6 +4641,8 @@ def _diff_precompute_biases_op(
     extra_attn_bias: Optional[torch.Tensor] = None,
     seq_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    if use_e4m3:
+        _check_cuda_sm_requirement(z.device, min_arch=89, feature="diff_precompute_biases(use_e4m3=True)")
     ext = _maybe_cuda_ext(z)
     if ext is not None and hasattr(ext, "afm_torch_diff_precompute_biases"):
         out = ext.afm_torch_diff_precompute_biases(
@@ -4484,6 +4702,8 @@ def diff_precompute_biases(
     seq_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Precompute per-block token pair biases (BF16 or E4M3 + FP32 scales)."""
+    if use_e4m3:
+        _check_cuda_sm_requirement(z.device, min_arch=89, feature="diff_precompute_biases(use_e4m3=True)")
     return torch.ops.ariax_formers.diff_precompute_biases(
         z, weight_slab, cublas_ws,
         int(model_kind), int(op_flags), int(n_blocks), int(h_s),
@@ -4509,7 +4729,7 @@ def bias_projection_pack_v2(
         raise ValueError("weights must be non-empty")
     dev = torch.device(device) if device is not None else w_list[0]["z_proj_w"].device
     if dev.type == "cuda":
-        ext = load_torch_ext(allow_build=True)
+        ext = _load_torch_ext_for_device(dev, allow_build=True)
         if ext is not None and int(ext.afm_torch_has_cuda()) == 1 and hasattr(ext, "afm_torch_bias_projection_pack_v2"):
             cuda_w = [
                 {
@@ -4577,6 +4797,8 @@ def _diff_precompute_biases_v2_op(
     norm_kind: int = 0,
     mask_bias: float = -1e9,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    if use_e4m3:
+        _check_cuda_sm_requirement(z.device, min_arch=89, feature="diff_precompute_biases_v2(use_e4m3=True)")
     ext = _maybe_cuda_ext(z)
     if ext is not None and hasattr(ext, "afm_torch_diff_precompute_biases_v2"):
         out = ext.afm_torch_diff_precompute_biases_v2(
@@ -4753,6 +4975,8 @@ def diff_precompute_biases_v2(
             seq_mask=seq_mask,
         )
 
+    if use_e4m3:
+        _check_cuda_sm_requirement(z.device, min_arch=89, feature="diff_precompute_biases_v2(use_e4m3=True)")
     eff_cz = int(z_channels) if int(z_channels) > 0 else (int(z.shape[-1]) if eff_layout == 0 else 0)
     eff_mb = (
         float(mask_bias)
@@ -4844,9 +5068,9 @@ def _atom_transformer_ref(
         p = f"b{i}"
         q_x = _adaln_ref(af, sf, weights, f"{p}.apb.adaln", eps=eps_norm)
         if kv_chained:
-            kv_x = _adaln_ref(q_x, sf, weights, f"{p}.apb.adaln_kv", eps=eps_norm)
+            kv_x = _adaln_kv_ref(q_x, sf, weights, i, eps=eps_norm)
         elif kv_parallel:
-            kv_x = _adaln_ref(af, sf, weights, f"{p}.apb.adaln_kv", eps=eps_norm)
+            kv_x = _adaln_kv_ref(af, sf, weights, i, eps=eps_norm)
         else:
             kv_x = q_x
 
@@ -7415,15 +7639,59 @@ def _edge_message_reduce_bwd_fake(
 # Wave 16-I additive Python wrappers (pf_grad_v1, w8_v1, ecosystem_ext)
 # ---------------------------------------------------------------------------
 
-def _w16_torch_ext() -> Any | None:
-    from ariax_formers.torch.build import get_loaded_torch_ext
-
+def _w16_torch_ext(device_or_tensor: Any = None) -> Any | None:
+    if device_or_tensor is not None:
+        dev: torch.device | None = None
+        if isinstance(device_or_tensor, torch.Tensor):
+            dev = device_or_tensor.device
+        elif isinstance(device_or_tensor, (torch.device, str)):
+            dev = torch.device(device_or_tensor)
+        if dev is not None and dev.type == "cuda":
+            arch_tag = _detect_arch_tag_for_device(dev)
+            if arch_tag is not None:
+                return load_torch_ext(arch_tag=arch_tag, allow_build=False)
     return get_loaded_torch_ext()
+
+
+def _call_w16_torch_ext(device_or_tensor: Any = None) -> Any | None:
+    try:
+        return _w16_torch_ext(device_or_tensor)
+    except TypeError:
+        return _w16_torch_ext()
+
+
+def _first_cuda_or_tensor(*candidates: Any) -> torch.Tensor | None:
+    first_t: torch.Tensor | None = None
+    for c in candidates:
+        if isinstance(c, torch.Tensor):
+            if c.is_cuda:
+                return c
+            if first_t is None:
+                first_t = c
+    return first_t
+
+
+def _contig_opt(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    return t.contiguous() if isinstance(t, torch.Tensor) else None
+
+
+def _snapshot_scalar_dict(d: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in d.items():
+        if isinstance(v, (bool, int, float, str)) or v is None:
+            out[str(k)] = v
+        elif isinstance(v, IntEnum):
+            out[str(k)] = int(v)
+        elif isinstance(v, dict):
+            out[str(k)] = _snapshot_scalar_dict(v)
+        else:
+            out[str(k)] = v
+    return out
 
 
 def pf_grad_route_stats_v1(*, reset: bool = False) -> dict[str, int] | None:
     """Query additive frozen-weight backward route counters (None if bridge absent)."""
-    ext = _w16_torch_ext()
+    ext = _call_w16_torch_ext()
     fn = getattr(ext, "afm_torch_pf_grad_route_stats_v1", None) if ext is not None else None
     if not callable(fn):
         return None
@@ -7432,7 +7700,10 @@ def pf_grad_route_stats_v1(*, reset: bool = False) -> dict[str, int] | None:
 
 def pf_grad_query_v1(spec: dict[str, Any], cfg: dict[str, Any]) -> dict[str, int] | None:
     """Query additive ``afm_pf_grad_v1`` tape & scratch sizing (None if bridge absent)."""
-    ext = _w16_torch_ext()
+    arch_tag = _arch_tag_from_id(int(cfg.get("arch_id", 0) or 0))
+    ext = load_torch_ext(arch_tag=arch_tag, allow_build=False) if arch_tag is not None else None
+    if ext is None:
+        ext = _call_w16_torch_ext()
     fn = getattr(ext, "afm_torch_pf_grad_query_v1", None) if ext is not None else None
     if not callable(fn):
         return None
@@ -7455,7 +7726,7 @@ def pf_grad_save_v1(
     seq_weights_f32: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run ``afm_pf_grad_save_v1`` forward-save step via native bridge."""
-    ext = _w16_torch_ext()
+    ext = _call_w16_torch_ext(_first_cuda_or_tensor(x_primary, slab, cublas_ws))
     fn = getattr(ext, "afm_torch_pf_grad_save_v1", None) if ext is not None else None
     if not callable(fn):
         raise RuntimeError("afm_torch_pf_grad_save_v1 unavailable in active torch bridge")
@@ -7488,7 +7759,7 @@ def pf_grad_bwd_v1(
     need_dx_bias: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run ``afm_pf_grad_bwd_v1`` frozen-weight backward step via native bridge."""
-    ext = _w16_torch_ext()
+    ext = _call_w16_torch_ext(_first_cuda_or_tensor(x_primary, dy_primary, slab, cublas_ws))
     fn = getattr(ext, "afm_torch_pf_grad_bwd_v1", None) if ext is not None else None
     if not callable(fn):
         raise RuntimeError("afm_torch_pf_grad_bwd_v1 unavailable in active torch bridge")
@@ -7519,14 +7790,16 @@ class _PfGradV1Function(torch.autograd.Function):
         msa_mask_u8: Optional[torch.Tensor],
         seq_weights_f32: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        spec_snap = _snapshot_scalar_dict(spec)
+        cfg_snap = _snapshot_scalar_dict(cfg)
         y_primary, y_aux, tape = pf_grad_save_v1(
-            spec, cfg, slab, cublas_ws, x_primary,
+            spec_snap, cfg_snap, slab, cublas_ws, x_primary,
             x_aux=x_aux, x_cond=x_cond, x_bias=x_bias,
             seq_mask_u8=seq_mask_u8, pair_mask_2d_u8=pair_mask_2d_u8,
             msa_mask_u8=msa_mask_u8, seq_weights_f32=seq_weights_f32,
         )
-        ctx.spec = spec
-        ctx.cfg = cfg
+        ctx.spec = spec_snap
+        ctx.cfg = cfg_snap
         ctx.has_aux = x_aux is not None
         ctx.has_cond = x_cond is not None
         ctx.has_bias = x_bias is not None
@@ -7617,14 +7890,16 @@ def pf_grad_apply_v1(
     ):
         # AtomSWA backward does not produce gradients for RoPE cos/sin (x_cond/x_bias).
         return None
-    ext = _w16_torch_ext()
+    ext = _call_w16_torch_ext(_first_cuda_or_tensor(x_primary, slab, cublas_ws))
     if ext is None or not callable(getattr(ext, "afm_torch_pf_grad_save_v1", None)) or not callable(
         getattr(ext, "afm_torch_pf_grad_bwd_v1", None)
     ):
         return None
+    spec_snap = _snapshot_scalar_dict(spec)
+    cfg_snap = _snapshot_scalar_dict(cfg)
     return _PfGradV1Function.apply(
         x_primary, x_aux, x_cond, x_bias,
-        spec, cfg, slab, cublas_ws,
+        spec_snap, cfg_snap, slab, cublas_ws,
         seq_mask_u8, pair_mask_2d_u8, msa_mask_u8, seq_weights_f32,
     )
 
@@ -7638,16 +7913,29 @@ _W8_SLAB_META: dict[int, tuple[weakref.ReferenceType[torch.Tensor] | None, tuple
 _W8_SLAB_META_LOCK = threading.Lock()
 
 
+def _cleanup_w8_slab_meta(slab_id: int, ref: weakref.ReferenceType[torch.Tensor] | None) -> None:
+    with _W8_SLAB_META_LOCK:
+        rec = _W8_SLAB_META.get(slab_id)
+        if rec is not None and rec[0] is ref:
+            _W8_SLAB_META.pop(slab_id, None)
+
+
 def _record_w8_slab_meta(
     slab: torch.Tensor,
     meta: tuple[int, int, int, int, int, int, int],
 ) -> None:
+    slab_id = id(slab)
     try:
         ref: weakref.ReferenceType[torch.Tensor] | None = weakref.ref(slab)
     except TypeError:
         ref = None
     with _W8_SLAB_META_LOCK:
-        _W8_SLAB_META[id(slab)] = (ref, meta)
+        _W8_SLAB_META[slab_id] = (ref, meta)
+    if ref is not None:
+        try:
+            weakref.finalize(slab, _cleanup_w8_slab_meta, slab_id, ref)
+        except TypeError:
+            pass
     try:
         setattr(slab, "_afm_w8_meta", meta)
     except Exception:
@@ -7701,7 +7989,10 @@ def w8_query_v1(
     arch_id: int = 0,
 ) -> dict[str, int] | None:
     """Query W8A16 slab sizing via native bridge (None if bridge absent)."""
-    ext = _w16_torch_ext()
+    arch_tag = _arch_tag_from_id(int(arch_id))
+    ext = load_torch_ext(arch_tag=arch_tag, allow_build=False) if arch_tag is not None else None
+    if ext is None:
+        ext = _call_w16_torch_ext()
     fn = getattr(ext, "afm_torch_w8_query_v1", None) if ext is not None else None
     if not callable(fn):
         return None
@@ -7731,7 +8022,7 @@ def w8_pack_v1(
         raise RuntimeError("W8A16 precision firewall: AFM_W8_FLAG_REQUIRES_GRAD rejected")
     has_bias = src_bias is not None and src_bias.numel() > 0
     eff_flags = (int(flags) | _W8_FLAG_HAS_BIAS) if has_bias else (int(flags) & ~_W8_FLAG_HAS_BIAS)
-    ext = _w16_torch_ext()
+    ext = _call_w16_torch_ext(_first_cuda_or_tensor(src_w, src_bias))
     fn = getattr(ext, "afm_torch_w8_pack_v1", None) if ext is not None else None
     if not callable(fn):
         raise RuntimeError("afm_torch_w8_pack_v1 unavailable in active torch bridge")
@@ -7800,7 +8091,7 @@ def w8_fwd_v1(
             )
     if eff_flags & _W8_FLAG_REQUIRES_GRAD:
         raise RuntimeError("W8A16 precision firewall: AFM_W8_FLAG_REQUIRES_GRAD rejected")
-    ext = _w16_torch_ext()
+    ext = _call_w16_torch_ext(_first_cuda_or_tensor(x_in, slab))
     fn = getattr(ext, "afm_torch_w8_fwd_v1", None) if ext is not None else None
     if not callable(fn):
         raise RuntimeError("afm_torch_w8_fwd_v1 unavailable in active torch bridge")
@@ -7821,35 +8112,42 @@ class _EcoAxialRope3dFunction(torch.autograd.Function):
         rope_base: float,
         interleaved: bool,
     ) -> torch.Tensor:
-        ext = _w16_torch_ext()
+        x_c = x.contiguous()
+        coords_c = coords.contiguous()
+        inv_freq_c = _contig_opt(inv_freq)
+        ext = _call_w16_torch_ext(_first_cuda_or_tensor(x_c, coords_c, inv_freq_c))
         fn = getattr(ext, "afm_torch_eco_axial_rope3d_fwd", None) if ext is not None else None
         if not callable(fn):
             raise RuntimeError("afm_torch_eco_axial_rope3d_fwd unavailable")
-        ctx.in_dim = int(x.shape[-1])
+        ctx.in_dim = int(x_c.shape[-1])
         ctx.rope_base = float(rope_base)
         ctx.interleaved = bool(interleaved)
-        ctx.has_inv_freq = inv_freq is not None
+        ctx.has_inv_freq = inv_freq_c is not None
         ctx.save_for_backward(
-            coords, x,
-            inv_freq if inv_freq is not None else coords.new_empty((0,)),
+            coords_c, x_c,
+            inv_freq_c if inv_freq_c is not None else coords_c.new_empty((0,)),
         )
-        return fn(x, coords, inv_freq, int(out_dim), float(rope_base), bool(interleaved))
+        return fn(x_c, coords_c, inv_freq_c, int(out_dim), float(rope_base), bool(interleaved))
 
     @staticmethod
     def backward(  # type: ignore[override]
         ctx: Any,
         d_out: torch.Tensor,
     ) -> tuple[Optional[torch.Tensor], ...]:
-        ext = _w16_torch_ext()
+        coords, x, inv_freq_s = ctx.saved_tensors
+        d_out_c = d_out.contiguous()
+        coords_c = coords.contiguous()
+        x_c = x.contiguous()
+        inv_freq_c = inv_freq_s.contiguous() if ctx.has_inv_freq else None
+        ext = _call_w16_torch_ext(_first_cuda_or_tensor(d_out_c, coords_c, x_c, inv_freq_c))
         fn = getattr(ext, "afm_torch_eco_axial_rope3d_bwd", None) if ext is not None else None
         if not callable(fn):
             raise RuntimeError("afm_torch_eco_axial_rope3d_bwd unavailable")
-        coords, x, inv_freq_s = ctx.saved_tensors
         need_dx = bool(ctx.needs_input_grad[0])
         need_dc = bool(ctx.needs_input_grad[1])
         dx, dc = fn(
-            d_out.contiguous(), coords, x if need_dc else None,
-            inv_freq_s if ctx.has_inv_freq else None,
+            d_out_c, coords_c, x_c if need_dc else None,
+            inv_freq_c,
             ctx.in_dim, ctx.rope_base, ctx.interleaved, need_dx, need_dc,
         )
         return (
@@ -7923,7 +8221,7 @@ def eco_rfd4_rms_adaln(
         raise ValueError(
             f"eco_rfd4_rms_adaln bf16_io={bf16_io} conflicts with activation dtype {act_dtype}"
         )
-    ext = _w16_torch_ext()
+    ext = _call_w16_torch_ext(_first_cuda_or_tensor(*acts, scale_raw, shift, w_pair_2h))
     fn = getattr(ext, "afm_torch_eco_rfd4_rms_adaln_fwd", None) if ext is not None else None
     if not callable(fn):
         raise RuntimeError("afm_torch_eco_rfd4_rms_adaln_fwd unavailable")
@@ -7931,8 +8229,9 @@ def eco_rfd4_rms_adaln(
         fn(
             int(B), int(L), int(C), int(H), int(C_ff), int(C_z),
             float(eps), bool(derived_bf16), bool(qk_per_head),
-            a, gamma_a, scale_raw, shift, q_in, k_in, gamma_q, gamma_k,
-            swiglu_ab, z, gamma_z, w_pair_2h,
+            _contig_opt(a), _contig_opt(gamma_a), _contig_opt(scale_raw), _contig_opt(shift),
+            _contig_opt(q_in), _contig_opt(k_in), _contig_opt(gamma_q), _contig_opt(gamma_k),
+            _contig_opt(swiglu_ab), _contig_opt(z), _contig_opt(gamma_z), _contig_opt(w_pair_2h),
         )
     )
 
@@ -7947,11 +8246,14 @@ def eco_chai1_parallel_pair_merge(
     pair_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run Chai-1 parallel pair residual merge via native ecosystem kernel."""
-    ext = _w16_torch_ext()
+    ext = _call_w16_torch_ext(_first_cuda_or_tensor(z_in, tri_mul_out, tri_attn_out, gate_mul, gate_attn, pair_mask))
     fn = getattr(ext, "afm_torch_eco_chai1_parallel_pair_merge", None) if ext is not None else None
     if not callable(fn):
         raise RuntimeError("afm_torch_eco_chai1_parallel_pair_merge unavailable")
-    return fn(z_in, tri_mul_out, tri_attn_out, gate_mul, gate_attn, pair_mask)
+    return fn(
+        z_in.contiguous(), tri_mul_out.contiguous(), tri_attn_out.contiguous(),
+        _contig_opt(gate_mul), _contig_opt(gate_attn), _contig_opt(pair_mask),
+    )
 
 
 def eco_esm3_geom_attn(
@@ -7977,14 +8279,14 @@ def eco_esm3_geom_attn(
     return_lse: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run ESM3 Block-0 GeometricAttention forward via native ecosystem kernel."""
-    ext = _w16_torch_ext()
+    ext = _call_w16_torch_ext(_first_cuda_or_tensor(q, k, v, rot, trans, q_dist_pts, k_dist_pts, v_pts))
     fn = getattr(ext, "afm_torch_eco_esm3_geom_attn_fwd", None) if ext is not None else None
     if not callable(fn):
         raise RuntimeError("afm_torch_eco_esm3_geom_attn_fwd unavailable")
     return fn(
-        q, k, v, rot, trans,
-        q_dist_pts, k_dist_pts, q_dir_vecs, k_dir_vecs, v_pts,
-        dist_w, dir_w, mask,
+        q.contiguous(), k.contiguous(), v.contiguous(), rot.contiguous(), trans.contiguous(),
+        _contig_opt(q_dist_pts), _contig_opt(k_dist_pts), _contig_opt(q_dir_vecs), _contig_opt(k_dir_vecs), _contig_opt(v_pts),
+        _contig_opt(dist_w), _contig_opt(dir_w), _contig_opt(mask),
         float(scale_scalar), float(scale_dist), float(scale_dir),
         bool(raw_weights), bool(origin_dist), bool(return_lse),
     )
@@ -7992,6 +8294,7 @@ def eco_esm3_geom_attn(
 
 __all__ = [
     "AFM_PF_API_VERSION",
+    "AfmPfStatus",
     "CUBLAS_WS_BYTES",
     "ESM2_OP_FLAGS",
     "EsmcFlag",
@@ -8004,6 +8307,7 @@ __all__ = [
     "OpFlag",
     "RouteKind",
     "SLAB_ALIGNMENT_BYTES",
+    "afm_pf_status_str",
     "atom_swa_transformer_fwd",
     "atom_transformer_fwd",
     "atom_window_attn_fwd",

@@ -4,13 +4,13 @@
 from __future__ import annotations
 
 import importlib
+import sys
+import types
 from typing import Any, Mapping
 
 
-class LazyOpsNamespace:
-    """Lazy proxy exposing public backend ops without private submodule imports."""
-
-    __slots__ = ("_name", "_attrs", "_modules", "_cache")
+class LazyOpsNamespace(types.ModuleType):
+    """Lazy module proxy exposing public backend ops without private submodule imports."""
 
     def __init__(
         self,
@@ -19,10 +19,12 @@ class LazyOpsNamespace:
         attrs: Mapping[str, tuple[str, str]],
         modules: Mapping[str, str] | None = None,
     ) -> None:
+        super().__init__(name)
         object.__setattr__(self, "_name", name)
         object.__setattr__(self, "_attrs", dict(attrs))
         object.__setattr__(self, "_modules", dict(modules or {}))
         object.__setattr__(self, "_cache", {})
+        sys.modules.setdefault(name, self)
 
     def __getattr__(self, attr: str) -> Any:
         cache: dict[str, Any] = object.__getattribute__(self, "_cache")

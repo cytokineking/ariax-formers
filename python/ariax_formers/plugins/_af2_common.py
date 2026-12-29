@@ -1497,12 +1497,29 @@ class Af2NativeBackend:
         except Exception:
             cc = (0, 0)
         elig, reason = self.is_device_supported() if avail else (False, "cuda_unavailable")
-        dev = f"sm_{cc[0]}{cc[1]}" if cc != (0, 0) else ("cuda" if avail else "none")
+        arch_tag = ""
+        if cc != (0, 0):
+            arch_tag = f"sm_{cc[0]}{cc[1]}a" if cc in ((9, 0), (10, 0), (12, 0)) else f"sm_{cc[0]}{cc[1]}"
+        gpu_name = ""
+        if avail and sys.modules.get("jax") is not None:
+            try:
+                import jax  # noqa: PLC0415
+
+                devs = [d for d in jax.devices() if str(getattr(d, "platform", "")).lower() in ("gpu", "cuda")]
+                if devs:
+                    gpu_name = str(getattr(devs[0], "device_kind", "") or "").strip()
+            except Exception:
+                pass
+        dev = gpu_name or arch_tag or ("cuda" if avail else "none")
         missing = [] if avail else ["jax[cuda12]"]
+        eff_arch_id = int(self.arch_id()) if avail else 0
+        if eff_arch_id <= 0 and cc != (0, 0):
+            eff_arch_id = int(cc[0]) * 10 + int(cc[1])
+        sup_precs = ["exact", "fast", "big"] if eff_arch_id >= 89 else ["exact"]
         if avail and elig:
-            details = f"{dev} ready"
+            details = f"{arch_tag or dev} ready"
         elif avail:
-            details = f"{dev} ineligible ({reason})"
+            details = f"{arch_tag or dev} ineligible ({reason})"
         else:
             details = "no active CUDA GPU detected"
         return {
@@ -1510,15 +1527,16 @@ class Af2NativeBackend:
             "available": avail,
             "eligible": bool(elig),
             "device": dev,
+            "arch": arch_tag or None,
             "details": details,
             "reason": reason,
             "missing_extras": missing,
             "capabilities": {
                 "supports_coarse_trunk": self.supports_coarse_trunk,
                 "supports_fine_ops": self.supports_fine_ops,
-                "arch_id": self.arch_id() if avail else 0,
+                "arch_id": eff_arch_id,
             },
-            "supported_precisions": list(self.supported_precisions),
+            "supported_precisions": sup_precs,
         }
 
     def get_sublayer_ops(self) -> Mapping[str, Any] | None:

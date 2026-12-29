@@ -86,6 +86,45 @@ AFM_PF_OP_SINGLE_SEQ_FP32 = 1 << 38
 _UNSUPPORTED_JAX_FP32_FLAGS = AFM_PF_OP_SINGLE_TRANS_FP32 | AFM_PF_OP_SINGLE_SEQ_FP32
 
 
+AFM_PF_STATUS_NAMES: dict[int, str] = {
+    0: "OK",
+    1: "INVALID_ARG",
+    2: "UNSUPPORTED_ARCH",
+    3: "OOM",
+    4: "OVERFLOW",
+    5: "CAPTURE_UNSAFE",
+    6: "CUDA",
+    7: "UNSUPPORTED",
+}
+
+
+def _format_pf_status(status: int, *, arch_id: int | None = None) -> str:
+    code = int(status)
+    name = AFM_PF_STATUS_NAMES.get(code, "UNKNOWN")
+    if code == 0:
+        return "AFM_PF_OK(0)"
+    if code == 2:
+        arch_txt = f"arch_id={arch_id}" if arch_id is not None else "configured arch_id"
+        return (
+            f"AFM_PF_ERR_{name}({code}) ({arch_txt} is unsupported or incompatible with requested "
+            "op_flags; omit arch_id or pass arch_id=0 to auto-detect the active GPU, or disable "
+            "unsupported arch-specific flags such as FP8/MXFP8 on < sm_89)"
+        )
+    if code == 3:
+        return f"AFM_PF_ERR_{name}({code}) (insufficient GPU VRAM for requested Pairformer layout/tape budget)"
+    if code == 7:
+        return f"AFM_PF_ERR_{name}({code}) (unsupported model_kind/op_flags combination)"
+    return f"AFM_PF_ERR_{name}({code})"
+
+
+def _validate_cfg_model_semantics(norm_cfg: Mapping[str, Any]) -> None:
+    if int(norm_cfg.get("C_m", 0)) > 0 and int(norm_cfg.get("model_kind", 0)) != AFM_PF_MODEL_MSA_PAIRFORMER:
+        raise ValueError(
+            f"C_m={norm_cfg.get('C_m')} requires model_kind=AFM_PF_MODEL_MSA_PAIRFORMER "
+            f"({AFM_PF_MODEL_MSA_PAIRFORMER}), got model_kind={norm_cfg.get('model_kind')}."
+        )
+
+
 def _reject_unsupported_jax_fp32_flags(op_flags: int, where: str) -> None:
     if int(op_flags) & _UNSUPPORTED_JAX_FP32_FLAGS:
         raise ValueError(
@@ -312,6 +351,7 @@ class CAfmPfPackBlockArgs(ctypes.Structure):
 
 _REGISTER_LOCK = threading.RLock()
 _REGISTERED_TARGETS: dict[str, tuple[str, ...]] = {}
+_REGISTERED_SOURCES: dict[str, str] = {}
 _LOADED_LIBS: dict[str, ctypes.CDLL] = {}
 _LOADED_CORE_LIBS: dict[str, ctypes.CDLL] = {}
 _AF3_SLAB_CACHE: "weakref.WeakKeyDictionary[Any, PackedPairformerSlab]" = weakref.WeakKeyDictionary()
@@ -343,6 +383,20 @@ _CC_TO_ARCH_TAG: dict[tuple[int, int], str] = {
     (9, 0): "sm90a",
     (12, 0): "sm120a",
 }
+
+
+def _resolve_default_arch_id() -> int:
+    try:
+        from ariax_formers.core import cuda_env as _cuda_env
+
+        cc = _cuda_env.cuda_compute_capability()
+        if cc and len(cc) >= 2:
+            maj, mn = int(cc[0]), int(cc[1])
+            if maj > 0:
+                return maj * 10 + mn
+    except Exception:
+        pass
+    return 120
 
 
 def _detect_target_arch_tag() -> str | None:
@@ -380,49 +434,17 @@ def _pick_arch_matched_glob(directory: Path, target_arch: str | None) -> Path | 
 
 
 def _discover_core_so(explicit_path: str | Path | None = None) -> Path | None:
-    if explicit_path is not None:
-        p = Path(explicit_path)
-        return p if p.is_file() else None
-    env_override = _afm_env.get_env_str("AFM_CORE_SO", default=None)
-    if env_override:
-        p = Path(env_override)
-        return p if p.is_file() else None
+    from ariax_formers.jax import build as _jax_build
+
     target_arch = _detect_target_arch_tag()
     pkg_lib_dir = Path(__file__).resolve().parent.parent / "_lib"
-    if pkg_lib_dir.is_dir():
-        manifest_path = pkg_lib_dir / "manifest.json"
-        if manifest_path.is_file():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                core_candidates: list[Path] = []
-                for entry in manifest.get("binaries", ()):
-                    if not isinstance(entry, Mapping) or entry.get("kind") != "core":
-                        continue
-                    fname = entry.get("filename")
-                    if not isinstance(fname, str) or Path(fname).name != fname:
-                        continue
-                    cand = pkg_lib_dir / fname
-                    if not cand.is_file():
-                        continue
-                    if target_arch is not None:
-                        if entry.get("arch_tag") == target_arch:
-                            return cand
-                    else:
-                        core_candidates.append(cand)
-                if target_arch is None and len(core_candidates) == 1:
-                    return core_candidates[0]
-            except Exception:
-                pass
-        else:
-            found = _pick_arch_matched_glob(pkg_lib_dir, target_arch)
-            if found is not None:
-                return found
     cache_dir = Path(_afm_env.cache_root()) / "cuda_trunk"
-    if cache_dir.is_dir():
-        found = _pick_arch_matched_glob(cache_dir, target_arch)
-        if found is not None:
-            return found
-    return None
+    return _jax_build.resolve_core_so(
+        explicit_path,
+        arch_tag=target_arch,
+        pkg_lib_dir=pkg_lib_dir,
+        cache_dir=cache_dir,
+    )
 
 
 def _load_core_lib(so_path: str | Path | None = None) -> ctypes.CDLL | None:
@@ -1102,7 +1124,9 @@ def query_pairformer_sizes(
             }
         if require_native:
             raise RuntimeError(
-                f"afm_pf_query_sizes failed with rc={rc}, status={int(c_sizes.status)} for cfg={norm_cfg}"
+                f"afm_pf_query_sizes failed with rc={rc}, "
+                f"status={_format_pf_status(int(c_sizes.status), arch_id=int(norm_cfg['arch_id']))} "
+                f"for cfg={norm_cfg}"
             )
     elif require_native:
         raise RuntimeError(
@@ -1119,23 +1143,17 @@ def _lazy_jax() -> tuple[Any, Any]:
 
 
 def _discover_jax_ffi_so(explicit_path: str | Path | None = None) -> Path | None:
-    if explicit_path is not None:
-        p = Path(explicit_path)
-        return p if p.is_file() else None
-    env_override = _afm_env.get_env_str("AFM_JAX_FFI_SO", default=None)
-    if env_override:
-        p = Path(env_override)
-        return p if p.is_file() else None
+    from ariax_formers.jax import build as _jax_build
+
+    target_arch = _detect_target_arch_tag()
     pkg_lib_dir = Path(__file__).resolve().parent.parent / "_lib"
-    wheel_so = pkg_lib_dir / "libariax_formers_jax_ffi.so"
-    if wheel_so.is_file():
-        return wheel_so
     cache_dir = Path(_afm_env.cache_root()) / "cuda_trunk"
-    if cache_dir.is_dir():
-        matches = _filter_so_candidates(glob.glob(str(cache_dir / "libariax_formers_jax_ffi*.so")))
-        if matches:
-            return Path(matches[-1])
-    return None
+    return _jax_build.resolve_jax_ffi_so(
+        explicit_path,
+        arch_tag=target_arch,
+        pkg_lib_dir=pkg_lib_dir,
+        cache_dir=cache_dir,
+    )
 
 
 def _has_cuda_backend(jax_mod: Any) -> bool:
@@ -1151,22 +1169,24 @@ def register_pairformer_ffi_capsules(
     *,
     platform: str = "CUDA",
 ) -> tuple[str, ...]:
-    """Register explicit ``afm_jax_pf_*`` PyCapsules with ``jax.ffi``."""
+    """Atomically register all explicit ``afm_jax_pf_*`` PyCapsules with ``jax.ffi``."""
     try:
         import jax.ffi  # type: ignore
     except Exception:
         return ()
-    registered: list[str] = []
+    resolved_caps: list[tuple[str, Any]] = []
+    for name in PAIRFORMER_FFI_TARGETS:
+        cap = capsules.get(name)
+        if cap is None:
+            return ()
+        resolved_caps.append((name, cap))
     with _REGISTER_LOCK:
-        for name in PAIRFORMER_FFI_TARGETS:
-            cap = capsules.get(name)
-            if cap is None:
-                continue
+        for name, cap in resolved_caps:
             jax.ffi.register_ffi_target(name, cap, platform=platform)
-            registered.append(name)
-        if registered:
-            _REGISTERED_TARGETS[platform] = tuple(registered)
-    return tuple(registered)
+        names = tuple(name for name, _ in resolved_caps)
+        _REGISTERED_TARGETS[platform] = names
+        _REGISTERED_SOURCES[platform] = "<capsules>"
+    return names
 
 
 def ensure_pairformer_ffi_registered(
@@ -1175,15 +1195,12 @@ def ensure_pairformer_ffi_registered(
     platform: str = "CUDA",
     require_cuda_device: bool = True,
 ) -> tuple[str, ...]:
-    """Lazily load ``libariax_formers_jax_ffi.so`` and register all 5 FFI targets.
+    """Lazily load ``libariax_formers_jax_ffi.so`` and atomically register all 5 FFI targets.
 
     Returns ``()`` cleanly on CPU-only hosts, when JAX is unavailable, or when
-    the native FFI shared library is absent or lacks the ``afm_jax_pf_*`` symbols.
+    the native FFI shared library is absent or lacks any ``afm_jax_pf_*`` symbol.
     """
     with _REGISTER_LOCK:
-        existing = _REGISTERED_TARGETS.get(platform)
-        if existing and so_path is None:
-            return existing
         try:
             jax, _ = _lazy_jax()
             import jax.ffi  # type: ignore
@@ -1191,10 +1208,19 @@ def ensure_pairformer_ffi_registered(
             return ()
         if require_cuda_device and platform.upper() in ("CUDA", "GPU") and not _has_cuda_backend(jax):
             return ()
+        existing = _REGISTERED_TARGETS.get(platform)
+        if so_path is None and existing and set(PAIRFORMER_FFI_TARGETS).issubset(existing):
+            return existing
         resolved = _discover_jax_ffi_so(so_path)
         if resolved is None:
             return ()
         key = str(resolved.resolve())
+        if (
+            existing
+            and _REGISTERED_SOURCES.get(platform) == key
+            and set(PAIRFORMER_FFI_TARGETS).issubset(existing)
+        ):
+            return existing
         lib = _LOADED_LIBS.get(key)
         if lib is None:
             try:
@@ -1210,16 +1236,19 @@ def ensure_pairformer_ffi_registered(
             except OSError:
                 return ()
             _LOADED_LIBS[key] = lib
-        registered: list[str] = []
+        # Resolve ALL required symbols before registering any (atomic registration).
+        resolved_caps: list[tuple[str, Any]] = []
         for sym in PAIRFORMER_FFI_TARGETS:
             fn = getattr(lib, sym, None)
             if fn is None:
-                continue
-            jax.ffi.register_ffi_target(sym, jax.ffi.pycapsule(fn), platform=platform)
-            registered.append(sym)
-        if len(registered) == len(PAIRFORMER_FFI_TARGETS):
-            _REGISTERED_TARGETS[platform] = tuple(registered)
-        return tuple(registered)
+                return ()
+            resolved_caps.append((sym, jax.ffi.pycapsule(fn)))
+        for sym, cap in resolved_caps:
+            jax.ffi.register_ffi_target(sym, cap, platform=platform)
+        names = tuple(sym for sym, _ in resolved_caps)
+        _REGISTERED_TARGETS[platform] = names
+        _REGISTERED_SOURCES[platform] = key
+        return names
 
 
 def _should_use_ffi(use_ffi: bool | None) -> bool:
@@ -1292,8 +1321,15 @@ def _normalize_cfg(cfg: Mapping[str, Any]) -> dict[str, Any]:
         d_tri = 0
     else:
         d_tri = c_z // max(1, h_tri)
+    raw_arch = cfg.get("arch_id")
+    if raw_arch in (None, ""):
+        arch_id = _resolve_default_arch_id()
+    else:
+        arch_id = int(raw_arch)
+        if arch_id == 0:
+            arch_id = _resolve_default_arch_id()
     return {
-        "arch_id": int(cfg.get("arch_id", 120)),
+        "arch_id": arch_id,
         "model_kind": model_kind,
         "op_flags": op_flags,
         "num_blocks": int(cfg.get("num_blocks", cfg.get("N_blocks", 1))),
@@ -1384,6 +1420,7 @@ def _pack_blocks_native(
     stream: int | None = None,
 ) -> PackedPairformerSlab:
     _reject_unsupported_jax_fp32_flags(int(norm_cfg["op_flags"]), "_pack_blocks_native")
+    _validate_cfg_model_semantics(norm_cfg)
     core_lib = _load_core_lib(core_so_path)
     if core_lib is None:
         raise RuntimeError(
@@ -1544,7 +1581,8 @@ def _pack_blocks_native(
         rc = int(core_lib.afm_pf_pack_block_weights(ctypes.byref(args), stream_ptr))
         if rc != 0:
             raise RuntimeError(
-                f"afm_pf_pack_block_weights failed at block {blk_idx} with status {rc}."
+                f"afm_pf_pack_block_weights failed at block {blk_idx} with "
+                f"{_format_pf_status(rc, arch_id=int(norm_cfg['arch_id']))}."
             )
     del keepalive
     return PackedPairformerSlab(
@@ -1578,6 +1616,7 @@ def pack_pairformer_slab_jax(
     want_native = use_native if use_native is not None else use_ffi
     norm_cfg = _normalize_cfg(cfg)
     _reject_unsupported_jax_fp32_flags(int(norm_cfg["op_flags"]), "pack_pairformer_slab_jax")
+    _validate_cfg_model_semantics(norm_cfg)
     if norm_cfg["num_blocks"] != len(blocks):
         norm_cfg["num_blocks"] = len(blocks)
     if len(blocks) == 0:
@@ -1642,20 +1681,61 @@ def pack_pairformer_slab_jax(
     )
 
 
+_SLAB_LAYOUT_FIELDS: tuple[str, ...] = (
+    "model_kind",
+    "num_blocks",
+    "C_z",
+    "C_z_mid",
+    "C_s",
+    "C_m",
+    "H_tri",
+    "D_tri",
+    "H_s",
+    "D_s",
+    "H_m",
+    "D_m",
+    "trans_factor",
+    "norm_kind",
+    "norm_has_offset",
+)
+_SLAB_SIZING_FIELDS: tuple[str, ...] = (
+    "L",
+    "B_samples",
+    "N_msa",
+    "vram_budget_bytes",
+    "op_flags",
+    "arch_id",
+)
+
+
 def _unpack_slab_and_cfg(
     slab: PackedPairformerSlab | Any,
     cfg: Mapping[str, Any] | None,
 ) -> tuple[Any, dict[str, Any], dict[str, int], tuple[Mapping[str, Any], ...], bool]:
     if isinstance(slab, PackedPairformerSlab):
+        base_cfg = _normalize_cfg(slab.cfg)
         eff_cfg = _normalize_cfg(cfg if cfg is not None else slab.cfg)
-        cached = (
-            {}
-            if (
-                cfg is not None
-                and int(slab.cfg.get("vram_budget_bytes", 0)) != int(eff_cfg["vram_budget_bytes"])
-            )
-            else dict(slab.sizes)
+        if cfg is not None:
+            for field in _SLAB_LAYOUT_FIELDS:
+                if base_cfg.get(field) != eff_cfg.get(field):
+                    raise ValueError(
+                        f"Incompatible cfg override for PackedPairformerSlab: {field!r} "
+                        f"mismatch (packed={base_cfg.get(field)!r}, override={eff_cfg.get(field)!r})"
+                    )
+            if bool(slab.using_native_slab) and base_cfg.get("arch_id") != eff_cfg.get("arch_id"):
+                raise ValueError(
+                    f"Incompatible cfg override for native PackedPairformerSlab: 'arch_id' "
+                    f"mismatch (packed={base_cfg.get('arch_id')!r}, override={eff_cfg.get('arch_id')!r})"
+                )
+        sizing_changed = cfg is not None and any(
+            base_cfg.get(field) != eff_cfg.get(field) for field in _SLAB_SIZING_FIELDS
         )
+        cached = {} if sizing_changed else dict(slab.sizes)
+        # Stash original packed sizing fields so _resolve_ffi_and_sizes compares against
+        # the slab's packed config rather than an already-applied override dict.
+        eff_cfg["_packed_L"] = int(base_cfg["L"])
+        eff_cfg["_packed_B_samples"] = int(base_cfg["B_samples"])
+        eff_cfg["_packed_N_msa"] = int(base_cfg["N_msa"])
         return slab.slab, eff_cfg, cached, slab.weights, bool(slab.using_native_slab)
     if cfg is None:
         raise ValueError("cfg is required when slab is not a PackedPairformerSlab")
@@ -1674,9 +1754,9 @@ def _resolve_ffi_and_sizes(
     N_msa: int | None = None,
 ) -> tuple[bool, dict[str, int]]:
     _reject_unsupported_jax_fp32_flags(int(eff_cfg["op_flags"]), "pairformer_ops_jax")
-    orig_L = eff_cfg["L"]
-    orig_B = eff_cfg["B_samples"]
-    orig_N = eff_cfg["N_msa"]
+    orig_L = eff_cfg.pop("_packed_L", eff_cfg["L"])
+    orig_B = eff_cfg.pop("_packed_B_samples", eff_cfg["B_samples"])
+    orig_N = eff_cfg.pop("_packed_N_msa", eff_cfg["N_msa"])
     eff_cfg["L"] = int(L)
     if B_samples is not None:
         eff_cfg["B_samples"] = int(B_samples)

@@ -122,20 +122,7 @@ def _get_tpu_hw_info() -> tuple[int, int, int, str]:
     """Return ``(vmem_capacity_bytes, num_cores, mxu_column_size, chip_label)``."""
     if not _is_tpu_backend():
         return _DEFAULT_VMEM_BYTES, 1, 128, "non_tpu"
-    try:
-        from jax.experimental.pallas import tpu as pltpu
-
-        ti = pltpu.get_tpu_info()
-        vmem = int(getattr(ti, "vmem_capacity_bytes", 0) or _DEFAULT_VMEM_BYTES)
-        cores = int(getattr(ti, "num_cores", 0) or 1)
-        mxu = int(getattr(ti, "mxu_column_size", 0) or 128)
-        cv = getattr(ti, "chip_version", None)
-        label = str(getattr(cv, "value", cv) or "tpu")
-        if cores <= 1 and "v5p" in label.lower():
-            cores = 2
-        return vmem, max(1, cores), mxu, label
-    except Exception:
-        return _DEFAULT_VMEM_BYTES, 1, 128, "tpu"
+    return _tpu.query_tpu_hw_info(jax_mod=jax)
 
 
 def _normalize_equation(equation: str) -> str:
@@ -843,6 +830,21 @@ def can_use_pallas_trimul_mosaic(
     if c_mid is not None and int(c_mid) != c:
         return False
     use_interp = resolve_interpret_mode(interpret)
+    if not use_interp:
+        has_gti: bool | None = None
+        if _is_tpu_backend():
+            try:
+                from jax.experimental.pallas import tpu as pltpu
+
+                has_gti = hasattr(pltpu, "get_tpu_info")
+            except Exception:
+                has_gti = False
+        jax_ok, _ = _tpu.tpu_jax_version_supported(
+            jax_version=getattr(jax, "__version__", None),
+            has_get_tpu_info=has_gti,
+        )
+        if not jax_ok:
+            return False
     if not use_interp and x.dtype != jnp.bfloat16:
         return False
     if x.dtype not in (jnp.bfloat16, jnp.float32):
@@ -2456,6 +2458,26 @@ def pallas_trimul_3stage(
     """3-stage layout-native fused Mosaic TPU ``TriangleMultiplication``."""
     eq = _normalize_equation(equation)
     use_interp = resolve_interpret_mode(interpret)
+    if not use_interp and not _tpu.tpu_jax_version_supported(jax_mod=jax)[0]:
+        return _ref_trimul(
+            x,
+            w_pg4,
+            b_pg4,
+            ln_in_scale,
+            ln_in_offset,
+            ln_center_scale,
+            ln_center_offset,
+            w_out,
+            b_out,
+            w_g,
+            b_g,
+            pair_mask=pair_mask,
+            drop_scale=drop_scale,
+            equation=eq,
+            residual_add=bool(residual_add),
+            eps=float(eps),
+            fast_var=bool(use_fast_variance),
+        )
     n, c = int(x.shape[0]), int(x.shape[2])
     act_dtype = x.dtype
     eps32 = float(eps)
@@ -3535,6 +3557,35 @@ def pallas_trimul_monolithic(
     """
     eq = _normalize_equation(equation)
     use_interp = resolve_interpret_mode(interpret)
+    if not use_interp and not _tpu.tpu_jax_version_supported(jax_mod=jax)[0]:
+        if return_updated_act and pre_delta is None:
+            raise ValueError("return_updated_act=True requires pre_delta")
+        x_in = x
+        if pre_delta is not None:
+            pd_f32 = pre_delta.astype(x.dtype).astype(jnp.float32)
+            if pre_drop_scale is not None:
+                pd_f32 = pd_f32 * pre_drop_scale.astype(jnp.float32)
+            x_in = (x.astype(jnp.float32) + pd_f32).astype(x.dtype)
+        y = _ref_trimul(
+            x_in,
+            w_pg4,
+            b_pg4,
+            ln_in_scale,
+            ln_in_offset,
+            ln_center_scale,
+            ln_center_offset,
+            w_out,
+            b_out,
+            w_g,
+            b_g,
+            pair_mask=pair_mask,
+            drop_scale=drop_scale,
+            equation=eq,
+            residual_add=bool(residual_add),
+            eps=float(eps),
+            fast_var=bool(use_fast_variance),
+        )
+        return (x_in, y) if return_updated_act else y
     n, c = int(x.shape[0]), int(x.shape[2])
     if n > MAX_MONOLITHIC_N and not force_streaming:
         raise ValueError(f"Monolithic TriMul supports N <= {MAX_MONOLITHIC_N}, got N={n}")

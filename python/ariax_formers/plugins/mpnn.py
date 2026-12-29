@@ -36,6 +36,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ariax_formers.core import env as afm_env
+from ariax_formers.core.contract import record_decline, record_dispatch
 from ariax_formers.core.patch_manager import PATCH_MANAGER
 from ariax_formers.plugins import (
     PatchResult,
@@ -1120,7 +1121,7 @@ def sample_mpnn(
     group_weights: torch.Tensor | None = None,
     tie_groups: bool = False,
     simultaneous_groups: bool = False,
-    shared_graph: bool = True,
+    shared_graph: bool | None = None,
     h_V_enc: torch.Tensor | None = None,
     h_E_enc: torch.Tensor | None = None,
     E_idx: torch.Tensor | None = None,
@@ -1131,10 +1132,18 @@ def sample_mpnn(
     mask = features["mask"]
     cm = features["chain_mask"]
     bsz, length = int(s_true.shape[0]), int(s_true.shape[1])
+    if shared_graph is None:
+        x_feat = features.get("X")
+        if x_feat is not None and hasattr(x_feat, "shape") and len(x_feat.shape) >= 1:
+            shared_graph = int(x_feat.shape[0]) == 1
+        else:
+            shared_graph = bsz == 1
     if bsz <= 0 or bsz > AFM_MPNN_MAX_BATCH or length <= 0 or length > AFM_MPNN_MAX_L:
+        record_decline("mpnn", "mpnn_sample_fwd", "shape_out_of_bounds")
         return None
     k = min(plan.k_neighbors, length)
     if k <= 0 or k > AFM_MPNN_MAX_K:
+        record_decline("mpnn", "mpnn_sample_fwd", "k_out_of_bounds")
         return None
 
     dev = plan.device
@@ -1185,6 +1194,7 @@ def sample_mpnn(
                     30.0,
                     1e-5,
                 )
+                record_dispatch("mpnn", "mpnn_decode_sample_fwd", "cuda")
                 return {
                     "S": s_out.long(),
                     "probs": probs,
@@ -1219,6 +1229,7 @@ def sample_mpnn(
                     30.0,
                     1e-5,
                 )
+                record_dispatch("mpnn", "mpnn_sample_fwd", "cuda")
                 return {
                     "S": s_out.long(),
                     "probs": probs,
@@ -1226,9 +1237,11 @@ def sample_mpnn(
                     "log_probs": log_probs,
                     "decoding_order": decoding_order.long(),
                 }
+        record_decline("mpnn", "mpnn_sample_fwd", "native_op_unavailable")
         return None
 
     if not use_ref_on_cpu:
+        record_decline("mpnn", "mpnn_sample_fwd", "non_cuda_device")
         return None
 
     if h_V_enc is not None and h_E_enc is not None and E_idx is not None:
@@ -1317,27 +1330,32 @@ def _is_eligible_module(model: nn.Module) -> bool:
 def _ligand_mpnn_sample_wrapper(orig_sample: Any) -> Any:
     def wrapped(self: nn.Module, feature_dict: dict[str, Any]) -> dict[str, Any]:
         if not _is_eligible_module(self):
+            record_decline("mpnn", "ligand_mpnn_sample", "ineligible_module")
             return orig_sample(self, feature_dict)
         native_sample = _get_native_op("mpnn_sample_fwd")
         native_decode = _get_native_op("mpnn_decode_sample_fwd")
         model_type = _infer_model_type(self)
         needs_encode = model_type not in ("protein_mpnn", "soluble_mpnn")
         if (native_decode is None) if needs_encode else (native_sample is None):
+            record_decline("mpnn", "ligand_mpnn_sample", "native_op_unavailable")
             return orig_sample(self, feature_dict)
 
         s_true_in = feature_dict["S"]
         if s_true_in.device.type != "cuda":
+            record_decline("mpnn", "ligand_mpnn_sample", "non_cuda_device")
             return orig_sample(self, feature_dict)
 
         b_dec = int(feature_dict["batch_size"])
         b_enc, length = int(s_true_in.shape[0]), int(s_true_in.shape[1])
         shared_graph = b_enc == 1
         if (not shared_graph and b_enc != b_dec) or b_dec > AFM_MPNN_MAX_BATCH or length > AFM_MPNN_MAX_L:
+            record_decline("mpnn", "ligand_mpnn_sample", "shape_out_of_bounds")
             return orig_sample(self, feature_dict)
 
         try:
             plan = prepare_mpnn(self, model_type=model_type, device=s_true_in.device)
         except Exception:
+            record_decline("mpnn", "ligand_mpnn_sample", "prepare_error")
             return orig_sample(self, feature_dict)
 
         mask = feature_dict["mask"].float()
@@ -1448,6 +1466,7 @@ def _protein_mpnn_sample_wrapper(orig_sample: Any, *, tied: bool) -> Any:
             or _get_native_op("mpnn_sample_fwd") is None
             or X.device.type != "cuda"
         ):
+            record_decline("mpnn", "protein_mpnn_tied_sample" if tied else "protein_mpnn_sample", "ineligible")
             if tied:
                 return orig_sample(
                     self, X, randn, S_true, chain_mask, chain_encoding_all, residue_idx,
@@ -1483,6 +1502,7 @@ def _protein_mpnn_sample_wrapper(orig_sample: Any, *, tied: bool) -> Any:
         try:
             plan = prepare_mpnn(self, model_type="protein_mpnn", device=X.device)
         except Exception:
+            record_decline("mpnn", "protein_mpnn_tied_sample" if tied else "protein_mpnn_sample", "prepare_error")
             return orig_sample(
                 self, X, randn, S_true, chain_mask, chain_encoding_all, residue_idx,
                 mask=mask, temperature=temperature, omit_AAs_np=omit_AAs_np,

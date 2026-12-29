@@ -233,7 +233,7 @@ def format_startup_banner(
     try:
         from ariax_formers import __version__ as pkg_version
     except Exception:
-        pkg_version = "0.1.0"
+        pkg_version = "1.0.0"
     label = _display_backend_name(backend)
     det = str(details or "").strip()
     prec = configured_precision()
@@ -1185,8 +1185,40 @@ def _cuda_build_readiness(arch: str | None, *, torch_installed: bool) -> dict[st
     }
 
 
+def _canonical_cuda_arch_label(arch: str | None) -> str | None:
+    if not arch:
+        return None
+    raw = str(arch).strip().lower()
+    if not raw or raw in ("none", "unknown", "disabled", "cuda"):
+        return None
+    if raw.startswith("sm_"):
+        compact = raw[3:]
+    elif raw.startswith("sm"):
+        compact = raw[2:]
+    else:
+        return None
+    digits = compact.rstrip("af")
+    if not digits.isdigit():
+        return None
+    if digits in ("90", "100", "120"):
+        return f"sm_{digits}a"
+    return f"sm_{digits}"
+
+
+def _arch_id_from_label(arch: str | None) -> int:
+    if not arch:
+        return 0
+    raw = str(arch).strip().lower()
+    if raw.startswith("sm_"):
+        raw = raw[3:]
+    elif raw.startswith("sm"):
+        raw = raw[2:]
+    digits = raw.rstrip("af")
+    return int(digits) if digits.isdigit() else 0
+
+
 def _probe_cuda_entry(jax_devs: list[Any], *, torch_installed: bool = False) -> dict[str, Any]:
-    cuda_ver = _dist_version("jax-cuda13-plugin", "jax-cuda12-plugin", "nvidia-cuda-runtime-cu13", "nvidia-cuda-runtime-cu12")
+    cuda_ver = _dist_version("nvidia-cuda-runtime-cu13", "nvidia-cuda-runtime-cu12")
     arch: str | None = None
     name = "NVIDIA CUDA"
     available = False
@@ -1209,11 +1241,19 @@ def _probe_cuda_entry(jax_devs: list[Any], *, torch_installed: bool = False) -> 
             available = bool(avail_b and desc_avail and desc_elig)
             eligible = desc_elig
             dev = str(desc.get("device") or "")
-            if dev and dev not in ("unknown", "disabled"):
+            if dev and dev not in ("unknown", "disabled", "none"):
                 name = dev
+                if arch is None:
+                    arch = _canonical_cuda_arch_label(dev)
+            if arch is None:
+                arch = _canonical_cuda_arch_label(desc.get("arch"))
             reason = str(desc.get("reason") or ("ok" if available else "unavailable"))
             missing_extras = list(desc.get("missing_extras") or [])
             capabilities = dict(desc.get("capabilities") or {})
+            if arch is None:
+                cap_arch_id = capabilities.get("arch_id")
+                if isinstance(cap_arch_id, int) and cap_arch_id > 0:
+                    arch = _canonical_cuda_arch_label(f"sm_{cap_arch_id}")
             supported_precisions = list(desc.get("supported_precisions") or supported_precisions)
             details = str(desc.get("details") or reason)
         elif avail_b:
@@ -1222,25 +1262,27 @@ def _probe_cuda_entry(jax_devs: list[Any], *, torch_installed: bool = False) -> 
             reason = "ok"
             details = backend_details(backend) or "available"
 
-    if not available and backend is None:
-        for d in jax_devs:
-            plat = str(getattr(d, "platform", "")).lower()
-            kind = str(getattr(d, "device_kind", "") or "")
-            if plat in ("gpu", "cuda") and "metal" not in kind.lower() and "apple" not in kind.lower():
-                if kind:
-                    name = kind
-                cc = getattr(d, "compute_capability", None)
-                parsed_cc: tuple[int, int] | None = None
-                if cc:
-                    try:
-                        from ariax_formers.core import cuda_env
+    # Always enrich arch and real GPU model name from JAX devices even if backend returned desc.
+    for d in jax_devs:
+        plat = str(getattr(d, "platform", "")).lower()
+        kind = str(getattr(d, "device_kind", "") or "").strip()
+        if plat in ("gpu", "cuda") and "metal" not in kind.lower() and "apple" not in kind.lower():
+            if kind and (name in ("NVIDIA CUDA", "cuda", "none") or name.startswith("sm_")):
+                name = kind
+            cc = getattr(d, "compute_capability", None)
+            parsed_cc: tuple[int, int] | None = None
+            if cc:
+                try:
+                    from ariax_formers.core import cuda_env
 
-                        maj, mn = cuda_env._parse_cc(cc)
-                        if (maj, mn) != (0, 0):
-                            parsed_cc = (int(maj), int(mn))
-                            arch = f"sm_{parsed_cc[0]}{parsed_cc[1]}"
-                    except Exception:
-                        pass
+                    maj, mn = cuda_env._parse_cc(cc)
+                    if (maj, mn) != (0, 0):
+                        parsed_cc = (int(maj), int(mn))
+                        if arch is None:
+                            arch = _canonical_cuda_arch_label(f"sm_{parsed_cc[0]}{parsed_cc[1]}")
+                except Exception:
+                    pass
+            if backend is None and not available:
                 if parsed_cc is not None and parsed_cc not in _SUPPORTED_CUDA_CCS:
                     available = False
                     eligible = False
@@ -1250,33 +1292,55 @@ def _probe_cuda_entry(jax_devs: list[Any], *, torch_installed: bool = False) -> 
                     available = True
                     eligible = True
                     reason = "ok"
-                break
+            break
 
-    if not available and reason != "unsupported_arch" and _safe_find_spec("torch"):
+    need_torch_enrich = (
+        (not available and reason != "unsupported_arch")
+        or (
+            available
+            and (arch is None or name in ("NVIDIA CUDA", "cuda", "none") or name.startswith("sm_") or cuda_ver is None)
+        )
+    )
+    if need_torch_enrich and _safe_find_spec("torch"):
         try:
             import torch  # type: ignore
 
             if torch.cuda.is_available():
                 maj, mn = torch.cuda.get_device_capability(0)
                 cc = (int(maj), int(mn))
-                arch = f"sm_{cc[0]}{cc[1]}"
-                name = str(torch.cuda.get_device_name(0) or name)
+                if arch is None:
+                    arch = _canonical_cuda_arch_label(f"sm_{cc[0]}{cc[1]}")
+                t_name = str(torch.cuda.get_device_name(0) or "").strip()
+                if t_name and (name in ("NVIDIA CUDA", "cuda", "none") or name.startswith("sm_")):
+                    name = t_name
                 cuda_ver = cuda_ver or getattr(getattr(torch, "version", None), "cuda", None)
-                if cc in _SUPPORTED_CUDA_CCS:
-                    available = True
-                    eligible = True
-                    reason = "ok"
-                else:
-                    available = False
-                    eligible = False
-                    reason = "unsupported_arch"
-                    details = f"{arch}, unsupported_arch (graceful fail-open)"
+                if not available and reason != "unsupported_arch":
+                    if cc in _SUPPORTED_CUDA_CCS:
+                        available = True
+                        eligible = True
+                        reason = "ok"
+                    else:
+                        available = False
+                        eligible = False
+                        reason = "unsupported_arch"
+                        details = f"{arch}, unsupported_arch (graceful fail-open)"
         except Exception:
             pass
+
+    arch = _canonical_cuda_arch_label(arch)
+    eff_arch_id = int(capabilities.get("arch_id") or 0)
+    if eff_arch_id <= 0 and arch:
+        eff_arch_id = _arch_id_from_label(arch)
+        if eff_arch_id > 0:
+            capabilities["arch_id"] = eff_arch_id
+    if 0 < eff_arch_id < 89:
+        supported_precisions = ["exact"]
 
     if available and details == "not detected":
         parts = [p for p in (arch, f"CUDA {cuda_ver}" if cuda_ver else None) if p]
         details = ", ".join(parts) if parts else "available"
+    elif available and arch and arch not in details:
+        details = f"{arch}, {details}"
     elif not available and cuda_ver and details == "not detected":
         details = f"plugin installed ({cuda_ver}), no active GPU"
 
@@ -1292,7 +1356,10 @@ def _probe_cuda_entry(jax_devs: list[Any], *, torch_installed: bool = False) -> 
         )
         notes: list[str] = []
         if not readiness["has_prebuilt_core"] and not readiness["has_nvcc"]:
-            notes.append("needs nvcc or prebuilt wheel")
+            available = False
+            eligible = True
+            reason = "missing_nvcc_or_prebuilt_wheel"
+            notes.append("needs nvcc >= 12.8 or prebuilt wheel")
             if "nvcc" not in missing_extras:
                 missing_extras.append("nvcc")
         if torch_installed and not readiness["has_prebuilt_torch_ext"] and not readiness["has_python_h"]:
@@ -1329,6 +1396,7 @@ def _probe_metal_entry(jax_devs: list[Any]) -> dict[str, Any]:
     missing_extras: list[str] = [] if not is_apple_silicon or metal_ver else ["metaljax"]
     capabilities: dict[str, Any] = {}
     supported_precisions: list[str] = list(DEFAULT_SUPPORTED_PRECISIONS["metal"])
+    install_hint: str | None = None
     details = "not macOS arm64" if not is_apple_silicon else "metaljax not installed"
 
     backend = _load_metal_backend()
@@ -1347,9 +1415,12 @@ def _probe_metal_entry(jax_devs: list[Any]) -> dict[str, Any]:
             missing_extras = list(desc.get("missing_extras") or missing_extras)
             capabilities = dict(desc.get("capabilities") or desc.get("decoded_caps") or {})
             supported_precisions = list(desc.get("supported_precisions") or supported_precisions)
+            raw_hint = desc.get("install_hint")
+            if isinstance(raw_hint, str) and raw_hint.strip():
+                install_hint = raw_hint.strip()
             details = str(
                 desc.get("details")
-                or desc.get("install_hint")
+                or install_hint
                 or backend_details(backend)
                 or ("ready" if available else reason)
             )
@@ -1408,6 +1479,7 @@ def _probe_metal_entry(jax_devs: list[Any]) -> dict[str, Any]:
         "missing_extras": missing_extras,
         "capabilities": capabilities,
         "supported_precisions": supported_precisions,
+        **({"install_hint": install_hint} if install_hint else {}),
     }
 
 
@@ -1423,6 +1495,7 @@ def _probe_tpu_entry(jax_devs: list[Any]) -> dict[str, Any]:
     capabilities: dict[str, Any] = {}
     supported_precisions: list[str] = list(DEFAULT_SUPPORTED_PRECISIONS["tpu"])
     details = "not detected"
+    install_hint = ""
 
     backend = _load_tpu_backend()
     if backend is not None:
@@ -1442,6 +1515,7 @@ def _probe_tpu_entry(jax_devs: list[Any]) -> dict[str, Any]:
             capabilities = dict(desc.get("capabilities") or {})
             supported_precisions = list(desc.get("supported_precisions") or supported_precisions)
             details = str(desc.get("details") or backend_details(backend) or ("ready" if available else reason))
+            install_hint = str(desc.get("install_hint") or "")
         else:
             available = avail_b
             eligible = avail_b
@@ -1463,6 +1537,7 @@ def _probe_tpu_entry(jax_devs: list[Any]) -> dict[str, Any]:
         "missing_extras": missing_extras,
         "capabilities": capabilities,
         "supported_precisions": supported_precisions,
+        "install_hint": install_hint,
     }
 
 
@@ -1501,12 +1576,14 @@ def probe_accelerators() -> dict[str, Any]:
 
     recommendations: list[str] = []
     is_apple_silicon = sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
-    if cuda_entry["available"]:
+    if cuda_entry["available"] or (
+        cuda_entry.get("eligible") and cuda_entry.get("reason") in ("ok", "missing_nvcc_or_prebuilt_wheel")
+    ):
         caps = cuda_entry.get("capabilities") or {}
         if caps.get("has_prebuilt_core") is False and caps.get("has_nvcc") is False:
             recommendations.append(
-                "Install CUDA toolkit (nvcc) or a prebuilt ariax-formers CUDA wheel "
-                "(e.g. apt install nvidia-cuda-toolkit or conda install -c nvidia cuda-nvcc)"
+                "Install CUDA toolkit >= 12.8 (nvcc) or a prebuilt ariax-formers CUDA wheel "
+                '(e.g. conda install -c conda-forge "cuda-nvcc>=12.8" or pip install nvidia-cuda-nvcc-cu12)'
             )
         if torch_installed and caps.get("has_prebuilt_torch_ext") is False and caps.get("has_python_h") is False:
             recommendations.append(
@@ -1515,17 +1592,32 @@ def probe_accelerators() -> dict[str, Any]:
             )
     if is_apple_silicon and not metal_entry["available"]:
         mcaps = metal_entry.get("capabilities") or {}
+        m_hint = str(metal_entry.get("install_hint") or "").strip()
+        if m_hint:
+            recommendations.append(m_hint)
+        allow_metal_pip = (
+            metal_entry.get("reason") != "missing_metaljax_fbc_kernels_abi"
+            and sys.version_info >= (3, 12)
+        )
+        if sys.version_info < (3, 12):
+            recommendations.append(
+                "JAX Metal requires Python 3.12+; for PyTorch MPS on Python 3.10/3.11, "
+                "export AFM_MPS_EXPERIMENTAL=1"
+            )
         if mcaps.get("torch_mps_available"):
             if not mcaps.get("mps_experimental_enabled"):
                 recommendations.append(
                     "export AFM_MPS_EXPERIMENTAL=1  # opt in to native PyTorch MPS Metal kernels"
                 )
-            if jax_installed or not torch_installed:
+            if allow_metal_pip and (jax_installed or not torch_installed):
                 recommendations.append('pip install "ariax-formers[metal]"  # for JAX/AF2 on Apple Silicon')
-        else:
+        elif allow_metal_pip:
             recommendations.append('pip install "ariax-formers[metal]"')
-    elif not is_apple_silicon and not cuda_entry["available"] and not tpu_entry["available"]:
-        if cuda_entry.get("reason") != "unsupported_arch":
+    elif not is_apple_silicon and not cuda_entry["available"] and not cuda_entry.get("eligible") and not tpu_entry["available"]:
+        tpu_hint = str(tpu_entry.get("install_hint") or "").strip()
+        if str(tpu_entry.get("reason") or "").startswith("unsupported_jax_version:") and tpu_hint:
+            recommendations.append(tpu_hint)
+        elif cuda_entry.get("reason") != "unsupported_arch":
             if not jax_installed and not torch_installed:
                 recommendations.append('pip install "ariax-formers[jax]"')
             if jax_installed or not torch_installed:
@@ -1546,10 +1638,11 @@ def probe_accelerators() -> dict[str, Any]:
     }
 
 
-def discover_tools(active_backend: str) -> list[dict[str, Any]]:
+def discover_tools(active_backend: str, *, cuda_arch: str | None = None) -> list[dict[str, Any]]:
     """Inspect installed upstream tools without importing them eagerly."""
     metal_backend = _load_metal_backend() if active_backend == "metal" else None
     tpu_backend = _load_tpu_backend() if active_backend == "tpu" else None
+    canon_arch = _canonical_cuda_arch_label(cuda_arch)
     rows: list[dict[str, Any]] = []
     for tool_name, probe_mods, eco_kind in CANONICAL_TOOLS:
         installed = any(_safe_find_spec(m) for m in probe_mods)
@@ -1557,10 +1650,17 @@ def discover_tools(active_backend: str) -> list[dict[str, Any]]:
             status = "disabled"
             accelerated = False
             mode = "AFM_DISABLE=1"
+        elif not installed:
+            status = "not installed"
+            accelerated = False
+            mode = "not installed"
         elif active_backend == "cuda":
             status = "accelerated"
             accelerated = True
-            mode = "native CUDA"
+            if eco_kind in ("torch_pf", "torch_plm") and canon_arch in ("sm_86", "sm_89"):
+                mode = "native CUDA (Preview)"
+            else:
+                mode = "native CUDA"
         elif active_backend == "metal":
             if eco_kind == "af2_jax" and metal_backend is not None and backend_is_available(metal_backend):
                 status = "accelerated"

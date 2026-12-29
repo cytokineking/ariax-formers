@@ -73,15 +73,28 @@ def _get_ext(*, require: bool = False, auto_build: bool = True) -> Any | None:
             return None
 
 
-def is_mps_native_available(*, auto_build: bool = False, require_experimental_flag: bool = False) -> bool:
+def _is_mps_opted_in() -> bool:
+    """Return True when ``AFM_MPS_EXPERIMENTAL=1`` or ``AFM_BACKEND=metal`` opts into MPS."""
+    if afm_env.is_disabled():
+        return False
+    if mps_experimental_enabled(default=False):
+        return True
+    raw_backend = afm_env.get_env_str("AFM_BACKEND", default="")
+    return (raw_backend or "").strip().lower() == "metal"
+
+
+def is_mps_native_available(*, auto_build: bool = False, require_experimental_flag: bool = True) -> bool:
     """Probe whether the native Metal PyTorch MPS backend can be used.
 
-    Does NOT eagerly import ``torch`` unless ``is_macos_arm64()`` holds and
-    ``AFM_DISABLE`` is unset.
+    Checks ``AFM_DISABLE``, the opt-in experimental flag (when
+    ``require_experimental_flag=True``), and ``is_macos_arm64()`` BEFORE
+    importing ``torch``, so default callers pay zero eager ``torch`` import.
     """
-    if afm_env.is_disabled() or not mps_build.is_macos_arm64():
+    if afm_env.is_disabled():
         return False
     if require_experimental_flag and not mps_experimental_enabled():
+        return False
+    if not mps_build.is_macos_arm64():
         return False
     return _get_ext(require=False, auto_build=auto_build) is not None
 
@@ -545,8 +558,10 @@ def flash_ipa_fwd(
     logit_scale_point: float = 0.0,
     logit_scale_pair: float = 0.0,
     norm_eps: float = 1e-8,
+    eps: float | None = None,
 ) -> tuple[Any, Any, Any, Any, Any]:
     """Strict IEEE-FP32 Flash Invariant Point Attention (`pair` & `pair-free`)."""
+    eff_eps = float(norm_eps if eps is None else eps)
     ext = _get_ext(require=True, auto_build=True)
     return ext.flash_ipa_fwd(
         q_scalar,
@@ -568,8 +583,477 @@ def flash_ipa_fwd(
         float(logit_scale_scalar),
         float(logit_scale_point),
         float(logit_scale_pair),
-        float(norm_eps),
+        eff_eps,
     )
+
+
+# OpFlag bit mirrors (kept local so _mps_dispatch never eagerly imports torch/ops.py).
+_OP_SKIP_TRIATTN = 1 << 0
+_OP_SKIP_TRIMUL = 1 << 1
+_OP_TRANS_SWIGLU = 1 << 2
+_OP_SINGLE_ADALN = 1 << 4
+_OP_SINGLE_PRECOMPUTED_BIAS = 1 << 5
+_OP_TRIMUL_IN_SWAP_AB = 1 << 6
+_OP_TRIATTN_END_BIAS_NO_TRANSPOSE = 1 << 7
+
+
+def _mps_ln_params(
+    weights: dict[str, Any],
+    prefix: str,
+    width: int,
+    device: Any,
+    has_offset: bool,
+) -> tuple[Any, Any]:
+    import torch
+
+    w = weights.get(f"{prefix}.w")
+    b = weights.get(f"{prefix}.b") if has_offset else None
+    gamma = (
+        w.to(device=device, dtype=torch.float32)
+        if isinstance(w, torch.Tensor)
+        else torch.ones((width,), device=device, dtype=torch.float32)
+    )
+    beta = (
+        b.to(device=device, dtype=torch.float32)
+        if isinstance(b, torch.Tensor)
+        else torch.zeros((width,), device=device, dtype=torch.float32)
+    )
+    return gamma, beta
+
+
+def _mps_opt_bias_f32(t: Any | None, device: Any) -> Any | None:
+    import torch
+
+    return t.to(device=device, dtype=torch.float32) if isinstance(t, torch.Tensor) else None
+
+
+def _mps_cast_w(t: Any | None, device: Any, dtype: Any) -> Any | None:
+    import torch
+
+    if not isinstance(t, torch.Tensor):
+        return None
+    if t.device == device and t.dtype == dtype:
+        return t
+    return t.to(device=device, dtype=dtype)
+
+
+def _mps_norm_f32(x: Any, gamma: Any | None, beta: Any | None, eps: float, has_offset: bool) -> Any:
+    import torch.nn.functional as F
+
+    xf = x.float()
+    gf = gamma.float() if gamma is not None else None
+    bf = beta.float() if (has_offset and beta is not None) else None
+    return F.layer_norm(xf, (xf.shape[-1],), gf, bf, eps)
+
+
+def _mps_linear_f32(x: Any, w: Any, b: Any | None = None) -> Any:
+    import torch.nn.functional as F
+
+    return F.linear(x.float(), w.float(), b.float() if b is not None else None)
+
+
+def _mps_trimul_block(
+    z_cur: Any,
+    pair_mask_flat: Any | None,
+    weights: dict[str, Any],
+    prefix: str,
+    *,
+    outgoing: bool,
+    swap_ab_in: bool,
+    eps: float,
+    has_offset: bool,
+) -> Any:
+    """Run one TriangleMultiplication sublayer + residual on MPS using native Metal gate kernels."""
+    import torch
+    import torch.nn.functional as F
+
+    dev = z_cur.device
+    dt = z_cur.dtype
+    c_z = int(z_cur.shape[-1])
+    w_pa = _mps_cast_w(weights[f"{prefix}.pa.w"], dev, dt)
+    w_ga = _mps_cast_w(weights[f"{prefix}.ga.w"], dev, dt)
+    w_pb = _mps_cast_w(weights[f"{prefix}.pb.w"], dev, dt)
+    w_gb = _mps_cast_w(weights[f"{prefix}.gb.w"], dev, dt)
+    w_o = _mps_cast_w(weights[f"{prefix}.o.w"], dev, dt)
+    w_go = _mps_cast_w(weights[f"{prefix}.go.w"], dev, dt)
+    c_mid = int(w_pa.shape[0])
+
+    ln_in_g, ln_in_b = _mps_ln_params(weights, f"{prefix}.ln_in", c_z, dev, has_offset)
+    ln_out_g, ln_out_b = _mps_ln_params(weights, f"{prefix}.ln_out", c_mid, dev, has_offset)
+
+    raw_biases = (
+        weights.get(f"{prefix}.pa.b"),
+        weights.get(f"{prefix}.ga.b"),
+        weights.get(f"{prefix}.pb.b"),
+        weights.get(f"{prefix}.gb.b"),
+    )
+    if any(isinstance(b, torch.Tensor) for b in raw_biases):
+        b_pa, b_ga, b_pb, b_gb = (
+            b.to(device=dev, dtype=torch.float32)
+            if isinstance(b, torch.Tensor)
+            else torch.zeros((c_mid,), device=dev, dtype=torch.float32)
+            for b in raw_biases
+        )
+    else:
+        b_pa = b_ga = b_pb = b_gb = None
+
+    b_o = _mps_opt_bias_f32(weights.get(f"{prefix}.o.b"), dev)
+    b_go = _mps_opt_bias_f32(weights.get(f"{prefix}.go.b"), dev)
+
+    a, b, xnorm = trimul_in_gate(
+        z=z_cur,
+        ln_gamma=ln_in_g,
+        ln_beta=ln_in_b,
+        w_a=w_pa,
+        b_a=b_pa,
+        w_ga=w_ga,
+        b_ga=b_ga,
+        w_b=w_pb,
+        b_b=b_pb,
+        w_gb=w_gb,
+        b_gb=b_gb,
+        mask=pair_mask_flat,
+        write_xnorm=True,
+        eps=eps,
+    )
+    if outgoing:
+        tri = torch.einsum("bikc,bjkc->bijc", a, b)
+    elif swap_ab_in:
+        tri = torch.einsum("bkjc,bkic->bijc", a, b)
+    else:
+        tri = torch.einsum("bkic,bkjc->bijc", a, b)
+    g_out = F.linear(
+        xnorm,
+        w_go,
+        b_go.to(dtype=dt) if b_go is not None else None,
+    )
+    return trimul_out_gate(
+        tri,
+        ln_out_g,
+        ln_out_b,
+        g_out,
+        w_out=w_o,
+        b_out=b_o,
+        residual=z_cur,
+        eps=eps,
+    )
+
+
+def _mps_triattn_block(
+    z_cur: Any,
+    pair_mask_3d: Any | None,
+    weights: dict[str, Any],
+    prefix: str,
+    *,
+    ending: bool,
+    end_bias_no_transpose: bool,
+    h_tri: int,
+    d_tri: int,
+    eps: float,
+    has_offset: bool,
+) -> Any:
+    """Run one TriangleAttention sublayer + residual on MPS using native Metal triattn_fwd."""
+    import torch
+    import torch.nn.functional as F
+
+    dev = z_cur.device
+    dt = z_cur.dtype
+    bsz, seq_len, _l2, c_z = z_cur.shape
+    ln_g, ln_b = _mps_ln_params(weights, f"{prefix}.ln", c_z, dev, has_offset)
+    # Match torch/ops.py:_triattn_ref: native triattn_fwd(is_ending=True) internally
+    # transposes (i, j) on q/k/v/gate/mask and transposes out back. For pair_bias,
+    # bias_transpose=True maps untransposed ln(z) onto the transposed ending frame.
+    zf = _mps_norm_f32(z_cur, ln_g, ln_b, eps, has_offset).to(dt)
+
+    def _proj(name: str) -> Any:
+        w = _mps_cast_w(weights[f"{prefix}.{name}.w"], dev, dt)
+        b = _mps_cast_w(weights.get(f"{prefix}.{name}.b"), dev, dt)
+        return F.linear(zf, w, b)
+
+    q = _proj("q").reshape(bsz, seq_len, seq_len, h_tri, d_tri)
+    k_t = _proj("k").reshape(bsz, seq_len, seq_len, h_tri, d_tri)
+    v = _proj("v").reshape(bsz, seq_len, seq_len, h_tri, d_tri)
+    gate = _proj("g").reshape(bsz, seq_len, seq_len, h_tri, d_tri)
+    pair_bias = _proj("b")
+    out, _lse = triattn_fwd(
+        q,
+        k_t,
+        v,
+        pair_bias=pair_bias,
+        mask=pair_mask_3d,
+        gate=gate,
+        is_ending=ending,
+        bias_bhlh=False,
+        bias_transpose=bool(ending and not end_bias_no_transpose),
+    )
+    w_o = _mps_cast_w(weights[f"{prefix}.o.w"], dev, dt)
+    b_o = _mps_cast_w(weights.get(f"{prefix}.o.b"), dev, dt)
+    return z_cur + F.linear(out.reshape(bsz, seq_len, seq_len, h_tri * d_tri), w_o, b_o)
+
+
+def _mps_transition_block(
+    x_cur: Any,
+    weights: dict[str, Any],
+    prefix: str,
+    *,
+    swiglu: bool,
+    eps: float,
+    has_offset: bool,
+) -> Any:
+    """Run one Transition sublayer + residual on MPS (native pair_swiglu when compatible)."""
+    import torch.nn.functional as F
+
+    dev = x_cur.device
+    dt = x_cur.dtype
+    c_in = int(x_cur.shape[-1])
+    ln_g, ln_b = _mps_ln_params(weights, f"{prefix}.ln", c_in, dev, has_offset)
+    if swiglu:
+        b_a = weights.get(f"{prefix}.a.b")
+        b_b = weights.get(f"{prefix}.b.b")
+        if b_a is None and b_b is None and c_in <= 1024:
+            w_a = _mps_cast_w(weights[f"{prefix}.a.w"], dev, dt)
+            w_b = _mps_cast_w(weights[f"{prefix}.b.w"], dev, dt)
+            w_o = _mps_cast_w(weights[f"{prefix}.o.w"], dev, dt)
+            b_o = _mps_opt_bias_f32(weights.get(f"{prefix}.o.b"), dev)
+            return pair_swiglu(
+                x_cur,
+                w_a,
+                w_b,
+                w_o,
+                ln_gamma=ln_g,
+                ln_beta=ln_b,
+                b_down=b_o,
+                residual=x_cur,
+                eps=eps,
+            )
+        xf = _mps_norm_f32(x_cur, ln_g, ln_b, eps, has_offset)
+        a = _mps_linear_f32(xf, weights[f"{prefix}.a.w"], b_a)
+        b = _mps_linear_f32(xf, weights[f"{prefix}.b.w"], b_b)
+        out = _mps_linear_f32(F.silu(a) * b, weights[f"{prefix}.o.w"], weights.get(f"{prefix}.o.b"))
+        return (x_cur.float() + out).to(dt)
+    xf = _mps_norm_f32(x_cur, ln_g, ln_b, eps, has_offset)
+    h = F.relu(_mps_linear_f32(xf, weights[f"{prefix}.w1.w"], weights.get(f"{prefix}.w1.b")))
+    out = _mps_linear_f32(h, weights[f"{prefix}.w2.w"], weights.get(f"{prefix}.w2.b"))
+    return (x_cur.float() + out).to(dt)
+
+
+def _mps_apb_block(
+    s_cur: Any,
+    z_cur: Any,
+    seq_mask_2d: Any | None,
+    weights: dict[str, Any],
+    prefix: str,
+    *,
+    h_s: int,
+    d_s: int,
+    eps: float,
+    has_offset: bool,
+    attn_mask_bias: float,
+    precomputed_bias: bool,
+    extra_single_attn_bias: Any | None = None,
+) -> Any:
+    """Stock MPS PyTorch single-track AttentionPairBias + residual matching ``torch/ops.py``."""
+    import math
+    import torch
+
+    dev = s_cur.device
+    dt = s_cur.dtype
+    bsz, seq_len, c_s = s_cur.shape
+    c_z = int(z_cur.shape[-1])
+    ln_s_g, ln_s_b = _mps_ln_params(weights, f"{prefix}.ln_s", c_s, dev, has_offset)
+    sf = _mps_norm_f32(s_cur, ln_s_g, ln_s_b, eps, has_offset)
+    q = _mps_linear_f32(sf, weights[f"{prefix}.q.w"], weights.get(f"{prefix}.q.b")).reshape(bsz, seq_len, h_s, d_s)
+    k_t = _mps_linear_f32(sf, weights[f"{prefix}.k.w"], weights.get(f"{prefix}.k.b")).reshape(bsz, seq_len, h_s, d_s)
+    v = _mps_linear_f32(sf, weights[f"{prefix}.v.w"], weights.get(f"{prefix}.v.b")).reshape(bsz, seq_len, h_s, d_s)
+    g = torch.sigmoid(
+        _mps_linear_f32(sf, weights[f"{prefix}.g.w"], weights.get(f"{prefix}.g.b"))
+    ).reshape(bsz, seq_len, h_s, d_s)
+    if precomputed_bias:
+        bias = z_cur.float()
+        if (
+            bias.ndim >= 3
+            and bias.shape[-1] == h_s
+            and bias.shape[-2] == seq_len
+            and bias.shape[-3] == seq_len
+            and bias.shape[-3] != h_s
+        ):
+            bias = bias.movedim(-1, -3)
+    else:
+        ln_z_g, ln_z_b = _mps_ln_params(weights, f"{prefix}.ln_z", c_z, dev, has_offset)
+        zf = _mps_norm_f32(z_cur, ln_z_g, ln_z_b, eps, has_offset)
+        bias = _mps_linear_f32(zf, weights[f"{prefix}.z.w"], weights.get(f"{prefix}.z.b")).movedim(-1, -3)
+    logits = torch.einsum("bihd,bjhd->bhij", q, k_t) * (1.0 / math.sqrt(float(d_s))) + bias
+    if extra_single_attn_bias is not None and extra_single_attn_bias.numel() > 0:
+        ex_b = extra_single_attn_bias.to(device=dev, dtype=torch.float32)
+        if ex_b.ndim == 2:
+            ex_b = ex_b.view(1, 1, seq_len, seq_len)
+        elif ex_b.ndim == 3 and int(ex_b.shape[0]) == 1:
+            ex_b = ex_b.unsqueeze(1)
+        elif ex_b.ndim == 3:
+            ex_b = ex_b.unsqueeze(0)
+        logits = logits + ex_b
+    if seq_mask_2d is not None:
+        mask_bias = (1.0 - seq_mask_2d.float().unsqueeze(-2).unsqueeze(-2)) * float(attn_mask_bias)
+        logits = logits + mask_bias
+    attn = torch.softmax(logits, dim=-1)
+    out = (torch.einsum("bhij,bjhd->bihd", attn, v) * g).reshape(bsz, seq_len, h_s * d_s)
+    out = _mps_linear_f32(out, weights[f"{prefix}.o.w"], weights.get(f"{prefix}.o.b"))
+    return (s_cur.float() + out).to(dt)
+
+
+def _extract_stack_weights(state: Any | None, cur_mod: Any, inputs: dict[str, Any], weights: dict[str, Any] | None) -> dict[str, Any] | None:
+    if isinstance(weights, dict):
+        return weights
+    in_w = inputs.get("weights")
+    if isinstance(in_w, dict):
+        return in_w
+    extractor = getattr(state, "extractor", None) if state is not None else None
+    if callable(extractor):
+        extracted = extractor(cur_mod)
+        if isinstance(extracted, dict):
+            return extracted
+    return None
+
+
+def _dispatch_coarse_stack(
+    desc: Any,
+    kind: str,
+    cur_mod: Any,
+    inputs: dict[str, Any],
+    *,
+    state: Any | None,
+    weights: dict[str, Any] | None,
+) -> Any | None:
+    """Execute ``pairformer``, ``pair_only``, or ``esmfold2`` stacks via native MPS pair kernels."""
+    import torch
+
+    if inputs.get("is_opendde_dict_msa", False):
+        return None
+    if inputs.get("extra_attn_bias") is not None or inputs.get("extra_single_attn_bias") is not None:
+        return None
+    if kind == "esmfold2" and int(inputs.get("_n_passes", 1)) > 1:
+        return None
+    z = inputs.get("z")
+    if not isinstance(z, torch.Tensor) or z.device.type != "mps":
+        return None
+    if z.dtype not in (torch.float32, torch.float16, torch.bfloat16) or z.ndim not in (3, 4):
+        return None
+    if int(z.shape[-3]) != int(z.shape[-2]):
+        return None
+    has_single = kind == "pairformer"
+    s = inputs.get("s") if has_single else None
+    if has_single and (not isinstance(s, torch.Tensor) or s.device.type != "mps" or s.ndim not in (2, 3)):
+        return None
+    w = _extract_stack_weights(state, cur_mod, inputs, weights)
+    if not w:
+        return None
+
+    arch = getattr(desc, "arch", None)
+    if arch is None:
+        return None
+    op_flags = int(getattr(arch, "op_flags", 0))
+    if has_single and (op_flags & _OP_SINGLE_ADALN):
+        return None
+    skip_tm = bool(op_flags & _OP_SKIP_TRIMUL)
+    skip_ta = bool(op_flags & _OP_SKIP_TRIATTN)
+    swiglu = bool(op_flags & _OP_TRANS_SWIGLU) or str(getattr(arch, "trans_kind", "")).lower() == "swiglu"
+    swap_ab_in = bool(op_flags & _OP_TRIMUL_IN_SWAP_AB) or bool(getattr(arch, "tri_in_swap_ab", False))
+    end_no_t = bool(op_flags & _OP_TRIATTN_END_BIAS_NO_TRANSPOSE) or bool(
+        getattr(arch, "end_bias_no_transpose", False)
+    )
+    precomp_bias = bool(op_flags & _OP_SINGLE_PRECOMPUTED_BIAS)
+    n_blocks = int(getattr(arch, "n_blocks", 0))
+    if n_blocks <= 0:
+        return None
+    h_tri = int(getattr(arch, "H_tri", 0))
+    d_tri = int(getattr(arch, "D_tri", 0))
+    h_s = int(getattr(arch, "H_s", 0))
+    d_s = int(getattr(arch, "D_s", 0))
+    eps = float(getattr(arch, "eps", 1e-5))
+    has_offset = bool(getattr(arch, "norm_has_offset", True))
+    attn_mask_bias = float(getattr(arch, "attn_mask_bias", -1e9))
+
+    if not skip_ta and (h_tri <= 0 or h_tri > 32 or d_tri <= 0 or d_tri > 64):
+        return None
+    if has_single and (h_s <= 0 or d_s <= 0):
+        return None
+    if not skip_tm and int(z.shape[-1]) <= 0:
+        return None
+
+    z_sq = z.ndim == 3
+    z_cur = z.unsqueeze(0) if z_sq else z
+    bsz, seq_len, _l2, _cz = z_cur.shape
+    s_sq = has_single and s.ndim == 2
+    s_cur = (s.unsqueeze(0) if s_sq else s) if has_single else None
+
+    pair_mask = inputs.get("pair_mask")
+    pm3: Any | None = None
+    pm_flat: Any | None = None
+    if isinstance(pair_mask, torch.Tensor):
+        pm3 = pair_mask.to(device=z_cur.device, dtype=torch.float32)
+        if pm3.ndim == 2:
+            pm3 = pm3.unsqueeze(0)
+        if pm3.shape[0] == 1 and bsz > 1:
+            pm3 = pm3.expand(bsz, -1, -1)
+        if tuple(pm3.shape) != (bsz, seq_len, seq_len):
+            return None
+        pm_flat = pm3.reshape(-1)
+
+    seq_mask = inputs.get("seq_mask")
+    sm2: Any | None = None
+    if isinstance(seq_mask, torch.Tensor):
+        sm2 = seq_mask.to(device=z_cur.device, dtype=torch.float32)
+        if sm2.ndim == 1:
+            sm2 = sm2.unsqueeze(0)
+        if sm2.shape[0] == 1 and bsz > 1:
+            sm2 = sm2.expand(bsz, -1)
+        if tuple(sm2.shape) != (bsz, seq_len):
+            return None
+
+    extra_bias = inputs.get("extra_single_attn_bias")
+    for idx in range(n_blocks):
+        p = f"b{idx}"
+        if not skip_tm:
+            z_cur = _mps_trimul_block(
+                z_cur, pm_flat, w, f"{p}.tm_out",
+                outgoing=True, swap_ab_in=False, eps=eps, has_offset=has_offset,
+            )
+            z_cur = _mps_trimul_block(
+                z_cur, pm_flat, w, f"{p}.tm_in",
+                outgoing=False, swap_ab_in=swap_ab_in, eps=eps, has_offset=has_offset,
+            )
+        if not skip_ta:
+            z_cur = _mps_triattn_block(
+                z_cur, pm3, w, f"{p}.ta_start",
+                ending=False, end_bias_no_transpose=False,
+                h_tri=h_tri, d_tri=d_tri, eps=eps, has_offset=has_offset,
+            )
+            z_cur = _mps_triattn_block(
+                z_cur, pm3, w, f"{p}.ta_end",
+                ending=True, end_bias_no_transpose=end_no_t,
+                h_tri=h_tri, d_tri=d_tri, eps=eps, has_offset=has_offset,
+            )
+        z_cur = _mps_transition_block(
+            z_cur, w, f"{p}.tz", swiglu=swiglu, eps=eps, has_offset=has_offset,
+        )
+        if has_single and s_cur is not None:
+            s_cur = _mps_apb_block(
+                s_cur, z_cur, sm2, w, f"{p}.apb",
+                h_s=h_s, d_s=d_s, eps=eps, has_offset=has_offset,
+                attn_mask_bias=attn_mask_bias, precomputed_bias=precomp_bias,
+                extra_single_attn_bias=extra_bias,
+            )
+            s_cur = _mps_transition_block(
+                s_cur, w, f"{p}.ts", swiglu=swiglu, eps=eps, has_offset=has_offset,
+            )
+
+    z_out = z_cur.squeeze(0) if z_sq else z_cur
+    if has_single and s_cur is not None:
+        s_out = s_cur.squeeze(0) if s_sq else s_cur
+        return s_out, z_out
+    if bool(inputs.get("return_none_s_tuple", False)):
+        return None, z_out
+    return z_out
 
 
 def dispatch_converted_module(
@@ -577,16 +1061,24 @@ def dispatch_converted_module(
     kind: str,
     cur_mod: Any,
     inputs: dict[str, Any],
+    *,
+    state: Any | None = None,
+    weights: dict[str, Any] | None = None,
+    auto_build: bool | None = None,
 ) -> Any | None:
     """Route supported converted inference modules to verified Metal MPS kernels.
+
+    Supports leaf ops (``trimul_in``, ``trimul_out``, ``triattn``, ``pair_swiglu``,
+    ``esmc_attn``) as well as coarse converted stacks (``pairformer``, ``pair_only``,
+    ``esmfold2``) when canonical block weights are provided via *state* or *weights*.
 
     Returns ``None`` (clean fail-open to stock PyTorch MPS) whenever the module
     kind/dialect/inputs are not directly matched by a verified native Metal op.
     """
-    _ = desc
     if afm_env.is_disabled() or getattr(cur_mod, "training", False):
         return None
-    if _get_ext(require=False, auto_build=False) is None:
+    eff_auto_build = _is_mps_opted_in() if auto_build is None else bool(auto_build)
+    if _get_ext(require=False, auto_build=eff_auto_build) is None:
         return None
     import torch
 
@@ -594,6 +1086,8 @@ def dispatch_converted_module(
         return None
 
     k = str(kind or "").strip().lower()
+    if k in ("pairformer", "pair_only", "esmfold2"):
+        return _dispatch_coarse_stack(desc, k, cur_mod, inputs, state=state, weights=weights)
     if k in ("pair_swiglu", "pair_transition", "swiglu"):
         x = inputs.get("x") if inputs.get("x") is not None else inputs.get("z")
         w_gate = inputs.get("w_gate", getattr(getattr(cur_mod, "w_gate", None), "weight", None))

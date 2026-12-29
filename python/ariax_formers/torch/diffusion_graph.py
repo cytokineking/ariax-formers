@@ -50,8 +50,54 @@ _GLOBAL_REGISTRY_LOCK = threading.RLock()
 _LIVE_DIFFUSION_GRAPH_RUNNERS: weakref.WeakSet["DiffusionGraphRunner"] = weakref.WeakSet()
 _LIVE_BIAS_CACHES: weakref.WeakSet["PairBiasHoistCache"] = weakref.WeakSet()
 _LIVE_ROLLOUT_GRAPHS: weakref.WeakSet["MultiStepRolloutGraph"] = weakref.WeakSet()
+_GRAPH_CLEAR_HOOKS: list[Callable[[], None]] = []
 _PARENT_SIG_CACHE_LOCK = threading.Lock()
 _PARENT_SIG_CACHE: weakref.WeakKeyDictionary[Any, inspect.Signature] = weakref.WeakKeyDictionary()
+
+
+def register_graph_clear_hook(fn: Callable[[], None]) -> Callable[[], None]:
+    """Register a cleanup callback invoked by :func:`clear_all_diffusion_graphs`."""
+    with _GLOBAL_REGISTRY_LOCK:
+        if fn not in _GRAPH_CLEAR_HOOKS:
+            _GRAPH_CLEAR_HOOKS.append(fn)
+    return fn
+
+
+def _step_fn_identity(step_fn: Callable[..., Any]) -> tuple[Any, ...]:
+    if isinstance(step_fn, functools.partial):
+        arg_ids = tuple(id(a) for a in step_fn.args[:1])
+        fn_func = step_fn.func
+        return (
+            "partial",
+            type(fn_func),
+            getattr(fn_func, "__code__", None),
+            getattr(fn_func, "__qualname__", None),
+            arg_ids,
+            len(step_fn.args),
+            tuple(sorted(step_fn.keywords.keys())),
+        )
+    fn_self = getattr(step_fn, "__self__", None)
+    fn_func = getattr(step_fn, "__func__", step_fn)
+    return (
+        "fn",
+        type(step_fn),
+        getattr(fn_func, "__code__", None),
+        getattr(fn_func, "__qualname__", None),
+        id(fn_self) if fn_self is not None else 0,
+    )
+
+
+def _finalize_retired_entry(entry: dict[str, Any]) -> None:
+    """Explicitly reset a captured graph object and drop every owned buffer reference."""
+    graph_obj = entry.get("graph")
+    if graph_obj is not None:
+        reset_fn = getattr(graph_obj, "reset", None)
+        if callable(reset_fn):
+            try:
+                reset_fn()
+            except Exception:
+                pass
+    entry.clear()
 
 _PARENT_Z_PARAM_NAMES: tuple[str, ...] = (
     "z_pair",
@@ -622,10 +668,11 @@ def _extract_fast_dyn_layout(
     dyn_tuple: tuple[Any, ...],
     dyn_kw_dict: dict[str, Any],
 ) -> tuple[Any, ...] | None:
+    alias_slots: dict[tuple[Any, ...], int] = {}
+
     def _one(val: Any) -> tuple[Any, ...] | None:
         if isinstance(val, torch.Tensor):
-            return (
-                "t",
+            layout = (
                 tuple(int(d) for d in val.shape),
                 tuple(int(s) for s in val.stride()),
                 int(val.storage_offset()),
@@ -633,6 +680,13 @@ def _extract_fast_dyn_layout(
                 str(val.device),
                 bool(val.requires_grad),
             )
+            s_ptr, _ = _tensor_storage_info(val)
+            akey = (s_ptr if s_ptr != 0 else id(val), int(val.storage_offset()), layout)
+            slot = alias_slots.get(akey)
+            if slot is None:
+                slot = len(alias_slots)
+                alias_slots[akey] = slot
+            return ("t", layout, slot)
         if val is None or isinstance(val, (bool, int, float, str, bytes)):
             return ("s", type(val).__name__, val)
         return None
@@ -1072,6 +1126,9 @@ def _inspect_tree(
     rollout_gen: int,
     allow_versionless_static: bool = False,
     semi_static: bool = False,
+    alias_slots: dict[tuple[Any, ...], int] | None = None,
+    bad_leaf_out: list[tuple[str, str]] | None = None,
+    root_path: str = "",
 ) -> tuple[tuple[Any, ...], list[tuple[weakref.ReferenceType[Any] | None, tuple[Any, ...]]], list[torch.Tensor], bool]:
     """Recursively encode args/kwargs/dicts/partials and collect static tensor epochs.
 
@@ -1082,10 +1139,16 @@ def _inspect_tree(
     static_ref_epochs: list[tuple[weakref.ReferenceType[Any] | None, tuple[Any, ...]]] = []
     static_tensors: list[torch.Tensor] = []
     active_ids: set[int] = set()
+    dyn_aliases = alias_slots if alias_slots is not None else {}
     ok = True
 
-    def _walk(node: Any) -> tuple[Any, ...]:
+    def _record_bad(path: str, tname: str) -> None:
         nonlocal ok
+        ok = False
+        if bad_leaf_out is not None and len(bad_leaf_out) < 8:
+            bad_leaf_out.append((path or "<root>", tname))
+
+    def _walk(node: Any, path: str) -> tuple[Any, ...]:
         if node is None or isinstance(node, (bool, int, float, str, bytes)):
             return ("scalar", type(node).__name__, node)
         if isinstance(node, torch.Tensor):
@@ -1109,10 +1172,16 @@ def _inspect_tree(
                 bool(node.requires_grad),
             )
             if not is_static:
-                return ("dyn_tensor", layout)
+                s_ptr, _ = _tensor_storage_info(node)
+                akey = (s_ptr if s_ptr != 0 else id(node), int(node.storage_offset()), layout)
+                slot = dyn_aliases.get(akey)
+                if slot is None:
+                    slot = len(dyn_aliases)
+                    dyn_aliases[akey] = slot
+                return ("dyn_tensor", layout, slot)
             is_inf, ver = _safe_version(node)
             if (is_inf or ver is None) and not allow_versionless_static:
-                ok = False
+                _record_bad(path, "InferenceTensor")
                 return ("inf_tensor", layout, id(node))
             s_ptr, s_nb = _tensor_storage_info(node)
             epoch = (
@@ -1131,19 +1200,25 @@ def _inspect_tree(
         oid = id(node)
         if isinstance(node, functools.partial):
             if oid in active_ids:
-                ok = False
+                _record_bad(path, "cycle:partial")
                 return ("cycle", "partial")
             active_ids.add(oid)
             try:
-                kw_items = tuple((str(k), _walk(node.keywords[k])) for k in sorted(node.keywords.keys()))
-                arg_items = tuple(_walk(a) for a in node.args)
+                kw_items = tuple(
+                    (str(k), _walk(node.keywords[k], f"{path}.kw[{k!r}]" if path else f"kw[{k!r}]"))
+                    for k in sorted(node.keywords.keys())
+                )
+                arg_items = tuple(
+                    _walk(a, f"{path}.args[{idx}]" if path else f"args[{idx}]")
+                    for idx, a in enumerate(node.args)
+                )
                 fn_id = (getattr(node.func, "__qualname__", ""), id(node.func))
                 return ("partial", fn_id, arg_items, kw_items)
             finally:
                 active_ids.remove(oid)
         if isinstance(node, dict):
             if oid in active_ids:
-                ok = False
+                _record_bad(path, "cycle:dict")
                 return ("cycle", "dict")
             active_ids.add(oid)
             try:
@@ -1151,29 +1226,36 @@ def _inspect_tree(
                 # tensor inside the SAME dict id ALWAYS changes the capture key!
                 items: list[tuple[Any, Any]] = []
                 for k in sorted(node.keys(), key=lambda x: (type(x).__name__, str(x))):
+                    child_path = f"{path}[{k!r}]" if path else f"[{k!r}]"
                     if not isinstance(k, (str, int, float, bool, type(None), tuple)):
-                        ok = False
+                        _record_bad(child_path, f"dict_key:{type(k).__name__}")
                         return ("unknown_dict_key", type(k).__name__)
-                    items.append((k, _walk(node[k])))
+                    items.append((k, _walk(node[k], child_path)))
                 return ("dict", tuple(items))
             finally:
                 active_ids.remove(oid)
         if isinstance(node, (list, tuple)):
             if oid in active_ids:
-                ok = False
+                _record_bad(path, f"cycle:{type(node).__name__}")
                 return ("cycle", type(node).__name__)
             active_ids.add(oid)
             try:
-                return (type(node).__name__, tuple(_walk(x) for x in node))
+                return (
+                    type(node).__name__,
+                    tuple(
+                        _walk(x, f"{path}[{idx}]" if path else f"[{idx}]")
+                        for idx, x in enumerate(node)
+                    ),
+                )
             finally:
                 active_ids.remove(oid)
         if callable(node):
             return ("callable", type(node).__name__, getattr(node, "__qualname__", ""), id(node))
         # Unknown mutable Python object -> force safe eager fallback.
-        ok = False
+        _record_bad(path, type(node).__name__)
         return ("unknown_obj", type(node).__name__, id(node))
 
-    sig = _walk(val)
+    sig = _walk(val, root_path)
     return sig, static_ref_epochs, static_tensors, ok
 
 
@@ -1258,6 +1340,13 @@ def _alloc_dynamic_buffers(
             alias_by_key[akey] = buf
             copy_pairs.append((buf, path))
             return buf
+        if isinstance(node, functools.partial):
+            new_args = tuple(_walk(x, (*path, ("pa", idx))) for idx, x in enumerate(node.args))
+            new_kw = {
+                k: _walk(node.keywords[k], (*path, ("pk", k)))
+                for k in sorted(node.keywords.keys(), key=lambda x: (type(x).__name__, str(x)))
+            }
+            return functools.partial(node.func, *new_args, **new_kw)
         if isinstance(node, tuple):
             return tuple(_walk(x, (*path, ("i", idx))) for idx, x in enumerate(node))
         if isinstance(node, list):
@@ -2034,8 +2123,17 @@ class DiffusionGraphRunner:
     ) -> None:
         self._owner_ref: weakref.ReferenceType[Any] | None = None
         if owner is not None:
+            runner_ref = weakref.ref(self)
+
+            def _owner_gc_cb(_ref: Any) -> None:
+                if sys.is_finalizing():
+                    return
+                runner = runner_ref()
+                if runner is not None:
+                    runner.reset()
+
             try:
-                self._owner_ref = weakref.ref(owner, self._on_owner_gc)
+                self._owner_ref = weakref.ref(owner, _owner_gc_cb)
             except TypeError:
                 self._owner_ref = None
         self.warmup_iters = max(1, int(warmup_iters))
@@ -2049,6 +2147,8 @@ class DiffusionGraphRunner:
         self._graphs: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._negative_cache: OrderedDict[tuple[Any, ...], None] = OrderedDict()
         self._pending_retirements: list[dict[str, Any]] = []
+        self._capture_streams: dict[tuple[str, int], Any] = {}
+        self._clear_generation = 0
         self._disabled = False
         self._rollout_generation = 0
         self._sample_rollout_gen = 0
@@ -2066,6 +2166,9 @@ class DiffusionGraphRunner:
         self._negative_hits = 0
         self._invalidations = 0
         self._stale_epoch_rejections = 0
+        self._uncacheable_tree_rejections = 0
+        self._last_uncacheable_leaf: tuple[str, str] | None = None
+        self._last_fallback_reason: str | None = None
         self._dynamic_copy_bytes = 0
         self._semi_static_copy_calls = 0
         self._semi_static_copy_bytes = 0
@@ -2080,10 +2183,14 @@ class DiffusionGraphRunner:
         with _GLOBAL_REGISTRY_LOCK:
             _LIVE_DIFFUSION_GRAPH_RUNNERS.add(self)
 
-    def _on_owner_gc(self, _ref: Any) -> None:
-        if sys.is_finalizing():
-            return
-        self.reset()
+    def _get_capture_stream(self, dev: torch.device, replay_stream_id: int) -> Any:
+        key = (str(dev), int(replay_stream_id))
+        with self._lock:
+            stream = self._capture_streams.get(key)
+            if stream is None:
+                stream = torch.cuda.Stream(device=dev)
+                self._capture_streams[key] = stream
+            return stream
 
     def bump_rollout(self) -> int:
         """Advance rollout generation to force refresh against allocator pointer reuse."""
@@ -2133,6 +2240,7 @@ class DiffusionGraphRunner:
         weight_mod_id: int,
         stream_id: int,
         mode_key: tuple[Any, ...],
+        step_id: tuple[Any, ...],
         dyn_tuple: tuple[Any, ...],
         dyn_kw_dict: dict[str, Any],
         semi_kw_dict: dict[str, Any],
@@ -2159,6 +2267,7 @@ class DiffusionGraphRunner:
             dyn_layout,
             semi_ident,
             static_ident,
+            step_id,
         )
 
     def _entry_epochs_valid(self, entry: dict[str, Any], *, weight_sig: Any = None) -> bool:
@@ -2194,21 +2303,24 @@ class DiffusionGraphRunner:
         for entry in self._pending_retirements:
             ev = entry.get("completion")
             dev = entry.get("device")
-            ready = True
-            if ev is not None and torch.cuda.is_available():
+            is_cuda = bool(entry.get("is_cuda", False))
+            ready = not is_cuda
+            if is_cuda and ev is not None and torch.cuda.is_available():
                 try:
                     if force_sync:
                         ev.synchronize()
+                        ready = True
                     else:
                         ready = bool(ev.query())
                 except Exception:
                     if force_sync:
                         _sync_cuda_device(dev)
                     ready = force_sync
-            elif force_sync and entry.get("is_cuda"):
+            elif is_cuda and force_sync:
                 _sync_cuda_device(dev)
+                ready = True
             if ready:
-                entry.clear()
+                _finalize_retired_entry(entry)
                 self._retired_entries += 1
             else:
                 keep.append(entry)
@@ -2219,7 +2331,7 @@ class DiffusionGraphRunner:
         dev = entry.get("device")
         is_cuda = bool(entry.get("is_cuda", False))
         if not is_cuda:
-            entry.clear()
+            _finalize_retired_entry(entry)
             self._retired_entries += 1
             return
         if force_sync:
@@ -2230,13 +2342,13 @@ class DiffusionGraphRunner:
                     _sync_cuda_device(dev)
             else:
                 _sync_cuda_device(dev)
-            entry.clear()
+            _finalize_retired_entry(entry)
             self._retired_entries += 1
             return
         if ev is not None and torch.cuda.is_available():
             try:
                 if ev.query():
-                    entry.clear()
+                    _finalize_retired_entry(entry)
                     self._retired_entries += 1
                     return
             except Exception:
@@ -2252,6 +2364,7 @@ class DiffusionGraphRunner:
         dynamic_kwargs: Mapping[str, Any] | None = None,
         semi_static_kwargs: Mapping[str, Any] | None = None,
         rollout_epoch: Any = None,
+        step_fn: Callable[..., Any] | None = None,
     ) -> tuple[Any, ...]:
         """Construct a lightweight, zero-sync capture cache key."""
         key, _, _ = self._build_key_and_static_state(
@@ -2261,6 +2374,7 @@ class DiffusionGraphRunner:
             static_kwargs=static_kwargs,
             epoch_key=epoch_key,
             rollout_epoch=rollout_epoch,
+            step_id=_step_fn_identity(step_fn) if step_fn is not None else None,
         )
         return key
 
@@ -2273,18 +2387,33 @@ class DiffusionGraphRunner:
         static_kwargs: Mapping[str, Any] | None = None,
         epoch_key: Any = None,
         rollout_epoch: Any = None,
+        step_id: tuple[Any, ...] | None = None,
+        bad_leaf_out: list[tuple[str, str]] | None = None,
     ) -> tuple[
         tuple[Any, ...],
         list[tuple[weakref.ReferenceType[Any] | None, tuple[Any, ...]]],
         bool,
     ]:
         eff_rollout = self._rollout_generation if rollout_epoch is None else (self._rollout_generation, rollout_epoch)
-        dyn_sig, _, _, dyn_ok = _inspect_tree(tuple(dynamic_args), is_static=False, rollout_gen=self._rollout_generation)
+        dyn_aliases: dict[tuple[Any, ...], int] = {}
+        dyn_sig, _, _, dyn_ok = _inspect_tree(
+            tuple(dynamic_args),
+            is_static=False,
+            rollout_gen=self._rollout_generation,
+            alias_slots=dyn_aliases,
+            bad_leaf_out=bad_leaf_out,
+            root_path="dynamic_args",
+        )
         dyn_kw_sig: tuple[Any, ...] = ()
         dyn_kw_ok = True
         if dynamic_kwargs:
             dyn_kw_sig, _, _, dyn_kw_ok = _inspect_tree(
-                dict(dynamic_kwargs), is_static=False, rollout_gen=self._rollout_generation
+                dict(dynamic_kwargs),
+                is_static=False,
+                rollout_gen=self._rollout_generation,
+                alias_slots=dyn_aliases,
+                bad_leaf_out=bad_leaf_out,
+                root_path="dynamic_kwargs",
             )
         semi_kw_sig: tuple[Any, ...] = ()
         semi_kw_ok = True
@@ -2294,6 +2423,8 @@ class DiffusionGraphRunner:
                 is_static=False,
                 rollout_gen=self._rollout_generation,
                 semi_static=True,
+                bad_leaf_out=bad_leaf_out,
+                root_path="semi_static_kwargs",
             )
         kw_sig: tuple[Any, ...] = ()
         static_refs_epochs: list[tuple[weakref.ReferenceType[Any] | None, tuple[Any, ...]]] = []
@@ -2305,6 +2436,8 @@ class DiffusionGraphRunner:
                 is_static=True,
                 rollout_gen=self._rollout_generation,
                 allow_versionless_static=allow_verless,
+                bad_leaf_out=bad_leaf_out,
+                root_path="static_kwargs",
             )
         stream_id = 0
         first_cuda = next((a for a in dynamic_args if isinstance(a, torch.Tensor) and a.is_cuda), None)
@@ -2320,9 +2453,9 @@ class DiffusionGraphRunner:
                 stream_id = 0
         mode_key = _current_exec_mode_key()
         if semi_static_kwargs:
-            key = (3, eff_rollout, dyn_sig, dyn_kw_sig, semi_kw_sig, kw_sig, epoch_key, stream_id, mode_key)
+            key = (3, step_id, eff_rollout, dyn_sig, dyn_kw_sig, semi_kw_sig, kw_sig, epoch_key, stream_id, mode_key)
         else:
-            key = (2, eff_rollout, dyn_sig, dyn_kw_sig, kw_sig, epoch_key, stream_id, mode_key)
+            key = (2, step_id, eff_rollout, dyn_sig, dyn_kw_sig, kw_sig, epoch_key, stream_id, mode_key)
         return key, static_refs_epochs, bool(dyn_ok and dyn_kw_ok and semi_kw_ok and st_ok)
 
     def is_negative_cached(self, key: tuple[Any, ...]) -> bool:
@@ -2363,15 +2496,21 @@ class DiffusionGraphRunner:
         **kwargs: Any,
     ) -> Any:
         """Execute an instance method via :meth:`run_step`, preserving full fallback args/kwargs."""
-        if (
-            not self.use_cuda_graph
-            or not diffusion_graph_enabled()
-            or self._disabled
-            or torch.is_grad_enabled()
-            or is_in_diffusion_capture()
-        ):
+        fb_reason: str | None = None
+        if not self.use_cuda_graph:
+            fb_reason = "use_cuda_graph_false"
+        elif not diffusion_graph_enabled():
+            fb_reason = "disabled_by_env"
+        elif self._disabled:
+            fb_reason = "disabled_after_failures"
+        elif torch.is_grad_enabled():
+            fb_reason = "grad_enabled"
+        elif is_in_diffusion_capture():
+            fb_reason = "nested_capture"
+        if fb_reason is not None:
             with self._lock:
                 self._fallbacks += 1
+                self._last_fallback_reason = fb_reason
             return orig_fn(inst, *args, **kwargs)
         extracted = dynamic_extractor(inst, *args, **kwargs)
         if extracted is None:
@@ -2418,16 +2557,23 @@ class DiffusionGraphRunner:
             and torch.cuda.is_available()
         )
         can_use_backend = self._capture_backend is not None
-        if (
-            not self.use_cuda_graph
-            or not diffusion_graph_enabled()
-            or self._disabled
-            or torch.is_grad_enabled()
-            or is_in_diffusion_capture()
-            or (not can_use_cuda and not can_use_backend)
-        ):
+        fb_reason: str | None = None
+        if not self.use_cuda_graph:
+            fb_reason = "use_cuda_graph_false"
+        elif not diffusion_graph_enabled():
+            fb_reason = "disabled_by_env"
+        elif self._disabled:
+            fb_reason = "disabled_after_failures"
+        elif torch.is_grad_enabled():
+            fb_reason = "grad_enabled"
+        elif is_in_diffusion_capture():
+            fb_reason = "nested_capture"
+        elif not can_use_cuda and not can_use_backend:
+            fb_reason = "no_cuda_backend"
+        if fb_reason is not None:
             with self._lock:
                 self._fallbacks += 1
+                self._last_fallback_reason = fb_reason
             return self._run_eager(step_fn, dyn_tuple, dyn_kw_dict, kw_dict, semi_kw_dict)
 
         eff_weight_mod = weight_module if weight_module is not None else (
@@ -2441,6 +2587,7 @@ class DiffusionGraphRunner:
             except Exception:
                 cur_stream_id = 0
         cur_mode_key = _current_exec_mode_key()
+        step_id = _step_fn_identity(step_fn)
 
         # Rollout fast-path: after Step 0 of the active sample() rollout has validated
         # weight_sig and synced all semi-static slots, steps 1..N with identical
@@ -2461,6 +2608,7 @@ class DiffusionGraphRunner:
                     and fast_stamp[4] == eff_weight_mod_id
                     and fast_stamp[5] == cur_stream_id
                     and fast_stamp[6] == cur_mode_key
+                    and fast_stamp[10] == step_id
                     and fast_entry.get("graph") is not None
                     and _extract_fast_dyn_layout(dyn_tuple, dyn_kw_dict) == fast_stamp[7]
                     and (
@@ -2503,6 +2651,7 @@ class DiffusionGraphRunner:
                             ev_f.record(torch.cuda.current_stream(fast_entry["device"]))
                         return out_f
 
+        bad_leaves: list[tuple[str, str]] = []
         key, static_refs_epochs, tree_ok = self._build_key_and_static_state(
             dyn_tuple,
             dynamic_kwargs=dyn_kw_dict,
@@ -2510,11 +2659,16 @@ class DiffusionGraphRunner:
             static_kwargs=kw_dict,
             epoch_key=epoch_key,
             rollout_epoch=rollout_epoch,
+            step_id=step_id,
+            bad_leaf_out=bad_leaves,
         )
         if not tree_ok:
             with self._lock:
                 self._fallbacks += 1
-                self._stale_epoch_rejections += 1
+                self._uncacheable_tree_rejections += 1
+                self._last_uncacheable_leaf = bad_leaves[0] if bad_leaves else ("<unknown>", "unknown")
+                leaf_path, leaf_type = self._last_uncacheable_leaf
+                self._last_fallback_reason = f"uncacheable_tree:{leaf_path}:{leaf_type}"
             return self._run_eager(step_fn, dyn_tuple, dyn_kw_dict, kw_dict, semi_kw_dict)
 
         cur_weight_sig, cur_weight_tensors = _collect_module_weight_state(eff_weight_mod)
@@ -2522,10 +2676,12 @@ class DiffusionGraphRunner:
         with self._lock:
             self._drain_retired_locked(force_sync=False)
             cur_sample_gen = self._sample_rollout_gen
+            cur_clear_gen = self._clear_generation
             if key in self._negative_cache:
                 self._negative_cache.move_to_end(key)
                 self._negative_hits += 1
                 self._fallbacks += 1
+                self._last_fallback_reason = "negative_cache_hit"
                 return self._run_eager(step_fn, dyn_tuple, dyn_kw_dict, kw_dict, semi_kw_dict)
             entry = self._graphs.get(key)
             if entry is not None:
@@ -2610,6 +2766,7 @@ class DiffusionGraphRunner:
                                         weight_mod_id=eff_weight_mod_id,
                                         stream_id=cur_stream_id,
                                         mode_key=cur_mode_key,
+                                        step_id=step_id,
                                         dyn_tuple=dyn_tuple,
                                         dyn_kw_dict=dyn_kw_dict,
                                         semi_kw_dict=semi_kw_dict,
@@ -2658,6 +2815,7 @@ class DiffusionGraphRunner:
                             weight_mod_id=eff_weight_mod_id,
                             stream_id=cur_stream_id,
                             mode_key=cur_mode_key,
+                            step_id=step_id,
                             dyn_tuple=dyn_tuple,
                             dyn_kw_dict=dyn_kw_dict,
                             semi_kw_dict=semi_kw_dict,
@@ -2679,6 +2837,7 @@ class DiffusionGraphRunner:
         # Capture path (outside lock during warmup/capture).
         side_stream: Any = None
         completion_ev: Any = None
+        graph_obj: Any = None
         is_cuda_entry = bool(can_use_cuda and self._capture_backend is None)
         entry_dev = first_tensor.device if first_tensor is not None else None
         hoist_records: list[dict[str, Any]] = []
@@ -2716,7 +2875,7 @@ class DiffusionGraphRunner:
                     assert first_tensor is not None
                     dev = first_tensor.device
                     cur_stream = torch.cuda.current_stream(dev)
-                    side_stream = torch.cuda.Stream(device=dev)
+                    side_stream = self._get_capture_stream(dev, int(cur_stream.cuda_stream))
                     completion_ev = torch.cuda.Event()
                     side_stream.wait_stream(cur_stream)
                     with _capture_mask_oracle(mask_oracle, mode="record"):
@@ -2735,22 +2894,30 @@ class DiffusionGraphRunner:
                     cur_stream.wait_stream(side_stream)
                     graph_obj.replay()
                     completion_ev.record(cur_stream)
-        except Exception:
+        except Exception as exc:
+            if graph_obj is not None:
+                _finalize_retired_entry({"graph": graph_obj})
             with self._lock:
                 self._capture_failures += 1
                 self._mark_negative(key)
                 self._fallbacks += 1
+                self._last_fallback_reason = f"capture_exception:{type(exc).__name__}"
             return self._run_eager(step_fn, dyn_tuple, dyn_kw_dict, kw_dict, semi_kw_dict)
 
         post_weight_sig, post_weight_tensors = _collect_module_weight_state(eff_weight_mod)
         if post_weight_sig != cur_weight_sig:
             with self._lock:
                 self._stale_epoch_rejections += 1
+                self._last_fallback_reason = "weight_mutated_during_capture"
                 if clone_output:
                     cloned_out, cbytes = _clone_tree(static_out)
                     self._output_clone_bytes += cbytes
                     if completion_ev is not None and is_cuda_entry and torch.cuda.is_available():
                         completion_ev.record(torch.cuda.current_stream(entry_dev))
+                    self._retire_entry_locked(
+                        {"graph": graph_obj, "completion": completion_ev, "is_cuda": is_cuda_entry, "device": entry_dev},
+                        force_sync=False,
+                    )
                     return cloned_out
                 if completion_ev is not None and is_cuda_entry and torch.cuda.is_available():
                     completion_ev.record(torch.cuda.current_stream(entry_dev))
@@ -2785,6 +2952,18 @@ class DiffusionGraphRunner:
             "out": static_out,
         }
         with self._lock:
+            if self._clear_generation != cur_clear_gen:
+                if clone_output:
+                    cloned_out, cbytes = _clone_tree(static_out)
+                    self._output_clone_bytes += cbytes
+                    if completion_ev is not None and is_cuda_entry and torch.cuda.is_available():
+                        completion_ev.record(torch.cuda.current_stream(entry_dev))
+                    self._retire_entry_locked(new_entry, force_sync=False)
+                    return cloned_out
+                if completion_ev is not None and is_cuda_entry and torch.cuda.is_available():
+                    completion_ev.record(torch.cuda.current_stream(entry_dev))
+                self._retire_entry_locked(new_entry, force_sync=False)
+                return static_out
             self._consecutive_failures = 0
             self._captures += 1
             old_same = self._graphs.pop(key, None)
@@ -2807,6 +2986,7 @@ class DiffusionGraphRunner:
                     weight_mod_id=eff_weight_mod_id,
                     stream_id=cur_stream_id,
                     mode_key=cur_mode_key,
+                    step_id=step_id,
                     dyn_tuple=dyn_tuple,
                     dyn_kw_dict=dyn_kw_dict,
                     semi_kw_dict=semi_kw_dict,
@@ -2825,8 +3005,11 @@ class DiffusionGraphRunner:
     def reset(self) -> None:
         """Synchronize and release all captured graphs, static buffers, and negative-cache entries."""
         with self._lock:
-            has_cuda_entries = any(bool(e.get("is_cuda")) for e in self._graphs.values()) or any(
-                bool(e.get("is_cuda")) for e in self._pending_retirements
+            self._clear_generation += 1
+            has_cuda_entries = (
+                any(bool(e.get("is_cuda")) for e in self._graphs.values())
+                or any(bool(e.get("is_cuda")) for e in self._pending_retirements)
+                or bool(self._capture_streams)
             )
             if has_cuda_entries:
                 _sync_cuda_device()
@@ -2835,6 +3018,7 @@ class DiffusionGraphRunner:
             self._graphs.clear()
             self._clear_fast_entry_locked()
             self._drain_retired_locked(force_sync=True)
+            self._capture_streams.clear()
             self._negative_cache.clear()
             self._disabled = False
             self._consecutive_failures = 0
@@ -2843,7 +3027,7 @@ class DiffusionGraphRunner:
     def clear(self) -> None:
         self.reset()
 
-    def stats(self) -> dict[str, int]:
+    def stats(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "captures": self._captures,
@@ -2857,6 +3041,9 @@ class DiffusionGraphRunner:
                 "negative_hits": self._negative_hits,
                 "invalidations": self._invalidations,
                 "stale_epoch_rejections": self._stale_epoch_rejections,
+                "uncacheable_tree_rejections": self._uncacheable_tree_rejections,
+                "last_uncacheable_leaf": self._last_uncacheable_leaf,
+                "last_fallback_reason": self._last_fallback_reason,
                 "dynamic_copy_bytes": self._dynamic_copy_bytes,
                 "semi_static_copy_calls": self._semi_static_copy_calls,
                 "semi_static_copy_bytes": self._semi_static_copy_bytes,
@@ -2973,6 +3160,19 @@ class MultiStepRolloutGraph:
             self._eager_steps += total_steps
         return cur
 
+    def _retire_rollout_entry_locked(self, entry: dict[str, Any]) -> None:
+        ev = entry.get("completion")
+        is_cuda = bool(entry.get("is_cuda", False))
+        if is_cuda and torch.cuda.is_available():
+            if ev is not None:
+                try:
+                    ev.synchronize()
+                except Exception:
+                    _sync_cuda_device(entry.get("device"))
+            else:
+                _sync_cuda_device(entry.get("device"))
+        _finalize_retired_entry(entry)
+
     def run_rollout(
         self,
         step_fn: Callable[..., Any],
@@ -3050,7 +3250,13 @@ class MultiStepRolloutGraph:
         tail = n_steps - n_chunks * unroll_k
         x_layout = _tensor_layout_contract(x_init)
         s_layout = _tensor_layout_contract(sched_tensor) if sched_tensor is not None else None
-        key = (unroll_k, x_layout, s_layout, st_sig, cond_epoch, id(step_fn))
+        stream_id = 0
+        if can_use_cuda:
+            try:
+                stream_id = int(torch.cuda.current_stream(x_init.device).cuda_stream)
+            except Exception:
+                stream_id = 0
+        key = (unroll_k, x_layout, s_layout, st_sig, cond_epoch, stream_id, id(step_fn))
 
         def _entry_valid(entry: dict[str, Any]) -> bool:
             if entry.get("cond_epoch") != cond_epoch:
@@ -3073,82 +3279,97 @@ class MultiStepRolloutGraph:
                 entry = self._chunk_graphs.get(key)
                 if entry is not None and not _entry_valid(entry):
                     self._chunk_graphs.pop(key, None)
+                    self._retire_rollout_entry_locked(entry)
                     self._invalidations += 1
                     entry = None
-            if entry is None:
-                # Allocate ping-pong buffers (buf_a holds input + final output after even k).
-                buf_a = x_init.detach().clone()
-                buf_b = x_init.detach().clone()
-                sched_buf = (
-                    sched_tensor[:unroll_k].detach().clone()
-                    if sched_tensor is not None
-                    else None
-                )
-                owned_kw = _clone_owned_static_tree(static_kw)
+                if entry is None:
+                    # Allocate ping-pong buffers (buf_a holds input + final output after even k).
+                    buf_a = x_init.detach().clone()
+                    buf_b = x_init.detach().clone()
+                    sched_buf = (
+                        sched_tensor[:unroll_k].detach().clone()
+                        if sched_tensor is not None
+                        else None
+                    )
+                    owned_kw = _clone_owned_static_tree(static_kw)
 
-                def _chunk_body() -> torch.Tensor:
-                    c = buf_a
-                    for j in range(unroll_k):
-                        nxt = step_fn(c, sched_buf[j], **owned_kw) if sched_buf is not None else step_fn(c, **owned_kw)
-                        dst = buf_b if (j & 1) == 0 else buf_a
-                        dst.copy_(nxt)
-                        c = dst
-                    return c
+                    def _chunk_body() -> torch.Tensor:
+                        c = buf_a
+                        for j in range(unroll_k):
+                            nxt = step_fn(c, sched_buf[j], **owned_kw) if sched_buf is not None else step_fn(c, **owned_kw)
+                            dst = buf_b if (j & 1) == 0 else buf_a
+                            dst.copy_(nxt)
+                            c = dst
+                        return c
 
-                try:
-                    with _diffusion_capture_guard():
-                        if self._capture_backend is not None:
-                            graph_obj, out_ref = self._capture_backend(
-                                _chunk_body, buf_a, buf_b, sched_buf, unroll_k
-                            )
-                        else:
-                            dev = x_init.device
-                            cur_s = torch.cuda.current_stream(dev)
-                            side_s = torch.cuda.Stream(device=dev)
-                            side_s.wait_stream(cur_s)
-                            with torch.cuda.stream(side_s):
-                                for _ in range(self.warmup_iters):
-                                    _chunk_body()
-                            cur_s.wait_stream(side_s)
-                            graph_obj = torch.cuda.CUDAGraph()
-                            with torch.cuda.graph(graph_obj, stream=side_s):
-                                out_ref = _chunk_body()
-                            cur_s.wait_stream(side_s)
-                except Exception:
-                    with self._lock:
+                    try:
+                        with _diffusion_capture_guard():
+                            if self._capture_backend is not None:
+                                graph_obj, out_ref = self._capture_backend(
+                                    _chunk_body, buf_a, buf_b, sched_buf, unroll_k
+                                )
+                            else:
+                                dev = x_init.device
+                                cur_s = torch.cuda.current_stream(dev)
+                                side_s = torch.cuda.Stream(device=dev)
+                                side_s.wait_stream(cur_s)
+                                with torch.cuda.stream(side_s):
+                                    for _ in range(self.warmup_iters):
+                                        _chunk_body()
+                                cur_s.wait_stream(side_s)
+                                graph_obj = torch.cuda.CUDAGraph()
+                                with torch.cuda.graph(graph_obj, stream=side_s):
+                                    out_ref = _chunk_body()
+                                cur_s.wait_stream(side_s)
+                    except Exception:
                         self._record_fallback_locked("capture_failed")
-                    return self._run_eager_rollout(step_fn, x_init, n_steps, schedule, static_kw, callback)
+                        return self._run_eager_rollout(step_fn, x_init, n_steps, schedule, static_kw, callback)
 
-                entry = {
-                    "graph": graph_obj,
-                    "buf_a": buf_a,
-                    "buf_b": buf_b,
-                    "sched_buf": sched_buf,
-                    "owned_kw": owned_kw,
-                    "out_ref": out_ref,
-                    "static_refs": tuple(r for r, _ in st_refs_eps),
-                    "static_epochs": tuple(ep for _, ep in st_refs_eps),
-                    "cond_epoch": cond_epoch,
-                }
-                with self._lock:
+                    completion_ev = None
+                    if can_use_cuda:
+                        try:
+                            completion_ev = torch.cuda.Event()
+                        except Exception:
+                            completion_ev = None
+                    entry = {
+                        "graph": graph_obj,
+                        "buf_a": buf_a,
+                        "buf_b": buf_b,
+                        "sched_buf": sched_buf,
+                        "owned_kw": owned_kw,
+                        "out_ref": out_ref,
+                        "static_refs": tuple(r for r, _ in st_refs_eps),
+                        "static_epochs": tuple(ep for _, ep in st_refs_eps),
+                        "cond_epoch": cond_epoch,
+                        "completion": completion_ev,
+                        "device": x_init.device,
+                        "is_cuda": can_use_cuda,
+                    }
                     self._chunk_graphs[key] = entry
                     self._captures += 1
                     while len(self._chunk_graphs) > 4:
-                        self._chunk_graphs.popitem(last=False)
+                        _, evicted = self._chunk_graphs.popitem(last=False)
+                        self._retire_rollout_entry_locked(evicted)
 
-            entry["buf_a"].copy_(cur)
-            for ci in range(n_chunks):
-                off = ci * unroll_k
-                if entry["sched_buf"] is not None and sched_tensor is not None:
-                    entry["sched_buf"].copy_(sched_tensor[off : off + unroll_k])
-                with _diffusion_capture_guard():
-                    entry["graph"].replay()
-                with self._lock:
-                    self._chunk_replays += 1
-                    self._graph_launches += 1
-                if entry["out_ref"] is not entry["buf_a"]:
-                    entry["buf_a"].copy_(entry["out_ref"])
-            cur = entry["buf_a"]
+                ev = entry.get("completion")
+                if ev is not None and entry.get("is_cuda") and torch.cuda.is_available():
+                    torch.cuda.current_stream(entry["device"]).wait_event(ev)
+                try:
+                    entry["buf_a"].copy_(cur)
+                    for ci in range(n_chunks):
+                        off = ci * unroll_k
+                        if entry["sched_buf"] is not None and sched_tensor is not None:
+                            entry["sched_buf"].copy_(sched_tensor[off : off + unroll_k])
+                        with _diffusion_capture_guard():
+                            entry["graph"].replay()
+                        self._chunk_replays += 1
+                        self._graph_launches += 1
+                        if entry["out_ref"] is not entry["buf_a"]:
+                            entry["buf_a"].copy_(entry["out_ref"])
+                    cur = entry["buf_a"].clone() if (clone_output or tail > 0) else entry["buf_a"]
+                finally:
+                    if ev is not None and entry.get("is_cuda") and torch.cuda.is_available():
+                        ev.record(torch.cuda.current_stream(entry["device"]))
 
         if tail > 0:
             off_tail = n_chunks * unroll_k
@@ -3161,10 +3382,12 @@ class MultiStepRolloutGraph:
             with self._lock:
                 self._tail_steps += tail
 
-        return cur.clone() if clone_output else cur
+        return cur
 
     def reset(self) -> None:
         with self._lock:
+            for entry in self._chunk_graphs.values():
+                self._retire_rollout_entry_locked(entry)
             self._chunk_graphs.clear()
 
     def clear(self) -> None:
@@ -3194,6 +3417,7 @@ def clear_all_diffusion_graphs() -> None:
         runners = list(_LIVE_DIFFUSION_GRAPH_RUNNERS)
         caches = list(_LIVE_BIAS_CACHES)
         rollouts = list(_LIVE_ROLLOUT_GRAPHS)
+        hooks = list(_GRAPH_CLEAR_HOOKS)
     for runner in runners:
         try:
             runner.reset()
@@ -3207,6 +3431,11 @@ def clear_all_diffusion_graphs() -> None:
     for rg in rollouts:
         try:
             rg.reset()
+        except Exception:
+            pass
+    for hook in hooks:
+        try:
+            hook()
         except Exception:
             pass
 
@@ -3225,6 +3454,7 @@ __all__ = [
     "lookup_capture_mask_classification",
     "make_pair_epoch",
     "record_capture_mask_classification",
+    "register_graph_clear_hook",
     "resolve_parent_hoist_inputs",
     "resolve_rollout_steps",
 ]

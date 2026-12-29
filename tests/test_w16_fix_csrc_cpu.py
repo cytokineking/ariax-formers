@@ -174,24 +174,24 @@ int main() {
   cfg.op_flags = AFM_PF_OP_SINGLE_APB | AFM_PF_OP_TRANS_SWIGLU | AFM_PF_OP_SINGLE_ADALN;
   cfg.ln_eps_f32 = 1e-5f;
 
-  // P1 #7: MSA query must include outer 2*z_b + 2*m_b ping-pong allocation.
+  // P1 #7: MSA query must include outer 2*z_b + 2*m_b ping-pong allocation + OPM/PWA/trans fwd sub-workspace.
   {
     AfmPfConfig mcfg = cfg;
-    mcfg.model_kind = AFM_PF_MODEL_BOLTZ2;
+    mcfg.model_kind = AFM_PF_MODEL_MSA_PAIRFORMER;
     mcfg.L = 64u;
     mcfg.B_samples = 1u;
-    mcfg.N_msa = 16u;
+    mcfg.N_msa = 19u;  // non-multiple-of-16 depth exercises N16 padding
     mcfg.C_z = 256u;
     mcfg.C_z_mid = 256u;
-    mcfg.C_s = 384u;
+    mcfg.C_s = 0u;
     mcfg.C_m = 64u;
     mcfg.H_tri = 10u;
     mcfg.D_tri = 32u;
-    mcfg.H_s = 16u;
-    mcfg.D_s = 24u;
+    mcfg.H_s = 0u;
+    mcfg.D_s = 0u;
     mcfg.H_m = 8u;
     mcfg.D_m = 32u;
-    mcfg.op_flags = AFM_PF_OP_SINGLE_APB | AFM_PF_OP_TRANS_SWIGLU;
+    mcfg.op_flags = AFM_PF_OP_TRANS_SWIGLU;
     AfmPfGradSpecV1 sp{};
     sp.struct_bytes = sizeof(sp);
     sp.kind = AFM_PF_GRAD_KIND_MSA;
@@ -202,11 +202,20 @@ int main() {
     const auto align256 = [](uint64_t x) { return (x + 255ULL) & ~255ULL; };
     const uint64_t z_b = align256(static_cast<uint64_t>(mcfg.L) * mcfg.L * mcfg.C_z * 2ULL);
     const uint64_t m_b = align256(static_cast<uint64_t>(mcfg.N_msa) * mcfg.L * mcfg.C_m * 2ULL);
-    const uint64_t opm_b = pf_opm_bwd_scratch_bytes(mcfg.L, mcfg.N_msa, mcfg.C_m, mcfg.C_z, 32u);
-    const uint64_t pwa_b = pf_msa_pwa_bwd_scratch_bytes(mcfg.L, mcfg.N_msa, mcfg.C_m, mcfg.C_z, mcfg.H_m, mcfg.D_m);
-    const uint64_t min_sub = (opm_b > pwa_b) ? opm_b : pwa_b;
-    assert(gs.fwd_scratch_bytes >= 4ULL * z_b + 3ULL * m_b + min_sub);
-    assert(gs.bwd_scratch_bytes >= 8ULL * z_b + 5ULL * m_b + min_sub);
+    const uint64_t n16 = ((static_cast<uint64_t>(mcfg.N_msa) + 15ULL) / 16ULL) * 16ULL;
+    const uint64_t opm_fwd = align256(n16 * mcfg.L * 32ULL * 2ULL) * 2ULL;
+    const uint64_t opm_bwd = pf_opm_bwd_scratch_bytes(mcfg.L, mcfg.N_msa, mcfg.C_m, mcfg.C_z, 32u);
+    const uint64_t pwa_bwd = pf_msa_pwa_bwd_scratch_bytes(mcfg.L, mcfg.N_msa, mcfg.C_m, mcfg.C_z, mcfg.H_m, mcfg.D_m);
+    const uint64_t min_bwd_sub = (opm_bwd > pwa_bwd) ? opm_bwd : pwa_bwd;
+    assert(gs.fwd_scratch_bytes >= 4ULL * z_b + 3ULL * m_b + opm_fwd);
+    assert(gs.bwd_scratch_bytes >= 8ULL * z_b + 5ULL * m_b + min_bwd_sub);
+    // Reject non-MSA model_kind and SINGLE_APB on MSA kind.
+    AfmPfConfig bad_m = mcfg;
+    bad_m.model_kind = AFM_PF_MODEL_BOLTZ2;
+    assert(afm_pf_grad_query_v1(&sp, &bad_m, &gs) == AFM_PF_ERR_INVALID_ARG);
+    bad_m = mcfg;
+    bad_m.op_flags |= AFM_PF_OP_SINGLE_APB;
+    assert(afm_pf_grad_query_v1(&sp, &bad_m, &gs) == AFM_PF_ERR_UNSUPPORTED);
   }
 
   // P1 #8: AtomSWA rejects double-gate mode 1.

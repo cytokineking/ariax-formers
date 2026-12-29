@@ -37,6 +37,7 @@ from ariax_formers.core.contract import (
     one_of,
     record_decline,
     record_dispatch,
+    sanitize_verify_kwargs,
 )
 from ariax_formers.core.env import native_trunk_enabled
 from ariax_formers.core.patch_manager import (
@@ -154,9 +155,36 @@ def _wraps_non_retaining(orig: Any) -> Any:
     return functools.wraps(target)
 
 
+_BG_WS_CLEAR_HOOK_REGISTERED = False
+
+
+def clear_boltzgen_workspaces() -> int:
+    """Release cached non-inference per-stream workspaces for BoltzGen."""
+    with _NON_INF_WS_LOCK:
+        removed = len(_NON_INF_WS_CACHE)
+        _NON_INF_WS_CACHE.clear()
+        return removed
+
+
+def _register_bg_ws_clear_hook() -> None:
+    global _BG_WS_CLEAR_HOOK_REGISTERED
+    if _BG_WS_CLEAR_HOOK_REGISTERED:
+        return
+    try:
+        from ariax_formers.torch import diffusion_graph as _dg
+
+        reg = getattr(_dg, "register_graph_clear_hook", None)
+        if callable(reg):
+            reg(clear_boltzgen_workspaces)
+            _BG_WS_CLEAR_HOOK_REGISTERED = True
+    except Exception:
+        pass
+
+
 def _get_non_inference_workspace(device: Any) -> Any:
     import torch
 
+    _register_bg_ws_clear_hook()
     dev = torch.device(device)
     with torch.inference_mode(False), torch.no_grad():
         ws = _get_workspace(dev)
@@ -1011,7 +1039,7 @@ def patch_module(
                     "boltzgen",
                     op_name,
                     self_mod,
-                    lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs),
+                    lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
                     (s_out, z_out),
                 )
                 if not is_verify_declined("boltzgen", op_name, self_mod):
@@ -1118,7 +1146,7 @@ def patch_module(
                 "boltzgen",
                 op_name,
                 self_mod,
-                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs),
+                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
                 z_out,
             )
             if not is_verify_declined("boltzgen", op_name, self_mod):
@@ -1428,6 +1456,7 @@ class BoltzGenPlugin(UpstreamPlugin):
                 _b2._reset_diff_graph_runner(inst)
         except Exception:
             pass
+        clear_boltzgen_workspaces()
         PATCH_MANAGER.unpatch_plugin(self.name)
         self._patched_symbols.clear()
         self._active = False
@@ -1980,7 +2009,7 @@ def patch_boltzgen_mini_trimul(mod: Any) -> PatchResult:
                 "boltzgen",
                 op_name,
                 self_mod,
-                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs),
+                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
                 out,
             )
             if not is_verify_declined("boltzgen", op_name, self_mod):
@@ -2137,7 +2166,7 @@ def patch_boltzgen_cond_trans(mod: Any) -> PatchResult:
                 "boltzgen",
                 op_name,
                 self_mod,
-                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs),
+                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
                 out,
             )
             if not is_verify_declined("boltzgen", op_name, self_mod):
@@ -2262,7 +2291,7 @@ def patch_boltzgen_miniformer(mod: Any) -> PatchResult:
                 "boltzgen",
                 op_name,
                 self_mod,
-                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs),
+                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
                 cand_out,
             )
             if not is_verify_declined("boltzgen", op_name, self_mod):

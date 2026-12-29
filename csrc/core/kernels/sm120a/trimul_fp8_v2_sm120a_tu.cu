@@ -6,17 +6,21 @@
 // Strictly gated behind BC2_CUDA_FP8=1 (default 0) and __CUDA_ARCH__ >= 890.
 // Zero cudaMalloc / cudaFree / ScratchPool; 100% CMDBUF=1 capture-safe!
 
+#include <stdint.h>
+
+#include "abi/tc2_arch_ops.h"
+#include "abi/tc2_weights_abi.h"
+
+#if !defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89)
+
 #include <cuda_bf16.h>
 #include "afm_env.hpp"
 #include <cuda_runtime.h>
-#include <stdint.h>
 
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
 
-#include "abi/tc2_arch_ops.h"
-#include "abi/tc2_weights_abi.h"
 #include "core/tc2_trunk_internal.hpp"
 #include "core/tc2_weight_layout.hpp"
 #include "kernels/sm120a/trimul_fp8_v2_sm120a.cuh"
@@ -497,3 +501,20 @@ TC2_EXPORT Tc2Status tc2_trunk_fp8_v2_sm120a_tm_bwd_q(
 }
 
 }  // extern "C"
+
+#else  // defined(TC2_ARCH_ID) && (TC2_ARCH_ID < 89)
+
+extern "C" {
+
+TC2_EXPORT uint64_t tc2_trunk_fp8_v2_sm120a_tm_packed_bytes() { return 0ULL; }
+TC2_EXPORT int tc2_trunk_fp8_v2_sm120a_tm_enabled() { return 0; }
+TC2_EXPORT Tc2Status tc2_trunk_fp8_v2_sm120a_tm_warmup(int) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT uint64_t tc2_trunk_fp8_v2_sm120a_tm_fwd_ws_bytes(int) { return 0ULL; }
+TC2_EXPORT uint64_t tc2_trunk_fp8_v2_sm120a_tm_bwd_ws_bytes(int) { return 0ULL; }
+TC2_EXPORT Tc2Status tc2_trunk_fp8_v2_sm120a_tm_quant_weights(const void*, void*, int, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_fp8_v2_sm120a_tm_fwd_q(const void*, void*, const void*, const void*, const uint8_t*, const uint8_t*, const float*, void*, void*, float*, float*, float*, float*, void*, float*, float*, float*, void*, void*, int, int, int, float, float, int, int, int, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_fp8_v2_sm120a_tm_bwd_q(const void*, const void*, void*, const void*, const void*, const uint8_t*, const uint8_t*, const float*, const void*, const void*, const float*, const float*, const float*, const float*, const void*, const float*, const float*, const float*, const void*, const void*, void*, uint64_t, int, int, int, int, int, int, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+
+}  // extern "C"
+
+#endif  // !defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89)

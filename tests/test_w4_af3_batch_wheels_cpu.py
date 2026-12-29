@@ -18,6 +18,7 @@ import zipfile
 import numpy as np
 import pytest
 
+import ariax_formers as afm
 from ariax_formers.core.autotuner import (
     AfmAutoTuner,
     AutoTuneEntry,
@@ -681,7 +682,7 @@ def test_build_wheel_dry_run_and_pep427_assembly(tmp_path: Path):
     assert dry["ok"] is False
     assert dry["dry_run"] is True
     assert len(dry["missing_binaries"]) > 0
-    assert dry["wheel_filename"] == "ariax_formers-0.1.0-cp312-cp312-manylinux_2_28_x86_64.whl"
+    assert dry["wheel_filename"] == f"ariax_formers-{afm.__version__}-cp312-cp312-manylinux_2_28_x86_64.whl"
     names = [b["filename"] for b in dry["binaries"]]
     for arch in build_wheel.SUPPORTED_ARCHES:
         assert f"libariax_formers_core_{arch}.so.3" in names

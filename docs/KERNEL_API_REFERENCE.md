@@ -282,6 +282,8 @@ All symbols in this section live in `ariax_formers.torch.ops` unless noted (`Mod
   - Engine caps: `n_blocks <= 64`, `L <= 2048`, `N_msa <= 5120`, `B_samples <= 64`, `trans_factor` in `{2, 4}`.
 - **Mask semantics:** Masks are **validity masks** (`1` = valid, `0` = padded). Non-byte masks are converted via `> 0.5`; do **not** pass additive attention biases (e.g. `0 / -1e9`) as `seq_mask`/`pair_mask`.
 
+- **MSA & `c_z=0` packing rules:** Pass `model_kind=ModelKind.MSA_PAIRFORMER` whenever `c_m > 0` (MSA weights are only packed/validated under `MSA_PAIRFORMER`; other `ModelKind` values exclude MSA weights). When `c_z=0` (e.g., precomputed-bias diffusion stacks), pair-stream weights (`tri_mul`, `tri_attn`, pair transitions, and pair norms) are excluded from the slab.
+
 #### `pack_pairformer_slab`, `query_pairformer_sizes`, and Reference Slab Helpers
 
 ```python
@@ -1229,10 +1231,10 @@ def boltzgen_miniformer_fwd(
 
 def boltzgen_mini_trimul_fwd(
     z_in: torch.Tensor,                   # [B, L, L, C_z] BF16
-    ln_in_s: torch.Tensor, ln_in_b: torch.Tensor,
-    w_p_in: torch.Tensor, w_g_in: torch.Tensor,
-    ln_out_s: torch.Tensor, ln_out_b: torch.Tensor,
-    w_p_out: torch.Tensor, w_g_out: torch.Tensor,
+    ln_in_s: torch.Tensor, ln_in_b: torch.Tensor,    # [C_z] FP32 (b may be empty)
+    w_p_in: torch.Tensor, w_g_in: torch.Tensor,      # [4*c_mid, C_z] BF16
+    ln_out_s: torch.Tensor, ln_out_b: torch.Tensor,  # [2*c_mid] FP32 (b may be empty)
+    w_p_out: torch.Tensor, w_g_out: torch.Tensor,    # w_p_out [C_z, 2*c_mid] or [C_z, c_mid], w_g_out [C_z, c_mid] BF16
     seq_mask_u8: torch.Tensor,
     pair_mask_2d: torch.Tensor,
     cublas_ws: torch.Tensor,
@@ -1245,10 +1247,12 @@ def boltzgen_mini_trimul_fwd(
 def boltzgen_cond_trans_fwd(
     a_in: torch.Tensor, s_cond: torch.Tensor,  # [B, N, C] BF16
     adaln_s_ln_s: torch.Tensor,                # [C] FP32
-    adaln_scale_w: torch.Tensor, adaln_scale_b: torch.Tensor,
-    adaln_bias_w: torch.Tensor,
-    w_swish: torch.Tensor, w_ab: torch.Tensor, w_ba: torch.Tensor,
-    og_w: torch.Tensor, og_b: torch.Tensor,
+    adaln_scale_w: torch.Tensor, adaln_scale_b: torch.Tensor,  # [C, C] BF16, [C] FP32
+    adaln_bias_w: torch.Tensor,                # [C, C] BF16
+    w_swish: torch.Tensor,                     # [8*C, C] BF16 (u, g chunked along dim=0; lucidrains silu(g)*u)
+    w_ab: torch.Tensor,                        # [4*C, C] BF16
+    w_ba: torch.Tensor,                        # [C, 4*C] BF16
+    og_w: torch.Tensor, og_b: torch.Tensor,    # [C, C] BF16, [C] FP32
     res_in: torch.Tensor,                      # residual tensor [B, N, C] or empty
     post_ln_s: torch.Tensor, post_ln_b: torch.Tensor,
     cublas_ws: torch.Tensor,                   # 256B-aligned uint8 CUDA workspace

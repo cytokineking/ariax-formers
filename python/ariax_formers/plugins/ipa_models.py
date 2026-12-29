@@ -34,6 +34,7 @@ import sys
 import threading
 from typing import Any
 
+from ariax_formers.core.contract import record_decline, record_dispatch
 from ariax_formers.core.env import native_trunk_enabled, package_uses_explicit_api
 from ariax_formers.core.patch_manager import (
     PATCH_MANAGER,
@@ -658,8 +659,11 @@ def _make_ipa_forward_wrapper(
         except Exception:
             plan = None
         if plan is None:
+            record_decline("ipa_models", "ipa_fwd", "ineligible")
             return orig_fn(self, *args, **kwargs)
-        return _run_ipa_plan(self, plan)
+        out = _run_ipa_plan(self, plan)
+        record_dispatch("ipa_models", "ipa_fwd", plan["s"].device.type)
+        return out
 
     try:
         functools.update_wrapper(_ipa_wrapped_forward, orig_fn)

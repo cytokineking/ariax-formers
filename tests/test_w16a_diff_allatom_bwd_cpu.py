@@ -125,12 +125,18 @@ int32_t pf_compute_layout(const AfmPfConfig& cfg, PfBlockLayout* blk, AfmPfSizes
   blk->has_ta = (cfg.model_kind != AFM_PF_MODEL_DIFFUSION && (cfg.op_flags & AFM_PF_OP_SKIP_TRIATTN) == 0ULL) ? 1u : 0u;
   blk->has_pair_trans = (cfg.model_kind != AFM_PF_MODEL_DIFFUSION) ? 1u : 0u;
   blk->has_single = ((cfg.op_flags & AFM_PF_OP_SINGLE_APB) != 0ULL) ? 1u : 0u;
+  blk->has_msa = (cfg.model_kind == AFM_PF_MODEL_MSA_PAIRFORMER && cfg.N_msa > 0u && cfg.C_m > 0u) ? 1u : 0u;
+  blk->single_apb.has_adaln = ((cfg.op_flags & AFM_PF_OP_SINGLE_ADALN) != 0ULL) ? 1u : 0u;
+  blk->single_apb.has_z_proj = (cfg.C_z > 0u) ? 1u : 0u;
+  blk->single_apb.C_cond = afm_pf_get_c_s_cond(&cfg) ? afm_pf_get_c_s_cond(&cfg) : cfg.C_s;
   blk->pair_trans.C = cfg.C_z;
   blk->pair_trans.H = cfg.C_z * 4u;
   blk->pair_trans.is_swiglu = 1u;
   blk->single_trans.C = cfg.C_s;
   blk->single_trans.H = cfg.C_s * 4u;
   blk->single_trans.is_swiglu = 1u;
+  blk->single_trans.has_adaln = blk->single_apb.has_adaln;
+  blk->single_trans.C_cond = blk->single_apb.C_cond;
   blk->msa_trans.C = cfg.C_m;
   blk->msa_trans.H = cfg.C_m * 4u;
   blk->msa_trans.is_swiglu = 1u;
@@ -170,18 +176,26 @@ int main() {
   spec.struct_bytes = sizeof(AfmPfGradSpecV1);
   spec.kind = AFM_PF_GRAD_KIND_PAIRFORMER;
   spec.segment_blocks = 8u;
-  spec.save_o_res = 1u;
+  spec.save_o_res = 0u;
 
   AfmPfGradSizesV1 gs{};
   assert(afm_pf_grad_query_v1(&spec, &cfg, &gs) == AFM_PF_OK);
   assert(gs.num_segments == 6u && gs.boundary_slots == 6u && gs.intra_slots == 8u);
   assert(gs.tape_bytes < gs.full_t0_tape_bytes);
-  assert(gs.o_res_bytes > 0ULL);
+  assert(gs.o_res_bytes == 0ULL);
   assert((gs.route_caps & AFM_PF_GRAD_RCAP_WIDE_TC_TRIATTN) != 0u);
   assert((gs.route_caps & AFM_PF_GRAD_RCAP_SEGMENTED_REPLAY) != 0u);
-  assert((gs.route_caps & AFM_PF_GRAD_RCAP_O_RES_COMP) != 0u);
+  assert((gs.route_caps & AFM_PF_GRAD_RCAP_O_RES_COMP) == 0u);
   assert((gs.route_caps & AFM_PF_GRAD_RCAP_ZERO_ATOMIC) != 0u);
   assert((gs.route_caps & AFM_PF_GRAD_RCAP_LORA_HOOK) != 0u);
+
+  // SAVE_O_RES is rejected cleanly as AFM_PF_ERR_UNSUPPORTED.
+  AfmPfGradSpecV1 bad_ores = spec;
+  bad_ores.save_o_res = 1u;
+  assert(afm_pf_grad_query_v1(&bad_ores, &cfg, &gs) == AFM_PF_ERR_UNSUPPORTED);
+  bad_ores = spec;
+  bad_ores.flags = AFM_PF_GRAD_FLAG_SAVE_O_RES;
+  assert(afm_pf_grad_query_v1(&bad_ores, &cfg, &gs) == AFM_PF_ERR_UNSUPPORTED);
 
   // Kinds 2..5 query cleanly.
   for (uint32_t k = 2u; k <= 5u; ++k) {
@@ -193,8 +207,29 @@ int main() {
     sk.flags = (k == 5u) ? AFM_PF_GRAD_FLAG_USE_MOD_PRECOMP : 0u;
     AfmPfConfig ck = cfg;
     ck.num_blocks = 8u;
-    if (k == 3u) { ck.model_kind = AFM_PF_MODEL_DIFFUSION; ck.B_samples = 4u; ck.C_s = 768u; ck.D_s = 48u; }
-    if (k >= 4u) { ck.B_samples = 2u; ck.C_s = 128u; ck.C_z = 32u; ck.H_s = 4u; ck.D_s = 32u; }
+    if (k == 2u) {
+      ck.model_kind = AFM_PF_MODEL_MSA_PAIRFORMER;
+      ck.op_flags = AFM_PF_OP_TRANS_SWIGLU;
+      ck.C_s = 0u;
+      ck.H_s = 0u;
+      ck.D_s = 0u;
+    }
+    if (k == 3u) {
+      ck.model_kind = AFM_PF_MODEL_DIFFUSION;
+      ck.op_flags |= AFM_PF_OP_SINGLE_ADALN;
+      ck.B_samples = 4u;
+      ck.C_s = 768u;
+      ck.D_s = 48u;
+    }
+    if (k >= 4u) {
+      ck.model_kind = AFM_PF_MODEL_BOLTZ2;
+      ck.op_flags |= AFM_PF_OP_SINGLE_ADALN;
+      ck.B_samples = 2u;
+      ck.C_s = 128u;
+      ck.C_z = 32u;
+      ck.H_s = 4u;
+      ck.D_s = 32u;
+    }
     AfmPfGradSizesV1 gk{};
     assert(afm_pf_grad_query_v1(&sk, &ck, &gk) == AFM_PF_OK);
     assert(gk.tape_bytes > 0ULL && gk.bwd_scratch_bytes > 0ULL && (gk.tape_bytes % 256ULL) == 0ULL);

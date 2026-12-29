@@ -205,6 +205,21 @@ def _probe_torch_xla_runtime() -> dict[str, Any] | None:
         jax = importlib.import_module("jax")
         if str(jax.default_backend()).strip().lower() != "tpu":
             return None
+        from ariax_formers.tpu import _tpu  # noqa: PLC0415
+
+        has_gti: bool | None = None
+        try:
+            pltpu = importlib.import_module("jax.experimental.pallas.tpu")
+            has_gti = hasattr(pltpu, "get_tpu_info")
+        except Exception:
+            has_gti = False
+        jax_ok, jax_reason = _tpu.tpu_jax_version_supported(
+            jax_version=getattr(jax, "__version__", None),
+            has_get_tpu_info=has_gti,
+        )
+        if not jax_ok:
+            logger.debug("torch_xla runtime disabled (%s): failing open to stock XLA", jax_reason)
+            return None
         jax_dlpack = importlib.import_module("jax.dlpack")
         ck_mod = None
         if _module_spec_exists("torch_xla.experimental.custom_kernel"):

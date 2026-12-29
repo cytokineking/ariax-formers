@@ -26,6 +26,29 @@ from ariax_formers.core import contract as afm_contract
 from ariax_formers.tpu import _env, _tpu, _tpu_tuning
 
 TPU_INSTALL_HINT = 'pip install "ariax-formers[tpu]"'
+TPU_LEGACY_JAX_INSTALL_HINT = _tpu.TPU_LEGACY_JAX_INSTALL_HINT
+
+
+def _check_tpu_jax_supported(
+    *,
+    env: Mapping[str, str] | None = None,
+    jax_mod: Any = None,
+    check_pltpu: bool = False,
+) -> tuple[bool, str | None]:
+    jax_ver = getattr(jax_mod, "__version__", None) if jax_mod is not None else None
+    has_gti: bool | None = None
+    if check_pltpu:
+        try:
+            from jax.experimental.pallas import tpu as pltpu  # noqa: PLC0415
+
+            has_gti = hasattr(pltpu, "get_tpu_info")
+        except Exception:
+            has_gti = False
+    return _tpu.tpu_jax_version_supported(
+        env=env,
+        jax_version=jax_ver,
+        has_get_tpu_info=has_gti,
+    )
 
 _SKU_RE = re.compile(r"(v\d+[a-z]*)", re.IGNORECASE)
 
@@ -368,7 +391,11 @@ def _tpu_backend_env_eligible() -> bool:
         return False
     if not _tpu_precision_ok_for_bf16():
         return False
-    return sys.modules.get("jax") is not None
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is None:
+        return False
+    jax_ok, _ = _check_tpu_jax_supported(jax_mod=jax_mod, check_pltpu=False)
+    return jax_ok
 
 
 _TPU_TRIMUL_CONTRACT = afm_contract.CallContract(
@@ -680,6 +707,9 @@ def _af3_ops_enabled(env: Mapping[str, str] | None = None) -> bool:
         return False
     prec_ok, _ = _env.is_tpu_precision_supported(env=env)
     if not prec_ok:
+        return False
+    jax_ok, _ = _check_tpu_jax_supported(env=env, jax_mod=sys.modules.get("jax"), check_pltpu=False)
+    if not jax_ok:
         return False
     return _env.tpu_env_enabled("AFM_TPU_AF3_OPS", default="1", env=env)
 
@@ -1776,7 +1806,10 @@ class TpuAf2Backend:
         try:
             import jax  # noqa: PLC0415
 
-            return str(jax.default_backend()).strip().lower() == "tpu"
+            if str(jax.default_backend()).strip().lower() != "tpu":
+                return False
+            jax_ok, _ = _check_tpu_jax_supported(env=env, jax_mod=jax, check_pltpu=True)
+            return jax_ok
         except Exception:
             return False
 
@@ -1788,12 +1821,23 @@ class TpuAf2Backend:
         selected = _env.get_afm_backend(env=mapping)
         if selected and selected not in ("auto", "tpu"):
             return False, f"backend_selected_{selected}"
-        prec_ok, raw_prec = _env.is_tpu_precision_supported(env=mapping)
+        prec_ok, raw_precision = _env.is_tpu_precision_supported(env=mapping)
         if not prec_ok:
-            return False, f"unsupported_precision:{raw_prec}"
+            return False, f"unsupported_precision:{raw_precision}"
         if not _jax_spec_present():
             return False, "jax_not_installed"
-        if not self.is_available(env=mapping):
+        jax_ok, jax_reason = _check_tpu_jax_supported(env=mapping, jax_mod=sys.modules.get("jax"), check_pltpu=False)
+        if not jax_ok:
+            return False, jax_reason or "unsupported_jax_version"
+        try:
+            import jax  # noqa: PLC0415
+
+            if str(jax.default_backend()).strip().lower() != "tpu":
+                return False, "no_tpu_device"
+            live_ok, live_reason = _check_tpu_jax_supported(env=mapping, jax_mod=jax, check_pltpu=True)
+            if not live_ok:
+                return False, live_reason or "unsupported_jax_version"
+        except Exception:
             return False, "no_tpu_device"
         return True, "ok"
 
@@ -1888,24 +1932,48 @@ class TpuAf2Backend:
             else:
                 try:
                     import jax  # noqa: PLC0415
-                    from ariax_formers.tpu import _accel_tpu  # noqa: PLC0415
 
                     if str(jax.default_backend()).strip().lower() == "tpu":
-                        available = True
-                        dev_info = _accel_tpu.tpu_device_info()
-                        device_kind = dev_info.get("device_kind")
-                        chip_version = dev_info.get("chip_version")
-                        sku = _normalize_sku(chip_version) or _normalize_sku(device_kind) or sku
-                        hbm_gib = dev_info.get("hbm_gib") or _DEFAULT_HBM_BY_SKU_GIB.get(sku or "", None)
-                        eff = _accel_tpu.effective_tpu_hbm_gib()
-                        effective_hbm_gib = round(eff, 2) if eff > 0.0 else hbm_gib
-                        vmem_mib = dev_info.get("vmem_mib") or _DEFAULT_VMEM_BY_SKU_MIB.get(sku or "", None)
-                        mxu_column_size = dev_info.get("mxu_column_size") or _DEFAULT_MXU_BY_SKU.get(sku or "", None)
-                        jax_version = dev_info.get("jax_version")
-                        jaxlib_version = dev_info.get("jaxlib_version")
-                        libtpu_version = dev_info.get("libtpu_version")
-                        core_count = max(1, len(jax.devices()) * (2 if _is_megacore_sku(sku, accel_type) else 1))
-                        megacore = bool(_accel_tpu.is_tpu_v5p() or _is_megacore_sku(sku, accel_type))
+                        jax_version = getattr(jax, "__version__", None)
+                        live_ok, live_reason = _check_tpu_jax_supported(
+                            env=mapping, jax_mod=jax, check_pltpu=True
+                        )
+                        try:
+                            devs = jax.devices()
+                            if devs:
+                                device_kind = getattr(devs[0], "device_kind", None)
+                        except Exception:
+                            device_kind = None
+                        if not live_ok:
+                            available = False
+                            reason = live_reason or "unsupported_jax_version"
+                            fb_vmem, fb_cores, fb_mxu, fb_chip = _tpu.resolve_tpu_hw_fallback(
+                                device_kind=device_kind, env=mapping
+                            )
+                            chip_version = fb_chip if fb_chip != "tpu" else None
+                            sku = _normalize_sku(chip_version) or _normalize_sku(device_kind) or sku
+                            vmem_mib = round(float(fb_vmem) / (1024.0 ** 2), 1)
+                            mxu_column_size = fb_mxu
+                            megacore = bool(fb_cores >= 2 or _is_megacore_sku(sku, accel_type))
+                            core_count = max(1, len(jax.devices()) * (2 if megacore else 1))
+                        else:
+                            from ariax_formers.tpu import _accel_tpu  # noqa: PLC0415
+
+                            available = True
+                            dev_info = _accel_tpu.tpu_device_info()
+                            device_kind = dev_info.get("device_kind") or device_kind
+                            chip_version = dev_info.get("chip_version")
+                            sku = _normalize_sku(chip_version) or _normalize_sku(device_kind) or sku
+                            hbm_gib = dev_info.get("hbm_gib") or _DEFAULT_HBM_BY_SKU_GIB.get(sku or "", None)
+                            eff = _accel_tpu.effective_tpu_hbm_gib()
+                            effective_hbm_gib = round(eff, 2) if eff > 0.0 else hbm_gib
+                            vmem_mib = dev_info.get("vmem_mib") or _DEFAULT_VMEM_BY_SKU_MIB.get(sku or "", None)
+                            mxu_column_size = dev_info.get("mxu_column_size") or _DEFAULT_MXU_BY_SKU.get(sku or "", None)
+                            jax_version = dev_info.get("jax_version") or jax_version
+                            jaxlib_version = dev_info.get("jaxlib_version")
+                            libtpu_version = dev_info.get("libtpu_version")
+                            core_count = max(1, len(jax.devices()) * (2 if _is_megacore_sku(sku, accel_type) else 1))
+                            megacore = bool(_accel_tpu.is_tpu_v5p() or _is_megacore_sku(sku, accel_type))
                     else:
                         reason = "no_tpu_device"
                 except Exception as exc:
@@ -1987,7 +2055,15 @@ class TpuAf2Backend:
             "jax_version": jax_version,
             "jaxlib_version": jaxlib_version,
             "libtpu_version": libtpu_version,
-            "install_hint": None if available else TPU_INSTALL_HINT,
+            "install_hint": (
+                None
+                if available
+                else (
+                    TPU_LEGACY_JAX_INSTALL_HINT
+                    if str(reason).startswith("unsupported_jax_version")
+                    else TPU_INSTALL_HINT
+                )
+            ),
             "reason": reason,
         }
 

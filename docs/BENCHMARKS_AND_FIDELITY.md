@@ -1,7 +1,7 @@
 # Benchmarks & Numerical Fidelity
 
 > **Verified Live Hardware:** NVIDIA Blackwell (`RTX 5090` & `RTX PRO 6000` 96 GB, `sm_120a`) · NVIDIA Hopper (`H100`, `sm_90a`) · NVIDIA Ampere (`A100`, `sm_80`) · Google Cloud TPU `v6e-1` (32 GiB HBM) · Apple Silicon `M5 Max` (128 GB unified memory)  
-> **Release:** `v0.1.0` · **License:** `LicenseRef-AriaxBio-SAL-1.1`
+> **Release:** `v1.0.0` · **License:** `LicenseRef-AriaxBio-SAL-1.1`
 
 This document reports measured runtimes, memory footprints, and numerical fidelity across all live-certified hardware families. Every number was measured directly on real silicon against a matched unmodified PyTorch or JAX baseline (`AFM_DISABLE=1`) — timings are never extrapolated across GPU generations. For per-chip support status (`Certified`, `Preview`, and `sm_100a` planned), see [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md).
 
@@ -224,9 +224,9 @@ Measured live on Apple `M5 Max` (`128 GB` unified memory, `recommendedMaxWorking
 
 ## 5. Practical Limitations and Scope
 
-- **NVIDIA Blackwell Datacenter (`sm_100a`: B200 / GB200) is planned:** Native `tcgen05` / TMEM kernels are not bundled in `v0.1.0`.
+- **NVIDIA Blackwell Datacenter (`sm_100a`: B200 / GB200) is planned:** Native `tcgen05` / TMEM kernels are not bundled in `v1.0.0`.
 - **Ada (`sm_89`) and Ampere Workstation (`sm_86`) PyTorch status:** `sm_120a` (Blackwell), `sm_90a` (H100), and `sm_80` (A100) are **Certified** across both JAX and PyTorch. `sm_89` (L40S/4090) and `sm_86` (3090/A6000) are **JAX Certified · PyTorch Preview** pending dedicated live smoke checks.
-- **Packaging, Stable ABI3 bridge & serving (`v0.1.0` live-verified on Linux CUDA):** PyPI ships the universal `py3-none-any` wheel + sdist (`< 10 MiB`), bundling native C++/CUDA/Metal sources for automatic JIT compilation or `ariax-formers prebuild` across `sm_80/86/89/90a/120a` and Apple Silicon MPS. Prebuilt Linux CUDA multi-arch binary wheels can be built via `tools/build_wheel.py` or distributed via GitHub Releases, bundling the five per-architecture CUDA libraries (`libariax_formers_core_sm{80,86,89,90a,120a}.so.3`), a `Py_LIMITED_API` stable ABI3 PyTorch bridge (`libariax_formers_torch_ext_stable_abi3.so`, `0` `libtorch_python.so` or `libpython3.*` dependencies), persistent `mmap` disk slab caching (`AFM_SLAB_CACHE_DIR`), and `ariax-formers serve` resident daemon mode.
+- **Packaging, Stable ABI3 bridge & serving (`v1.0.0` live-verified on Linux CUDA):** PyPI ships the universal `py3-none-any` wheel + sdist (`< 10 MiB`), bundling native C++/CUDA/Metal sources for automatic JIT compilation or `ariax-formers prebuild` across `sm_80/86/89/90a/120a` and Apple Silicon MPS. Prebuilt Linux CUDA multi-arch binary wheels can be built via `tools/build_wheel.py` or distributed via GitHub Releases, bundling the five per-architecture CUDA libraries (`libariax_formers_core_sm{80,86,89,90a,120a}.so.3`), a `Py_LIMITED_API` stable ABI3 PyTorch bridge (`libariax_formers_torch_ext_stable_abi3.so`, `0` `libtorch_python.so` or `libpython3.*` dependencies), persistent `mmap` disk slab caching (`AFM_SLAB_CACHE_DIR`), and `ariax-formers serve` resident daemon mode.
 - **Known tuning trade-offs & honest caveats:**
   - **FP32 `Flash-IPA` (`F+B`) across GPU generations:** Hopper H100 (`sm_90a`) is restored across all sizes (`pair_N512` **`1.53×`**, `20.93 → 9.92 ms`; `pair_N256` **`4.04×`**; `nopair_N256` **`22.15×`**, `det = 0.0`), and RTX 5090 (`sm_120a`) improved `pair_N512` by **`1.81×`** (`12.03 → 6.66 ms`) with `nopair_N512` at **`1.39×` `F+B` / `4.03×` Fwd**. On Ampere A100 (`sm_80`), `Flash-IPA` stays bit-exact deterministic (`det = 0.0`, `rel_l2 <= 3.4e-6`, `0 B` bwd spills) while trailing PyTorch eager on backward (`0.72×` `pair_N256`).
   - Opt-in `W8A16` (`w8_v1`) achieves `~1.94×` weight compression (`cos >= 0.9993`) and `1.11×` SwiGLU on H100, but runs slower than BF16 cuBLAS on RTX 5090 (`0.055–0.263×`) — use strictly as an opt-in VRAM capacity mode (`AFM_PRECISION=fast` + `AFM_W8=...`), never as a default GEMM speedup.
@@ -244,7 +244,7 @@ Measured live on Apple `M5 Max` (`128 GB` unified memory, `recommendedMaxWorking
 
 ## 6. Reproducibility & Kernel Hygiene
 
-All figures on this page were measured directly on live hardware using `v0.1.0` default configurations against matched unmodified baselines (`AFM_DISABLE=1` vs accelerated).
+All figures on this page were measured directly on live hardware using `v1.0.0` default configurations against matched unmodified baselines (`AFM_DISABLE=1` vs accelerated).
 
 - **NVIDIA Blackwell, Hopper & Ampere (`sm_120a` / `sm_90a` / `sm_80`):**
   - **Environments:** NVIDIA RTX 5090 & RTX PRO 6000 Blackwell (`sm_120a`, `95.03 GiB`, 600 W, CUDA `13.0` / PyTorch `2.14.1+cu130` & JAX `0.11.2`), NVIDIA H100 80GB HBM3 (`sm_90a`, CUDA `12.9` / PyTorch `2.11.0+cu129`), and NVIDIA A100-SXM4-40GB / 80GB PCIe (`sm_80`, CUDA `12.9` / PyTorch `2.11.0+cu129`).

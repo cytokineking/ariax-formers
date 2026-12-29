@@ -24,12 +24,14 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import functools
 import importlib
+import inspect
 import logging
 import math
 import os
 import subprocess
 import sys
 import threading
+import types
 from typing import Any, Mapping, Sequence
 import weakref
 
@@ -1016,7 +1018,7 @@ _ESM2_HF_CONTRACT = CallContract(
         "encoder_hidden_states": None,
         "encoder_attention_mask": None,
         "past_key_values": None,
-        "use_cache": one_of(None, False),
+        "use_cache": one_of(None, False, True),
         "output_attentions": one_of(None, False),
         "is_causal": one_of(None, False),
         "cache_position": None,
@@ -1043,7 +1045,7 @@ _ESM2_HF_MODEL_CONTRACT = CallContract(
         "encoder_hidden_states": None,
         "encoder_attention_mask": None,
         "past_key_values": None,
-        "use_cache": one_of(None, False),
+        "use_cache": one_of(None, False, True),
         "output_attentions": one_of(None, False),
         "cache_position": None,
         "num_items_in_batch": None,
@@ -1066,7 +1068,7 @@ _HF_ESMC_MODEL_CONTRACT = CallContract(
     noop_params={
         "output_attentions": one_of(None, False),
         "tie_last_hidden_states": one_of(None, True),
-        "use_cache": one_of(None, False),
+        "use_cache": one_of(None, False, True),
         "is_causal": one_of(None, False),
     },
     allow_unknown_kwargs=False,
@@ -3977,7 +3979,31 @@ def _is_unmasked_hf_attention_mask(
     return False
 
 
+def _hf_esm2_skips_embeddings_on_inputs_embeds(orig_attr: Any) -> bool:
+    tf_mod = sys.modules.get("transformers")
+    tf_ver = getattr(tf_mod, "__version__", None) if tf_mod is not None else None
+    if not tf_ver:
+        try:
+            import importlib.metadata
+
+            tf_ver = importlib.metadata.version("transformers")
+        except Exception:
+            tf_ver = None
+    if isinstance(tf_ver, str):
+        head = tf_ver.split(".", 1)[0].strip()
+        if head.isdigit() and int(head) >= 5:
+            return True
+    target = orig_attr.__func__ if isinstance(orig_attr, types.MethodType) else orig_attr
+    try:
+        src = inspect.getsource(target)
+    except (OSError, TypeError):
+        return False
+    norm = "".join(src.split())
+    return ("ifinputs_embedsisNone:" in norm) or ("ifinputs_embedsisnotNone:" in norm)
+
+
 def _call_orig_unbound_or_attr(orig_attr: Any, inst: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    _ensure_esmc_staged_reloaded(inst)
     if isinstance(orig_attr, (classmethod, staticmethod)):
         return orig_attr.__get__(inst, type(inst))(*args, **kwargs)
     return orig_attr(inst, *args, **kwargs)
@@ -4231,6 +4257,10 @@ def patch_module(
                     record_decline("esmc", "hf_esmc_model", "contract_mismatch")
                     return _fallback_hf_esmc()
                 cfg = getattr(self, "config", None)
+                if bool(bound.noop_values.get("use_cache", False)) and bool(getattr(cfg, "is_decoder", False)):
+                    record_decline("esmc", "hf_esmc_model", "disallowed_noop_kwarg:use_cache")
+                    return _fallback_hf_esmc()
+                cfg = getattr(self, "config", None)
                 out_attn = bound.noop_values.get("output_attentions")
                 if out_attn is None and cfg is not None:
                     out_attn = bool(getattr(cfg, "output_attentions", False))
@@ -4436,6 +4466,10 @@ def patch_module(
                     record_decline("esmc", "esm2_hf_model", "contract_mismatch")
                     return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
                 cfg = getattr(self, "config", None)
+                if bool(bound.noop_values.get("use_cache", False)) and bool(getattr(cfg, "is_decoder", False)):
+                    record_decline("esmc", "esm2_hf_model", "disallowed_noop_kwarg:use_cache")
+                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                cfg = getattr(self, "config", None)
                 out_attn = bound.noop_values.get("output_attentions")
                 if out_attn is None and cfg is not None:
                     out_attn = bool(getattr(cfg, "output_attentions", False))
@@ -4509,28 +4543,31 @@ def patch_module(
                     if grad_active and tail_req_grad:
                         return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
 
-                    emb_attn_mask = (
-                        (attention_mask[:, 0, 0, :] > -1e-3).to(device=embed_dev, dtype=torch.long)
-                        if (isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 4)
-                        else attention_mask
-                    )
-                    import inspect as _inspect
+                    if inputs_embeds is not None and _hf_esm2_skips_embeddings_on_inputs_embeds(orig_attr):
+                        x = inputs_embeds
+                    else:
+                        emb_attn_mask = (
+                            (attention_mask[:, 0, 0, :] > -1e-3).to(device=embed_dev, dtype=torch.long)
+                            if (isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 4)
+                            else attention_mask
+                        )
+                        import inspect as _inspect
 
-                    emb_kw: dict[str, Any] = {}
-                    try:
-                        emb_params = _inspect.signature(self.embeddings.forward).parameters
-                    except (TypeError, ValueError):
-                        emb_params = {}
-                    has_emb_varkw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in emb_params.values())
-                    if "input_ids" in emb_params or has_emb_varkw or not emb_params:
-                        emb_kw["input_ids"] = input_ids
-                    if "attention_mask" in emb_params or has_emb_varkw:
-                        emb_kw["attention_mask"] = emb_attn_mask
-                    if "position_ids" in emb_params or has_emb_varkw:
-                        emb_kw["position_ids"] = None
-                    if "inputs_embeds" in emb_params or has_emb_varkw:
-                        emb_kw["inputs_embeds"] = inputs_embeds
-                    x = self.embeddings(**emb_kw)
+                        emb_kw: dict[str, Any] = {}
+                        try:
+                            emb_params = _inspect.signature(self.embeddings.forward).parameters
+                        except (TypeError, ValueError):
+                            emb_params = {}
+                        has_emb_varkw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in emb_params.values())
+                        if "input_ids" in emb_params or has_emb_varkw or not emb_params:
+                            emb_kw["input_ids"] = input_ids
+                        if "attention_mask" in emb_params or has_emb_varkw:
+                            emb_kw["attention_mask"] = emb_attn_mask
+                        if "position_ids" in emb_params or has_emb_varkw:
+                            emb_kw["position_ids"] = None
+                        if "inputs_embeds" in emb_params or has_emb_varkw:
+                            emb_kw["inputs_embeds"] = inputs_embeds
+                        x = self.embeddings(**emb_kw)
                     if not isinstance(x, torch.Tensor) or x.ndim != 3 or int(x.shape[-1]) != spec.d_model:
                         return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
                     if x.is_cuda and (spec.head_dim != 64 or x.dtype not in (torch.bfloat16, torch.float32)):
@@ -4657,6 +4694,10 @@ def patch_module(
                 )
                 if bound is None:
                     record_decline("esmc", "esm2_hf", "contract_mismatch")
+                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                cfg = getattr(self, "config", None)
+                if bool(bound.noop_values.get("use_cache", False)) and bool(getattr(cfg, "is_decoder", False)):
+                    record_decline("esmc", "esm2_hf", "disallowed_noop_kwarg:use_cache")
                     return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
                 output_hidden_states = bool(bound.values.get("output_hidden_states", False))
                 output_attentions = bool(bound.noop_values.get("output_attentions", False))

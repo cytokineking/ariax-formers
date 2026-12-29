@@ -719,12 +719,12 @@ def test_p1_18_boltz2_msa_bit20_ordering_pwa_pair_mask_and_mask_provenance():
     pm_drop = pm_full.at[0, 2].set(0).at[1, 3].set(0)
 
     cfg_af3 = {
-        "model_kind": pf_ops.AFM_PF_MODEL_AF3,
+        "model_kind": pf_ops.AFM_PF_MODEL_MSA_PAIRFORMER,
         "op_flags": base_flags,
         "num_blocks": 1, "L": L, "N_msa": N_msa, "C_z": C_z, "C_z_mid": 0, "C_m": C_m,
         "H_tri": 0, "D_tri": 0, "H_m": H_m, "D_m": D_m, "trans_factor": 2,
     }
-    cfg_b2 = dict(cfg_af3, model_kind=pf_ops.AFM_PF_MODEL_BOLTZ2, op_flags=base_flags | pf_ops.AFM_PF_OP_MSA_OPM_AFTER_PWA)
+    cfg_b2 = dict(cfg_af3, op_flags=base_flags | pf_ops.AFM_PF_OP_MSA_OPM_AFTER_PWA)
     slab_af3 = pf_ops.pack_pairformer_slab_jax([bw], cfg_af3, use_native=False)
     slab_b2 = pf_ops.pack_pairformer_slab_jax([bw], cfg_b2, use_native=False)
 

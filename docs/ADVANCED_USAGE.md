@@ -35,7 +35,7 @@ ariax-formers prebuild --arch sm90a        # cross-compile for Hopper H100 / H20
 ```
 
 **CUDA compilation prerequisites:**
-- **NVIDIA CUDA Toolkit (`nvcc` 12.4+ / 13.0+)** — Note: the `nvidia-cuda-nvcc-cu12` wheel on PyPI does **not** include the `nvcc` compiler binary; install the full NVIDIA CUDA Toolkit or `conda install -c nvidia cuda-nvcc`.
+- **NVIDIA CUDA Toolkit (`nvcc` 12.8+ / 13.0+)** — Install via the full NVIDIA CUDA Toolkit, `conda install -c conda-forge "cuda-nvcc>=12.8"`, or `pip install nvidia-cuda-nvcc-cu12` (note: avoid Ubuntu's `apt install nvidia-cuda-toolkit` 12.0 on Blackwell `sm_120a`).
 - **Host C++20 compiler (`g++` 11+)** and **`python3-dev` headers** (for the host-only PyTorch / JAX FFI bridges).
 
 ### 3. Compile Native Apple Silicon Metal MPS Kernels Locally
@@ -77,6 +77,8 @@ pip install "ariax-formers[metal]"         # Apple Silicon JAX Metal (macOS arm6
 pip install "ariax-formers[all,dev]"       # Full developer/test environment
 ```
 
+> **Mixed PyTorch version pins (`protenix` vs `esm`):** `protenix` pins `torch==2.7.1` while recent `esm` releases require `torch>=2.11`. Install them in separate per-tool virtualenvs (or install with `--no-deps` when intentionally sharing an environment).
+
 ### Verify Detected Hardware (`doctor` & `status`)
 
 ```bash
@@ -100,9 +102,9 @@ ariax-formers prebuild --backend tpu       # verify Cloud TPU readiness (no C++ 
 ariax-formers prebuild --backend metal     # verify Apple Metal readiness (no C++ build)
 ```
 
-*(NVIDIA Blackwell Datacenter `sm_100a` / B200 / GB200 support is planned and not built in `v0.1.0`.)*
+*(NVIDIA Blackwell Datacenter `sm_100a` / B200 / GB200 support is planned and not built in `v1.0.0`.)*
 
-Point the build cache to a shared volume with `AFM_CACHE_DIR` and tune compiler workers with `AFM_NVCC_JOBS` (default `4`).
+Point the build cache to a shared volume with `AFM_CACHE_DIR` and tune compiler workers with `AFM_NVCC_JOBS` (auto-scales RAM/cgroup-v2-safely between `2` and `16` when unset).
 
 ---
 
@@ -245,7 +247,7 @@ Use `--strict` or `AFM_AUTO_PATCH_STRICT=1` in CI to turn fail-open declines int
 | `AFM_TPU_TRIATTN_FULL_PARAM_MIN_N` | `768` (`v6e+`) / `0` (`v5e`) | Length threshold for Cloud TPU full-parameter (`argnums=all`) `triattn_end` VJP routing. |
 | `AFM_TPU_DISABLE` | `0` | Disable Cloud TPU acceleration without affecting other backends. |
 | `AFM_CMDBUF` | `1` | Keep `1` for CUDA Graph and XLA Command Buffer capture compatibility. |
-| `AFM_CACHE_DIR` / `AFM_NVCC_JOBS` | `~/.cache/ariax_formers` / `4` | Customize native CUDA build cache path and parallel compiler workers. |
+| `AFM_CACHE_DIR` / `AFM_NVCC_JOBS` | `~/.cache/ariax_formers` / `auto (2..16)` | Customize native CUDA build cache path and parallel compiler workers (auto-scaled to CPU affinity & RAM/cgroup v2 when unset). |
 
 ---
 
@@ -261,6 +263,7 @@ Use `--strict` or `AFM_AUTO_PATCH_STRICT=1` in CI to turn fail-open declines int
   - `10.0`: `684.7 ms` in `12.90 GiB` alloc (maximum speed)
 - **CUDA Graph capture (`F` and `F+B`):** Wrap custom capture loops with `afm_torch.capture_guard` and a preallocated workspace (`afm_torch.allocate_cublas_workspace(device)`), or use `afm_torch.capture_pairformer_graph(...)`.
 - **PLM precision:** Always keep default `exact` BF16 for `ESMC`, `ESM3`, and `ESM2` — it is both faster and more accurate than low-precision backward modes.
+- **HuggingFace `EsmForProteinFolding`:** Run inference under `torch.amp.autocast("cuda", dtype=torch.bfloat16)` so trunk activations enter the BF16 native kernels directly.
 
 ### Google Cloud TPU (`v5e / v5p / v6e`)
 

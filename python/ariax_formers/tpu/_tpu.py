@@ -12,18 +12,30 @@ from __future__ import annotations
 
 import glob
 import hashlib
+import importlib.metadata
 import json
 import os
 import re
+import sys
 import threading
 import time
 from collections.abc import Mapping
+from typing import Any
 
 _ACCEL_TYPE_RE = re.compile(r"^v(\d+)([a-z]*)-(\d+)$", re.IGNORECASE)
+_JAX_VER_RE = re.compile(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 _TPU_ENV_KEYS = ("TPU_ACCELERATOR_TYPE", "TPU_LIBRARY_PATH", "XRT_TPU_CONFIG", "TPU_VISIBLE_CHIPS")
 _TPU_PCI_VENDOR = "0x1ae0"
 _TPU_PCI_CLASS_PREFIXES = ("0x12", "0xff")
 _TPU_FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
+_TPU_TRUE_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
+_DEFAULT_TPU_VMEM_BYTES = 128 * 1024 * 1024
+TPU_MIN_JAX_VERSION = (0, 8, 0)
+TPU_LEGACY_JAX_INSTALL_HINT = (
+    'TPU Pallas Mosaic requires Python >= 3.11 and jax[tpu]>=0.8.0 '
+    '(failing open to stock XLA). Upgrade Python (e.g. uv venv -p 3.12) '
+    'and run: pip install "ariax-formers[tpu]"'
+)
 _TPU_QUAL_KERNEL_FILES = (
     "_pallas_tpu.py",
     "_pallas_tpu_ops.py",
@@ -291,6 +303,146 @@ def tpu_kernel_version_hash(paths: tuple[str, ...] | None = None) -> str:
     return digest.hexdigest()[:16]
 
 
+def parse_tpu_hw_label(label: str | None) -> tuple[int, int, int, str] | None:
+    """Parse a TPU chip/device_kind/accelerator label into ``(vmem_bytes, cores, mxu, chip)``."""
+    if not label:
+        return None
+    low = str(label).strip().lower()
+    if not low or low in ("non_tpu", "tpu", "unknown", "other"):
+        return None
+    if "v6" in low or "trillium" in low:
+        return (128 * 1024 * 1024, 1, 256, "v6e")
+    if "v5e" in low or "v5lite" in low or "v5 lite" in low or low == "5e":
+        return (128 * 1024 * 1024, 1, 128, "v5e")
+    if "v5p" in low or low == "5p" or low == "tpu v5" or low == "v5":
+        return (64 * 1024 * 1024, 2, 128, "v5p")
+    if "v4" in low:
+        return (16 * 1024 * 1024, 2, 128, "v4")
+    return None
+
+
+def resolve_tpu_hw_fallback(
+    device_kind: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, int, int, str]:
+    """Infer ``(vmem_bytes, cores, mxu, chip)`` from ``device_kind`` then ``TPU_ACCELERATOR_TYPE``."""
+    parsed = parse_tpu_hw_label(device_kind)
+    if parsed is not None:
+        return parsed
+    mapping = os.environ if env is None else env
+    parsed = parse_tpu_hw_label(str(mapping.get("TPU_ACCELERATOR_TYPE", "") or ""))
+    if parsed is not None:
+        return parsed
+    return (_DEFAULT_TPU_VMEM_BYTES, 1, 128, "tpu")
+
+
+def query_tpu_hw_info(
+    jax_mod: Any = None,
+    pltpu_mod: Any = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, int, int, str]:
+    """Canonical TPU HW query returning ``(vmem_bytes, cores, mxu, chip)``.
+
+    Prefers ``pltpu.get_tpu_info()``; on ``AttributeError``/``Exception`` (e.g.
+    ``jax < 0.8.0``), falls back cleanly to parsing ``jax.devices()[0].device_kind``
+    and then ``TPU_ACCELERATOR_TYPE`` so ``v6e`` never misdetects as ``mxu=128``.
+    """
+    if jax_mod is None:
+        jax_mod = sys.modules.get("jax")
+    device_kind: str | None = None
+    if jax_mod is not None:
+        try:
+            devs = jax_mod.devices()
+            if devs:
+                device_kind = getattr(devs[0], "device_kind", None)
+        except Exception:
+            device_kind = None
+    try:
+        pt = pltpu_mod
+        if pt is None:
+            from jax.experimental.pallas import tpu as pt  # type: ignore[no-redef]
+        ti = pt.get_tpu_info()
+        cv = getattr(ti, "chip_version", None)
+        raw_label = str(getattr(cv, "value", cv) or "").strip()
+        parsed = parse_tpu_hw_label(raw_label) or parse_tpu_hw_label(device_kind)
+        if parsed is None:
+            mapping = os.environ if env is None else env
+            parsed = parse_tpu_hw_label(str(mapping.get("TPU_ACCELERATOR_TYPE", "") or ""))
+        label = raw_label or (parsed[3] if parsed is not None else "tpu")
+        vmem = int(getattr(ti, "vmem_capacity_bytes", 0) or (parsed[0] if parsed is not None else _DEFAULT_TPU_VMEM_BYTES))
+        mxu = int(getattr(ti, "mxu_column_size", 0) or (parsed[2] if parsed is not None else 128))
+        cores = int(getattr(ti, "num_cores", 0) or 0)
+        if cores <= 0:
+            cores = parsed[1] if parsed is not None else 1
+        elif cores <= 1 and ("v5p" in label.lower() or label.lower() == "tpu v5"):
+            cores = 2
+        return (vmem, max(1, cores), mxu, label)
+    except Exception:
+        return resolve_tpu_hw_fallback(device_kind=device_kind, env=env)
+
+
+def tpu_jax_version_supported(
+    *,
+    env: Mapping[str, str] | None = None,
+    jax_version: str | None = None,
+    has_get_tpu_info: bool | None = None,
+) -> tuple[bool, str | None]:
+    """Return ``(supported, reason)`` checking ``jax >= 0.8.0`` and ``pltpu.get_tpu_info``.
+
+    Honors opt-in escape hatch ``AFM_TPU_ALLOW_LEGACY_JAX=1``. Never imports ``jax``
+    when checking version metadata.
+    """
+    mapping = os.environ if env is None else env
+    from ariax_formers.tpu._env import get_tpu_env
+
+    allow_legacy = str(get_tpu_env("AFM_TPU_ALLOW_LEGACY_JAX", "", env=mapping) or "").strip().lower()
+    if allow_legacy in _TPU_TRUE_VALUES:
+        return True, None
+    ver_str = jax_version
+    if ver_str is None:
+        jax_mod = sys.modules.get("jax")
+        if jax_mod is not None:
+            ver_str = getattr(jax_mod, "__version__", None)
+        if ver_str is None:
+            try:
+                ver_str = importlib.metadata.version("jax")
+            except Exception:
+                return True, None
+    ver_text = str(ver_str or "").strip()
+    m = _JAX_VER_RE.match(ver_text)
+    if m is not None:
+        maj = int(m.group(1))
+        mn = int(m.group(2) or 0)
+        pat = int(m.group(3) or 0)
+        if (maj, mn, pat) < TPU_MIN_JAX_VERSION:
+            return False, f"unsupported_jax_version:{ver_text}"
+    eff_has = has_get_tpu_info
+    if eff_has is None:
+        pltpu_mod = sys.modules.get("jax.experimental.pallas.tpu")
+        if pltpu_mod is not None:
+            eff_has = hasattr(pltpu_mod, "get_tpu_info")
+    if eff_has is False:
+        return False, f"unsupported_jax_version:{ver_text or 'unknown'}_no_get_tpu_info"
+    return True, None
+
+
+def _resolve_cache_root(env: Mapping[str, str] | None = None) -> str | None:
+    if env is None:
+        from ariax_formers.core import env as afm_env
+
+        return afm_env.cache_root()
+    override = str(env.get("AFM_CACHE_DIR", "") or "").strip()
+    if override:
+        return os.path.expanduser(override)
+    xdg = str(env.get("XDG_CACHE_HOME", "") or "").strip()
+    if xdg:
+        return os.path.join(os.path.expanduser(xdg), "ariax_formers")
+    home = str(env.get("HOME", "") or "").strip() or os.path.expanduser("~")
+    if not home:
+        return None
+    return os.path.join(home, ".cache", "ariax_formers")
+
+
 def tpu_qual_cache_dir(env: Mapping[str, str] | None = None) -> str | None:
     """Resolve local directory for persisted TPU qualification results (stdlib-only)."""
     mapping = os.environ if env is None else env
@@ -301,10 +453,10 @@ def tpu_qual_cache_dir(env: Mapping[str, str] | None = None) -> str | None:
     jax_cache = str(mapping.get("JAX_COMPILATION_CACHE_DIR", "") or "").strip()
     if jax_cache and "://" not in jax_cache:
         return os.path.join(jax_cache, ".tc2_tpu_qual")
-    home = str(mapping.get("HOME", "") or "").strip() or os.path.expanduser("~")
-    if not home:
+    root = _resolve_cache_root(env)
+    if not root or "://" in root:
         return None
-    return os.path.join(home, ".cache", "ariax_formers", "tpu_qual")
+    return os.path.join(root, "tpu_qual")
 
 
 def tpu_qual_cache_key(

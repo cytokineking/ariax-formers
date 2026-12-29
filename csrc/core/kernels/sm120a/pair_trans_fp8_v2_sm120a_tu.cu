@@ -9,18 +9,22 @@
 // Strict opt-in policy: BC2_CUDA_FP8=1 (default 0). Private namespace tc2_fp8_v2_pt_sm120a.
 // Compile-safe on sm_80/sm_86 (__CUDA_ARCH__ >= 890). 100% CMDBUF=1 capture-safe.
 
+#include <stdint.h>
+
+#include "abi/tc2_arch_ops.h"
+#include "abi/tc2_weights_abi.h"
+
+#if !defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89)
+
 #include <cuda_bf16.h>
 #include "afm_env.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <stdint.h>
 
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
 
-#include "abi/tc2_arch_ops.h"
-#include "abi/tc2_weights_abi.h"
 #include "core/tc2_trunk_internal.hpp"
 
 namespace tc2_fp8_v2_pt_sm120a {
@@ -1651,3 +1655,19 @@ TC2_EXPORT Tc2Status tc2_trunk_fp8_v2_sm120a_pt_fwd_bf16w(
 }
 
 }  // extern "C"
+
+#else  // defined(TC2_ARCH_ID) && (TC2_ARCH_ID < 89)
+
+extern "C" {
+
+TC2_EXPORT uint64_t tc2_trunk_fp8_v2_sm120a_pt_packed_bytes() { return 0ULL; }
+TC2_EXPORT int tc2_trunk_fp8_v2_sm120a_pt_enabled() { return 0; }
+TC2_EXPORT Tc2Status tc2_trunk_fp8_v2_sm120a_pt_warmup(int) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_fp8_v2_sm120a_pt_quant_weights(const void*, void*, int, void*) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_fp8_v2_sm120a_pt_fwd_q(const Tc2PairTransFwdArgs*, const void*, int) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_fp8_v2_sm120a_pt_bwd_q(const Tc2PairTransBwdArgs*, const void*, int) { return TC2_ERR_UNSUPPORTED_ARCH; }
+TC2_EXPORT Tc2Status tc2_trunk_fp8_v2_sm120a_pt_fwd_bf16w(const Tc2PairTransFwdArgs*, int) { return TC2_ERR_UNSUPPORTED_ARCH; }
+
+}  // extern "C"
+
+#endif  // !defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89)

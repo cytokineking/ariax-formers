@@ -13,7 +13,7 @@ import os
 import sys
 from typing import Any, Iterator
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 _AUTOTUNER_EXPORTS = frozenset(
     {
@@ -48,7 +48,7 @@ _PLUGIN_EXPORTS = frozenset(
 )
 
 
-_LAZY_SUBMODULES = frozenset({"af2"})
+_LAZY_SUBMODULES = frozenset({"af2", "core", "jax", "metal", "plugins", "serve", "torch", "tpu"})
 
 
 def __getattr__(name: str) -> Any:

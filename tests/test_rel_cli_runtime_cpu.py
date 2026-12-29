@@ -390,8 +390,26 @@ def test_so_lock_and_tmp_excluded_from_jax_globs(
 
     monkeypatch.setenv("AFM_CACHE_DIR", str(tmp_path))
     monkeypatch.delenv("AFM_JAX_FFI_SO", raising=False)
-    assert pairformer_ops._discover_jax_ffi_so() == real_ffi
-    assert mpnn_ops._discover_jax_ffi_so() == real_ffi
+    # Unversioned/unmanifested FFI .so without detected arch/JAX fails closed (prevents ABI clashes).
+    assert pairformer_ops._discover_jax_ffi_so() is None
+    assert mpnn_ops._discover_jax_ffi_so() is None
+    # Matching arch + JAX version + manifest resolves cleanly while ignoring .lock/.tmp.
+    ver_ffi = cache_dir / "libariax_formers_jax_ffi_sm90a_0.12.2_abcd1234.so"
+    ver_ffi.write_bytes(b"x")
+    (cache_dir / "libariax_formers_jax_ffi_sm90a_0.12.2_abcd1234.so.lock").write_bytes(b"x")
+    from ariax_formers.jax import build as _jb
+    _jb.write_jax_ffi_manifest(
+        ver_ffi, arch_tag="sm90a", core_so_path=real_core, core_digest="aaaa", jax_tag="0.12.2"
+    )
+    assert (
+        _jb.select_jax_ffi_so(
+            [str(ver_ffi), f"{ver_ffi}.lock"],
+            arch_tag="sm90a",
+            jax_tag="0.12.2",
+            expected_core_digest="aaaa",
+        )
+        == ver_ffi
+    )
 
 
 def test_torch_build_arch_norm_memoization_and_compat(
@@ -418,14 +436,15 @@ def test_torch_build_arch_norm_memoization_and_compat(
         is None
     )
 
-    # Memoize fatal build failure and emit ONE clear stderr warning across 5 calls.
-    calls = {"n": 0}
+    # Memoize fatal build failure and emit ONE clear stderr warning across 5 calls
+    # (auto_build=False prebuilt/cache probe may still run before suppressing auto_build=True).
+    auto_build_calls = {"n": 0}
     monkeypatch.setattr(torch_build, "find_csrc_root", lambda: REPO_ROOT / "csrc")
 
     def _missing_nvcc(arch_tag, *, auto_build=False):
-        calls["n"] += 1
         assert arch_tag == "sm80"
         if auto_build:
+            auto_build_calls["n"] += 1
             raise RuntimeError("nvcc not found; cannot build core library.")
         return None
 
@@ -434,9 +453,9 @@ def test_torch_build_arch_norm_memoization_and_compat(
     for _ in range(5):
         assert torch_build.load_torch_ext(arch_tag="sm_80", allow_build=True) is None
     err = capsys.readouterr().err
-    assert calls["n"] == 1
+    assert auto_build_calls["n"] == 1
     assert err.count("missing_nvcc") == 1
-    assert "conda install -c nvidia cuda-nvcc" in err
+    assert "conda install -c conda-forge" in err and "cuda-nvcc" in err
 
     # Older PyTorch include_paths/library_paths TypeError fallback.
     fake_cpp_ext = types.SimpleNamespace(
@@ -472,7 +491,7 @@ def test_doctor_arch_gate_abi3_mps_recommendations_tpu_and_banner(
         assert entry["reason"] == "unsupported_arch"
         assert "unsupported_arch (graceful fail-open)" in entry["details"]
 
-    # 2. A100 (sm_80) IS supported.
+    # 2. A100 (sm_80) IS eligible (and available when nvcc or prebuilt core is present).
     fake_torch_80 = types.ModuleType("torch")
     fake_torch_80.cuda = types.SimpleNamespace(
         is_available=lambda: True,
@@ -482,7 +501,12 @@ def test_doctor_arch_gate_abi3_mps_recommendations_tpu_and_banner(
     fake_torch_80.version = types.SimpleNamespace(cuda="12.4")
     monkeypatch.setitem(sys.modules, "torch", fake_torch_80)
     entry_80 = afm_backends._probe_cuda_entry([], torch_installed=True)
-    assert entry_80["available"] is True and entry_80["reason"] == "ok"
+    assert entry_80["eligible"] is True
+    caps_80 = entry_80.get("capabilities") or {}
+    if caps_80.get("has_prebuilt_core") or caps_80.get("has_nvcc"):
+        assert entry_80["available"] is True and entry_80["reason"] == "ok"
+    else:
+        assert entry_80["available"] is False and entry_80["reason"] == "missing_nvcc_or_prebuilt_wheel"
 
     # 3. stable_abi3.so alone MUST NOT set has_prebuilt_torch_ext=True.
     fake_lib = tmp_path / "_lib"
@@ -546,8 +570,8 @@ def test_doctor_arch_gate_abi3_mps_recommendations_tpu_and_banner(
     monkeypatch.setattr(afm_backends, "_safe_find_spec", lambda name: name == "torch")
     prob = afm_backends.probe_accelerators()
     joined = "\n".join(prob["recommendations"])
-    assert "nvidia-cuda-nvcc-cu12" not in joined
-    assert "conda install -c nvidia cuda-nvcc" in joined
+    assert "conda install -c conda-forge" in joined
+    assert "cuda-nvcc" in joined
 
     monkeypatch.setattr(afm_backends, "_probe_cuda_entry", lambda *_a, **_kw: {
         "kind": "cuda",

@@ -262,7 +262,7 @@ def is_tpu_backend() -> bool:
 
 
 def tpu_info():
-    """Return cached jax.experimental.pallas.tpu.TpuInfo or None."""
+    """Return cached jax.experimental.pallas.tpu.TpuInfo or fallback metadata."""
     if not is_tpu_backend():
         return None
     if "info" not in _TPU_INFO_CACHE:
@@ -271,7 +271,29 @@ def tpu_info():
             _TPU_INFO_CACHE["info"] = pltpu.get_tpu_info()
         except Exception:
             _TPU_INFO_CACHE["info"] = None
-    return _TPU_INFO_CACHE["info"]
+    ti = _TPU_INFO_CACHE["info"]
+    if ti is not None:
+        return ti
+    from ariax_formers.tpu import _tpu
+    import types
+
+    device_kind = None
+    try:
+        device_kind = getattr(jax.devices()[0], "device_kind", None)
+    except Exception:
+        pass
+    vmem, cores, mxu, chip = _tpu.resolve_tpu_hw_fallback(device_kind=device_kind)
+    if chip == "tpu":
+        return None
+    return types.SimpleNamespace(
+        chip_version=chip,
+        num_cores=cores,
+        mxu_column_size=mxu,
+        vmem_capacity_bytes=vmem,
+        is_megacore=(cores >= 2),
+        generation=None,
+        hbm_capacity_bytes=None,
+    )
 
 
 def tpu_device_info() -> dict:
@@ -308,6 +330,13 @@ def tpu_device_info() -> dict:
         hbm_b = getattr(ti, "hbm_capacity_bytes", None)
         if hbm_b:
             info["hbm_gib"] = round(float(hbm_b) / (1024.0 ** 3), 2)
+    else:
+        from ariax_formers.tpu import _tpu
+
+        vmem_b, _cores, mxu, chip = _tpu.query_tpu_hw_info(jax_mod=jax)
+        info["chip_version"] = chip if chip != "tpu" else None
+        info["mxu_column_size"] = mxu
+        info["vmem_mib"] = round(float(vmem_b) / (1024.0 ** 2), 1)
     return info
 
 

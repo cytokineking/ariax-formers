@@ -77,6 +77,7 @@ _PAIR_V: tuple[int, ...] = (
 
 _REGISTER_LOCK = threading.RLock()
 _REGISTERED_TARGETS: dict[str, tuple[str, ...]] = {}
+_REGISTERED_SOURCES: dict[str, str] = {}
 _LOADED_LIBS: dict[str, ctypes.CDLL] = {}
 _LOADED_CORE_LIBS: dict[str, ctypes.CDLL] = {}
 
@@ -224,49 +225,17 @@ def _pick_arch_matched_glob(directory: Path, target_arch: str | None) -> Path | 
 
 
 def _discover_core_so(explicit_path: str | Path | None = None) -> Path | None:
-    if explicit_path is not None:
-        p = Path(explicit_path)
-        return p if p.is_file() else None
-    env_override = _afm_env.get_env_str("AFM_CORE_SO", default=None)
-    if env_override:
-        p = Path(env_override)
-        return p if p.is_file() else None
+    from ariax_formers.jax import build as _jax_build
+
     target_arch = _detect_target_arch_tag()
     pkg_lib_dir = Path(__file__).resolve().parent.parent / "_lib"
-    if pkg_lib_dir.is_dir():
-        manifest_path = pkg_lib_dir / "manifest.json"
-        if manifest_path.is_file():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                core_candidates: list[Path] = []
-                for entry in manifest.get("binaries", ()):
-                    if not isinstance(entry, Mapping) or entry.get("kind") != "core":
-                        continue
-                    fname = entry.get("filename")
-                    if not isinstance(fname, str) or Path(fname).name != fname:
-                        continue
-                    cand = pkg_lib_dir / fname
-                    if not cand.is_file():
-                        continue
-                    if target_arch is not None:
-                        if entry.get("arch_tag") == target_arch:
-                            return cand
-                    else:
-                        core_candidates.append(cand)
-                if target_arch is None and len(core_candidates) == 1:
-                    return core_candidates[0]
-            except Exception:
-                pass
-        else:
-            found = _pick_arch_matched_glob(pkg_lib_dir, target_arch)
-            if found is not None:
-                return found
     cache_dir = Path(_afm_env.cache_root()) / "cuda_trunk"
-    if cache_dir.is_dir():
-        found = _pick_arch_matched_glob(cache_dir, target_arch)
-        if found is not None:
-            return found
-    return None
+    return _jax_build.resolve_core_so(
+        explicit_path,
+        arch_tag=target_arch,
+        pkg_lib_dir=pkg_lib_dir,
+        cache_dir=cache_dir,
+    )
 
 
 def _select_jax_ffi_so(
@@ -275,18 +244,13 @@ def _select_jax_ffi_so(
     arch_tag: str | None,
     jax_tag: str | None,
 ) -> Path | None:
-    if not matches:
-        return None
-    cands = [Path(m) for m in sorted(matches)]
-    if arch_tag is not None:
-        arch_tok = f"_{arch_tag}_"
-        cands = [p for p in cands if arch_tok in p.name]
-    if jax_tag is not None:
-        jax_tok = f"_{jax_tag}_"
-        cands = [p for p in cands if jax_tok in p.name]
-    if not cands:
-        return None
-    return cands[-1]
+    from ariax_formers.jax import build as _jax_build
+
+    return _jax_build.select_jax_ffi_so(
+        matches,
+        arch_tag=arch_tag,
+        jax_tag=jax_tag,
+    )
 
 
 def _is_jax_tracer(x: Any) -> bool:
@@ -324,35 +288,17 @@ def _validate_tied_csr_host(
 
 
 def _discover_jax_ffi_so(explicit_path: str | Path | None = None) -> Path | None:
-    if explicit_path is not None:
-        p = Path(explicit_path)
-        return p if p.is_file() else None
-    env_override = _afm_env.get_env_str("AFM_JAX_FFI_SO", default=None)
-    if env_override:
-        p = Path(env_override)
-        return p if p.is_file() else None
-    pkg_lib_dir = Path(__file__).resolve().parent.parent / "_lib"
-    wheel_so = pkg_lib_dir / "libariax_formers_jax_ffi.so"
-    if wheel_so.is_file():
-        return wheel_so
-    cache_dir = Path(_afm_env.cache_root()) / "cuda_trunk"
-    if cache_dir.is_dir():
-        matches = _filter_so_candidates(glob.glob(str(cache_dir / "libariax_formers_jax_ffi*.so")))
-        if matches:
-            arch_tag: str | None = None
-            jax_tag: str | None = None
-            try:
-                from ariax_formers.core import cuda_env as _cuda_env
-                from ariax_formers.jax import build as _jax_build
+    from ariax_formers.jax import build as _jax_build
 
-                cc = _cuda_env.cuda_compute_capability()
-                if cc is not None:
-                    arch_tag, _ = _jax_build.arch_flags(cc)
-                jax_tag = _jax_build._sanitize_tag(_jax_build._jax_version_tag())
-            except Exception:
-                pass
-            return _select_jax_ffi_so(matches, arch_tag=arch_tag, jax_tag=jax_tag)
-    return None
+    target_arch = _detect_target_arch_tag()
+    pkg_lib_dir = Path(__file__).resolve().parent.parent / "_lib"
+    cache_dir = Path(_afm_env.cache_root()) / "cuda_trunk"
+    return _jax_build.resolve_jax_ffi_so(
+        explicit_path,
+        arch_tag=target_arch,
+        pkg_lib_dir=pkg_lib_dir,
+        cache_dir=cache_dir,
+    )
 
 
 def _load_core_lib(so_path: str | Path | None = None) -> ctypes.CDLL | None:
@@ -462,22 +408,24 @@ def register_mpnn_ffi_capsules(
     *,
     platform: str = "CUDA",
 ) -> tuple[str, ...]:
-    """Register explicit ``afm_jax_mpnn_*`` PyCapsules with ``jax.ffi``."""
+    """Atomically register all explicit ``afm_jax_mpnn_*`` PyCapsules with ``jax.ffi``."""
     try:
         import jax.ffi  # type: ignore
     except Exception:
         return ()
-    registered: list[str] = []
+    resolved_caps: list[tuple[str, Any]] = []
+    for name in MPNN_FFI_TARGETS:
+        cap = capsules.get(name)
+        if cap is None:
+            return ()
+        resolved_caps.append((name, cap))
     with _REGISTER_LOCK:
-        for name in MPNN_FFI_TARGETS:
-            cap = capsules.get(name)
-            if cap is None:
-                continue
+        for name, cap in resolved_caps:
             jax.ffi.register_ffi_target(name, cap, platform=platform)
-            registered.append(name)
-        if len(registered) == len(MPNN_FFI_TARGETS):
-            _REGISTERED_TARGETS[platform] = tuple(registered)
-    return tuple(registered)
+        names = tuple(name for name, _ in resolved_caps)
+        _REGISTERED_TARGETS[platform] = names
+        _REGISTERED_SOURCES[platform] = "<capsules>"
+    return names
 
 
 def ensure_mpnn_ffi_registered(
@@ -486,18 +434,25 @@ def ensure_mpnn_ffi_registered(
     platform: str = "CUDA",
     require_cuda_device: bool = True,
 ) -> tuple[str, ...]:
-    """Lazily load ``libariax_formers_jax_ffi.so`` and register ``afm_jax_mpnn_*`` targets.
+    """Lazily load ``libariax_formers_jax_ffi.so`` and atomically register ``afm_jax_mpnn_*`` targets.
 
     Returns ``()`` cleanly on CPU-only hosts, when JAX is unavailable, or when
     the native FFI shared library is absent or lacks ``afm_jax_mpnn_sample_fwd``.
     """
     with _REGISTER_LOCK:
         existing = _REGISTERED_TARGETS.get(platform)
-        if existing and so_path is None:
+        if so_path is None and existing and set(MPNN_FFI_TARGETS).issubset(existing):
             return existing
         resolved = _discover_jax_ffi_so(so_path)
         if resolved is None:
             return ()
+        key = str(resolved.resolve())
+        if (
+            existing
+            and _REGISTERED_SOURCES.get(platform) == key
+            and set(MPNN_FFI_TARGETS).issubset(existing)
+        ):
+            return existing
         if not _has_jax_installed():
             return ()
         try:
@@ -510,16 +465,18 @@ def ensure_mpnn_ffi_registered(
         lib = _load_ffi_lib(resolved)
         if lib is None:
             return ()
-        registered: list[str] = []
+        resolved_caps: list[tuple[str, Any]] = []
         for sym in MPNN_FFI_TARGETS:
             fn = getattr(lib, sym, None)
             if fn is None:
-                continue
-            jax.ffi.register_ffi_target(sym, jax.ffi.pycapsule(fn), platform=platform)
-            registered.append(sym)
-        if len(registered) == len(MPNN_FFI_TARGETS):
-            _REGISTERED_TARGETS[platform] = tuple(registered)
-        return tuple(registered)
+                return ()
+            resolved_caps.append((sym, jax.ffi.pycapsule(fn)))
+        for sym, cap in resolved_caps:
+            jax.ffi.register_ffi_target(sym, cap, platform=platform)
+        names = tuple(sym for sym, _ in resolved_caps)
+        _REGISTERED_TARGETS[platform] = names
+        _REGISTERED_SOURCES[platform] = key
+        return names
 
 
 def _should_use_ffi(use_ffi: bool | None) -> bool:
@@ -1012,7 +969,8 @@ def pack_mpnn_weights(
         _write_f32_np(slab, do["b1"], tensors[f"{p}.W1.bias"])
 
         l_s = np.zeros((AFM_MPNN_LS_ROWS, AFM_MPNN_C), dtype=np.float32)
-        l_s[:AFM_MPNN_VOCAB] = w_s @ w1_s.T
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            l_s[:AFM_MPNN_VOCAB] = w_s @ w1_s.T
         if is_bf16:
             _write_bytes_np(slab, do["l_s"], _f32_to_bf16_u16(l_s))
         else:
@@ -1156,7 +1114,8 @@ def _philox_noise_row_np(b: int, grp: int, seed: int, rng_offset: int) -> np.nda
 
 
 def _linear_np(x: np.ndarray, w_out_in: np.ndarray, b: np.ndarray | None = None) -> np.ndarray:
-    y = np.matmul(x, w_out_in.T).astype(np.float32, copy=False)
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        y = np.matmul(x, w_out_in.T).astype(np.float32, copy=False)
     if b is not None:
         y = (y + b).astype(np.float32, copy=False)
     return y

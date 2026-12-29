@@ -32,6 +32,7 @@ from ariax_formers.core.contract import (
     one_of,
     record_decline,
     record_dispatch,
+    sanitize_verify_kwargs,
 )
 from ariax_formers.core.env import native_trunk_enabled
 from ariax_formers.core.patch_manager import (
@@ -1842,7 +1843,7 @@ def patch_module(
                     "openfold3",
                     op_name,
                     self_mod,
-                    lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs),
+                    lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
                     cand_out,
                 )
                 if not is_verify_declined("openfold3", op_name, self_mod):
@@ -1988,7 +1989,7 @@ def patch_module(
                 "openfold3",
                 op_name,
                 self_mod,
-                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs),
+                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
                 (s_out, z_out),
             )
             if not is_verify_declined("openfold3", op_name, self_mod):

@@ -423,6 +423,7 @@ class _AriaxAutoPatchFinder:
         self._session_order: list[str] = []
         self._plugins_mod: Any | None = None
         self._removed: bool = False
+        self._metal_prejax_done: bool = False
         self._atexit_cb: Any | None = None
         self._orig_sys_exit: Any | None = None
         self._wrapped_sys_exit: Any | None = None
@@ -601,12 +602,36 @@ class _AriaxAutoPatchFinder:
                     self._applied.add(name)
                     self._applied_triggers.add(trigger_key)
 
+    def _is_strictly_cuda_only_targets(self) -> bool:
+        if not self._explicit_targets:
+            return False
+        try:
+            from ariax_formers.core import backends as afm_backends
+
+            return all(t in afm_backends.CUDA_ONLY_PLUGINS for t in self._explicit_targets)
+        except Exception:
+            return False
+
     def find_spec(
         self,
         fullname: str,
         path: Sequence[str] | None,
         target=None,
     ):
+        if (
+            fullname == "jax"
+            and sys.platform == "darwin"
+            and not self._removed
+            and not self._metal_prejax_done
+            and not _is_env_truthy("AFM_DISABLE")
+        ):
+            self._metal_prejax_done = True
+            if not self._is_strictly_cuda_only_targets():
+                _maybe_configure_metal_before_jax(
+                    strict=bool(self._strict or _is_env_truthy("AFM_AUTO_PATCH_STRICT")),
+                    allow_auto=True,
+                )
+            return None
         if self._removed or fullname not in self._triggers:
             return None
         if _is_env_truthy("AFM_DISABLE"):

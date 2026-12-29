@@ -157,7 +157,42 @@ inline bool grad_validate_spec_and_layout(
     *out_rc = AFM_PF_ERR_INVALID_ARG;
     return false;
   }
-  if ((cfg->op_flags & (AFM_PF_OP_SINGLE_SEQ_FP32 | AFM_PF_OP_SINGLE_TRANS_FP32)) != 0ULL) {
+  if (spec->save_o_res != 0u || (spec->flags & AFM_PF_GRAD_FLAG_SAVE_O_RES) != 0u) {
+    *out_rc = AFM_PF_ERR_UNSUPPORTED;
+    return false;
+  }
+  if (cfg->model_kind < AFM_PF_MODEL_AF3 || cfg->model_kind > AFM_PF_MODEL_DIFFUSION) {
+    *out_rc = AFM_PF_ERR_INVALID_ARG;
+    return false;
+  }
+  if (spec->kind == AFM_PF_GRAD_KIND_PAIRFORMER) {
+    if (cfg->model_kind == AFM_PF_MODEL_MSA_PAIRFORMER ||
+        cfg->model_kind == AFM_PF_MODEL_DIFFUSION ||
+        cfg->B_samples != 1u) {
+      *out_rc = AFM_PF_ERR_INVALID_ARG;
+      return false;
+    }
+  } else if (spec->kind == AFM_PF_GRAD_KIND_MSA) {
+    if (cfg->model_kind != AFM_PF_MODEL_MSA_PAIRFORMER ||
+        cfg->B_samples != 1u ||
+        cfg->N_msa == 0u || cfg->C_m == 0u || cfg->C_z == 0u ||
+        cfg->H_m == 0u || cfg->D_m == 0u) {
+      *out_rc = AFM_PF_ERR_INVALID_ARG;
+      return false;
+    }
+    if ((cfg->op_flags & AFM_PF_OP_SINGLE_APB) != 0ULL) {
+      *out_rc = AFM_PF_ERR_UNSUPPORTED;
+      return false;
+    }
+  } else if (spec->kind == AFM_PF_GRAD_KIND_DIFF) {
+    if (cfg->model_kind != AFM_PF_MODEL_DIFFUSION) {
+      *out_rc = AFM_PF_ERR_INVALID_ARG;
+      return false;
+    }
+  }
+  if ((cfg->op_flags & (AFM_PF_OP_SINGLE_SEQ_FP32 |
+                        AFM_PF_OP_SINGLE_TRANS_FP32 |
+                        AFM_PF_OP_DIFF_PRECOMP_E4M3_BIAS)) != 0ULL) {
     *out_rc = AFM_PF_ERR_UNSUPPORTED;
     return false;
   }
@@ -179,9 +214,17 @@ inline bool grad_validate_spec_and_layout(
       return false;
     }
   }
-  if (spec->kind == AFM_PF_GRAD_KIND_MSA && cfg->N_msa == 0u) {
-    *out_rc = AFM_PF_ERR_INVALID_ARG;
-    return false;
+  if (spec->kind == AFM_PF_GRAD_KIND_PAIRFORMER) {
+    if (cfg->C_z == 0u) {
+      *out_rc = AFM_PF_ERR_INVALID_ARG;
+      return false;
+    }
+  }
+  if (spec->kind == AFM_PF_GRAD_KIND_MSA) {
+    if (out_blk->has_msa == 0u || out_blk->msa_trans.C == 0u || out_blk->msa_trans.H == 0u) {
+      *out_rc = AFM_PF_ERR_INVALID_ARG;
+      return false;
+    }
   }
   if ((spec->kind == AFM_PF_GRAD_KIND_DIFF ||
        spec->kind == AFM_PF_GRAD_KIND_ATOM_WINDOW ||
@@ -222,15 +265,45 @@ inline bool grad_validate_spec_and_layout(
           return false;
         }
       }
+      const bool use_mod_pre = (spec->flags & AFM_PF_GRAD_FLAG_USE_MOD_PRECOMP) != 0u;
+      if (!use_mod_pre && out_blk->single_apb.has_swa_mod == 0u) {
+        *out_rc = AFM_PF_ERR_INVALID_ARG;
+        return false;
+      }
     } else {
+      // DIFF and ATOM_WINDOW replay unconditionally consume AdaLN weights.
+      if (out_blk->single_apb.has_adaln == 0u || out_blk->single_trans.has_adaln == 0u) {
+        *out_rc = AFM_PF_ERR_INVALID_ARG;
+        return false;
+      }
+      const bool precomp = ((spec->flags & AFM_PF_GRAD_FLAG_PRECOMP_BIAS) != 0u) ||
+                           ((cfg->op_flags & AFM_PF_OP_SINGLE_PRECOMPUTED_BIAS) != 0ULL);
+      if (!precomp && (cfg->C_z == 0u || out_blk->single_apb.has_z_proj == 0u)) {
+        *out_rc = AFM_PF_ERR_INVALID_ARG;
+        return false;
+      }
+      if (spec->has_qk_norm != 0u && out_blk->single_apb.has_qk_norm == 0u) {
+        *out_rc = AFM_PF_ERR_INVALID_ARG;
+        return false;
+      }
+      if (spec->has_post_ln != 0u && out_blk->single_trans.has_post_ln == 0u) {
+        *out_rc = AFM_PF_ERR_INVALID_ARG;
+        return false;
+      }
       if ((eff_ffn == 1u) != (out_blk->single_trans.is_double_gate != 0u)) {
         *out_rc = AFM_PF_ERR_INVALID_ARG;
         return false;
       }
-      if (out_blk->single_apb.has_adaln != 0u &&
-          out_blk->single_apb.C_cond != out_blk->single_trans.C_cond) {
+      if (out_blk->single_apb.C_cond != out_blk->single_trans.C_cond) {
         *out_rc = AFM_PF_ERR_INVALID_ARG;
         return false;
+      }
+      if (spec->kind == AFM_PF_GRAD_KIND_ATOM_WINDOW) {
+        const bool want_kv = (spec->kv_mode != 0u);
+        if (want_kv && out_blk->single_apb.has_kv_adaln == 0u) {
+          *out_rc = AFM_PF_ERR_INVALID_ARG;
+          return false;
+        }
       }
     }
   }
@@ -238,86 +311,248 @@ inline bool grad_validate_spec_and_layout(
   return true;
 }
 
-inline uint64_t grad_pair_fwd_sub_bytes(const AfmPfConfig& cfg, const PfBlockLayout& blk) noexcept {
-  const uint64_t L2 = static_cast<uint64_t>(cfg.L) * cfg.L;
+inline uint32_t grad_atom_num_windows(uint32_t n_atoms) noexcept {
+  return (n_atoms == 0u) ? 0u : (((n_atoms - 1u) / mda_detail::kAtomWinQ) + 1u);
+}
+
+inline bool grad_trans_fwd_sub_bytes(
+    uint64_t num_tokens, uint32_t C, uint32_t H, bool is_swiglu, bool has_adaln,
+    uint64_t* out_bytes) noexcept {
+  if (!out_bytes) return false;
+  if (num_tokens == 0ULL || C == 0u || H == 0u) {
+    *out_bytes = 0ULL;
+    return true;
+  }
+  const uint64_t T = (num_tokens < bwd_detail::kTransChunkTokens)
+                         ? num_tokens
+                         : bwd_detail::kTransChunkTokens;
+  const uint64_t n_xn = has_adaln ? 4ULL : 2ULL;
+  uint64_t xn_b = 0ULL, ab_b = 0ULL, h_b = 0ULL, nxn = 0ULL, tot = 0ULL;
+  if (!bwd_detail::chk_mul3(T, C, 2ULL, &xn_b) || !bwd_detail::chk_align256(xn_b, &xn_b) ||
+      !bwd_detail::chk_mul4(T, is_swiglu ? 2ULL : 1ULL, H, 2ULL, &ab_b) ||
+      !bwd_detail::chk_align256(ab_b, &ab_b) ||
+      !bwd_detail::chk_mul(n_xn, xn_b, &nxn) ||
+      !bwd_detail::chk_add(nxn, ab_b, &tot)) {
+    return false;
+  }
+  if (is_swiglu) {
+    if (!bwd_detail::chk_mul3(T, H, 2ULL, &h_b) || !bwd_detail::chk_align256(h_b, &h_b) ||
+        !bwd_detail::chk_add(tot, h_b, &tot)) {
+      return false;
+    }
+  }
+  *out_bytes = tot;
+  return true;
+}
+
+inline bool grad_pair_fwd_sub_bytes(
+    const AfmPfConfig& cfg, const PfBlockLayout& blk, bool include_single,
+    uint64_t* out_bytes) noexcept {
+  if (!out_bytes) return false;
+  uint64_t L2 = 0ULL;
+  if (!bwd_detail::chk_mul(cfg.L, cfg.L, &L2)) return false;
   uint64_t m = 0ULL;
   auto upd = [&](uint64_t v) noexcept { if (v > m) m = v; };
   if (blk.has_tm) {
     const uint32_t cm = cfg.C_z_mid ? cfg.C_z_mid : cfg.C_z;
-    const uint64_t np = ((static_cast<uint64_t>(cfg.L) & 1ULL) != 0ULL && cfg.L >= 127u)
-                            ? (cfg.L + 1ULL)
-                            : cfg.L;
-    uint64_t zb = 0ULL, mb = 0ULL, rb = 0ULL, tot = 0ULL;
-    if (bwd_detail::chk_mul3(L2, cfg.C_z, 2ULL, &zb) && bwd_detail::chk_align256(zb, &zb) &&
-        bwd_detail::chk_mul3(np * np, cm, 2ULL, &mb) && bwd_detail::chk_align256(mb, &mb) &&
-        bwd_detail::chk_mul3(cfg.L, cm, 2ULL, &rb) && bwd_detail::chk_align256(rb, &rb) &&
-        bwd_detail::chk_add(zb, rb > zb ? rb : zb, &tot) &&
-        bwd_detail::chk_add(tot, 3ULL * mb, &tot)) {
-      upd(tot);
+    const bool align_np32 =
+        (cfg.arch_id == 120u) &&
+        ((cfg.op_flags & (AFM_PF_OP_FAST_MXFP8 | AFM_PF_OP_COMP_HBM_STORAGE)) != 0ULL);
+    const bool align_np8 =
+        !align_np32 &&
+        (cfg.arch_id == 120u) &&
+        (cfg.C_z >= 128u && cfg.C_z <= 512u && (cfg.C_z & 63u) == 0u);
+    const uint64_t L64 = static_cast<uint64_t>(cfg.L);
+    const uint64_t np =
+        align_np32 ? ((L64 + 31ULL) & ~31ULL)
+                   : (align_np8 ? ((L64 + 7ULL) & ~7ULL)
+                                : (((L64 & 1ULL) != 0ULL && L64 >= 127ULL) ? (L64 + 1ULL) : L64));
+    uint64_t np2 = 0ULL, zb = 0ULL, mb = 0ULL, m3 = 0ULL, rb = 0ULL, tot = 0ULL;
+    if (!bwd_detail::chk_mul(np, np, &np2) ||
+        !bwd_detail::chk_mul3(L2, cfg.C_z, 2ULL, &zb) || !bwd_detail::chk_align256(zb, &zb) ||
+        !bwd_detail::chk_mul3(np2, cm, 2ULL, &mb) || !bwd_detail::chk_align256(mb, &mb) ||
+        !bwd_detail::chk_mul(3ULL, mb, &m3) ||
+        !bwd_detail::chk_mul3(L64, cm, 2ULL, &rb) || !bwd_detail::chk_align256(rb, &rb) ||
+        !bwd_detail::chk_add(zb, rb > zb ? rb : zb, &tot) ||
+        !bwd_detail::chk_add(tot, m3, &tot)) {
+      return false;
     }
+    upd(tot);
   }
   if (blk.has_ta && cfg.H_tri > 0u && cfg.D_tri > 0u) {
-    const uint64_t HD = static_cast<uint64_t>(cfg.H_tri) * cfg.D_tri;
-    const uint64_t b_ld = (cfg.L + 7ULL) & ~7ULL;
-    uint64_t zb = 0ULL, qkvg_b = 0ULL, bb = 0ULL, tot = 0ULL;
-    if (bwd_detail::chk_mul3(L2, cfg.C_z, 2ULL, &zb) && bwd_detail::chk_align256(zb, &zb) &&
-        bwd_detail::chk_mul4(L2, 4ULL, HD, 2ULL, &qkvg_b) && bwd_detail::chk_align256(qkvg_b, &qkvg_b) &&
-        bwd_detail::chk_mul3(cfg.H_tri, static_cast<uint64_t>(cfg.L) * b_ld, 2ULL, &bb) &&
-        bwd_detail::chk_align256(bb, &bb) &&
-        bwd_detail::chk_add(2ULL * zb, qkvg_b, &tot) && bwd_detail::chk_add(tot, bb, &tot)) {
-      upd(tot);
+    uint64_t hd = 0ULL;
+    if (!bwd_detail::chk_mul(cfg.H_tri, cfg.D_tri, &hd)) return false;
+    const uint64_t o_c = std::max<uint64_t>(cfg.C_z, hd);
+    const uint64_t b_ld = (static_cast<uint64_t>(cfg.L) + 7ULL) & ~7ULL;
+    uint64_t lb_ld = 0ULL, zb = 0ULL, ob = 0ULL, qkvg_b = 0ULL, bb = 0ULL, bpad = 0ULL, tot = 0ULL;
+    if (!bwd_detail::chk_mul(cfg.L, b_ld, &lb_ld) ||
+        !bwd_detail::chk_mul3(L2, cfg.C_z, 2ULL, &zb) || !bwd_detail::chk_align256(zb, &zb) ||
+        !bwd_detail::chk_mul3(L2, o_c, 2ULL, &ob) || !bwd_detail::chk_align256(ob, &ob) ||
+        !bwd_detail::chk_mul4(L2, 4ULL, hd, 2ULL, &qkvg_b) || !bwd_detail::chk_align256(qkvg_b, &qkvg_b) ||
+        !bwd_detail::chk_mul3(cfg.H_tri, L2, 2ULL, &bb) || !bwd_detail::chk_align256(bb, &bb) ||
+        !bwd_detail::chk_mul3(cfg.H_tri, lb_ld, 2ULL, &bpad) || !bwd_detail::chk_align256(bpad, &bpad) ||
+        !bwd_detail::chk_add(zb, ob, &tot) ||
+        !bwd_detail::chk_add(tot, qkvg_b, &tot) ||
+        !bwd_detail::chk_add(tot, bpad > bb ? bpad : bb, &tot)) {
+      return false;
     }
+    upd(tot);
   }
   if (blk.has_pair_trans && blk.pair_trans.H > 0u) {
-    const uint64_t T = (L2 < bwd_detail::kTransChunkTokens) ? L2 : bwd_detail::kTransChunkTokens;
-    uint64_t xn_b = 0ULL, ab_b = 0ULL, h_b = 0ULL, tot = 0ULL;
-    if (bwd_detail::chk_mul3(T, blk.pair_trans.C, 2ULL, &xn_b) && bwd_detail::chk_align256(xn_b, &xn_b) &&
-        bwd_detail::chk_mul4(T, 2ULL, blk.pair_trans.H, 2ULL, &ab_b) && bwd_detail::chk_align256(ab_b, &ab_b) &&
-        bwd_detail::chk_mul3(T, blk.pair_trans.H, 2ULL, &h_b) && bwd_detail::chk_align256(h_b, &h_b) &&
-        bwd_detail::chk_add(2ULL * xn_b, ab_b, &tot) && bwd_detail::chk_add(tot, h_b, &tot)) {
-      upd(tot);
+    uint64_t pt_ws = 0ULL;
+    if (!grad_trans_fwd_sub_bytes(
+            L2, blk.pair_trans.C, blk.pair_trans.H, blk.pair_trans.is_swiglu != 0u, false, &pt_ws)) {
+      return false;
     }
+    upd(pt_ws);
   }
-  if (blk.has_single && cfg.H_s > 0u && cfg.D_s > 0u) {
+  if (include_single && blk.has_single && cfg.H_s > 0u && cfg.D_s > 0u) {
     const uint64_t B = cfg.B_samples ? static_cast<uint64_t>(cfg.B_samples) : 1ULL;
-    const uint64_t BL = B * cfg.L;
-    uint64_t bb = 0ULL, sb = 0ULL, qkvg_b = 0ULL, tot = 0ULL;
-    if (bwd_detail::chk_mul3(cfg.H_s, L2, 2ULL, &bb) && bwd_detail::chk_align256(bb, &bb) &&
-        bwd_detail::chk_mul3(BL, cfg.C_s, 2ULL, &sb) && bwd_detail::chk_align256(sb, &sb) &&
-        bwd_detail::chk_mul4(BL, 4ULL, cfg.C_s, 2ULL, &qkvg_b) && bwd_detail::chk_align256(qkvg_b, &qkvg_b) &&
-        bwd_detail::chk_add(bb, 4ULL * sb, &tot) && bwd_detail::chk_add(tot, qkvg_b, &tot)) {
-      upd(tot);
+    uint64_t BL = 0ULL, hd = 0ULL;
+    if (!bwd_detail::chk_mul(B, cfg.L, &BL) || !bwd_detail::chk_mul(cfg.H_s, cfg.D_s, &hd)) {
+      return false;
+    }
+    const uint64_t n_sn = blk.single_apb.has_adaln ? 3ULL : 1ULL;
+    uint64_t bb = 0ULL, sb = 0ULL, sn_tot = 0ULL, qkvg_b = 0ULL, ob = 0ULL, tot = 0ULL;
+    if (!bwd_detail::chk_mul3(cfg.H_s, L2, 2ULL, &bb) || !bwd_detail::chk_align256(bb, &bb) ||
+        !bwd_detail::chk_mul3(BL, cfg.C_s, 2ULL, &sb) || !bwd_detail::chk_align256(sb, &sb) ||
+        !bwd_detail::chk_mul(n_sn, sb, &sn_tot) ||
+        !bwd_detail::chk_mul4(BL, 4ULL, hd, 2ULL, &qkvg_b) || !bwd_detail::chk_align256(qkvg_b, &qkvg_b) ||
+        !bwd_detail::chk_mul3(BL, hd, 2ULL, &ob) || !bwd_detail::chk_align256(ob, &ob) ||
+        !bwd_detail::chk_add(bb, sn_tot, &tot) ||
+        !bwd_detail::chk_add(tot, qkvg_b, &tot) ||
+        !bwd_detail::chk_add(tot, ob, &tot)) {
+      return false;
+    }
+    upd(tot);
+    if (blk.single_trans.H > 0u) {
+      uint64_t st_ws = 0ULL;
+      if (!grad_trans_fwd_sub_bytes(
+              BL, blk.single_trans.C, blk.single_trans.H,
+              blk.single_trans.is_swiglu != 0u, blk.single_apb.has_adaln != 0u, &st_ws)) {
+        return false;
+      }
+      upd(st_ws);
     }
   }
-  return m;
+  *out_bytes = m;
+  return true;
 }
 
-inline uint64_t grad_pair_bwd_sub_bytes(const AfmPfConfig& cfg, const PfBlockLayout& blk) noexcept {
-  const uint64_t L2 = static_cast<uint64_t>(cfg.L) * cfg.L;
-  uint64_t sub = grad_pair_fwd_sub_bytes(cfg, blk);
+inline bool grad_msa_fwd_sub_bytes(
+    const AfmPfConfig& cfg, const PfBlockLayout& blk, uint64_t* out_bytes) noexcept {
+  if (!out_bytes) return false;
+  uint64_t sub = 0ULL;
+  if (!grad_pair_fwd_sub_bytes(cfg, blk, /*include_single=*/false, &sub)) return false;
+  auto upd = [&](uint64_t v) noexcept { if (v > sub) sub = v; };
+  uint64_t L2 = 0ULL, SL = 0ULL;
+  if (!bwd_detail::chk_mul(cfg.L, cfg.L, &L2) || !bwd_detail::chk_mul(cfg.N_msa, cfg.L, &SL)) {
+    return false;
+  }
+  // OPM forward (msa_pwa_tu.cu:1396-1406) with N16 padding + FP32/BF16 tiles.
+  {
+    const uint64_t N64 = static_cast<uint64_t>(cfg.N_msa);
+    if (N64 > UINT64_MAX - 15ULL) return false;
+    const uint64_t N16 = (N64 + 15ULL) & ~15ULL;
+    const uint64_t I = std::min<uint64_t>(cfg.L, kPfOpmTileI);
+    const uint64_t J = std::min<uint64_t>(cfg.L, kPfOpmTileJ);
+    const uint64_t CC = static_cast<uint64_t>(kPfOpmC) * kPfOpmC;
+    uint64_t mn_b = 0ULL, lr_b = 0ULL, lr2_b = 0ULL, pf_b = 0ULL, pb_b = 0ULL;
+    uint64_t nij_b = 0ULL, dz_b = 0ULL, opm_ws = 0ULL;
+    if (!bwd_detail::chk_mul3(SL, cfg.C_m, 2ULL, &mn_b) || !bwd_detail::chk_align256(mn_b, &mn_b) ||
+        !bwd_detail::chk_mul4(cfg.L, kPfOpmC, N16, 2ULL, &lr_b) || !bwd_detail::chk_align256(lr_b, &lr_b) ||
+        !bwd_detail::chk_mul(2ULL, lr_b, &lr2_b) ||
+        !bwd_detail::chk_mul4(I, J, CC, 4ULL, &pf_b) || !bwd_detail::chk_align256(pf_b, &pf_b) ||
+        !bwd_detail::chk_mul4(I, J, CC, 2ULL, &pb_b) || !bwd_detail::chk_align256(pb_b, &pb_b) ||
+        !bwd_detail::chk_mul(L2, 4ULL, &nij_b) || !bwd_detail::chk_align256(nij_b, &nij_b) ||
+        !bwd_detail::chk_mul4(I, J, cfg.C_z, 2ULL, &dz_b) || !bwd_detail::chk_align256(dz_b, &dz_b) ||
+        !bwd_detail::chk_add(mn_b, lr2_b, &opm_ws) ||
+        !bwd_detail::chk_add(opm_ws, pf_b, &opm_ws) ||
+        !bwd_detail::chk_add(opm_ws, pb_b, &opm_ws) ||
+        !bwd_detail::chk_add(opm_ws, nij_b, &opm_ws) ||
+        !bwd_detail::chk_add(opm_ws, dz_b, &opm_ws)) {
+      return false;
+    }
+    upd(opm_ws);
+  }
+  // PWA forward (msa_pwa_tu.cu:1719-1727).
+  {
+    const uint64_t R = std::max<uint64_t>(
+        1ULL, std::min<uint64_t>(cfg.N_msa, std::min<uint64_t>(64ULL, kPfPwaChunkTokens / cfg.L)));
+    uint64_t hd = 0ULL, w_b = 0ULL, zn_b = 0ULL, mch_b = 0ULL, vg_b = 0ULL, vg3_b = 0ULL;
+    uint64_t vt_b = 0ULL, vt2_b = 0ULL, pwa_ws = 0ULL;
+    if (!bwd_detail::chk_mul(cfg.H_m, cfg.D_m, &hd) ||
+        !bwd_detail::chk_mul3(cfg.H_m, L2, 2ULL, &w_b) || !bwd_detail::chk_align256(w_b, &w_b) ||
+        !bwd_detail::chk_mul3(L2, cfg.C_z, 2ULL, &zn_b) || !bwd_detail::chk_align256(zn_b, &zn_b) ||
+        !bwd_detail::chk_mul4(R, cfg.L, cfg.C_m, 2ULL, &mch_b) || !bwd_detail::chk_align256(mch_b, &mch_b) ||
+        !bwd_detail::chk_mul4(R, cfg.L, hd, 2ULL, &vg_b) || !bwd_detail::chk_align256(vg_b, &vg_b) ||
+        !bwd_detail::chk_mul(3ULL, vg_b, &vg3_b) ||
+        !bwd_detail::chk_mul4(cfg.H_m, static_cast<uint64_t>(cfg.L) * R, cfg.D_m, 2ULL, &vt_b) ||
+        !bwd_detail::chk_align256(vt_b, &vt_b) ||
+        !bwd_detail::chk_mul(2ULL, vt_b, &vt2_b) ||
+        !bwd_detail::chk_add(w_b, zn_b, &pwa_ws) ||
+        !bwd_detail::chk_add(pwa_ws, mch_b, &pwa_ws) ||
+        !bwd_detail::chk_add(pwa_ws, vg3_b, &pwa_ws) ||
+        !bwd_detail::chk_add(pwa_ws, w_b > vt2_b ? w_b : vt2_b, &pwa_ws)) {
+      return false;
+    }
+    upd(pwa_ws);
+  }
+  // MSA transition forward.
+  {
+    uint64_t mt_ws = 0ULL;
+    if (!grad_trans_fwd_sub_bytes(
+            SL, blk.msa_trans.C, blk.msa_trans.H, blk.msa_trans.is_swiglu != 0u, false, &mt_ws)) {
+      return false;
+    }
+    upd(mt_ws);
+  }
+  *out_bytes = sub;
+  return true;
+}
+
+inline bool grad_pair_bwd_sub_bytes(
+    const AfmPfConfig& cfg, const PfBlockLayout& blk, bool include_single,
+    uint64_t* out_bytes) noexcept {
+  if (!out_bytes) return false;
+  uint64_t L2 = 0ULL;
+  if (!bwd_detail::chk_mul(cfg.L, cfg.L, &L2)) return false;
+  uint64_t sub = 0ULL;
+  if (!grad_pair_fwd_sub_bytes(cfg, blk, include_single, &sub)) return false;
   auto upd = [&](uint64_t v) noexcept { if (v > sub) sub = v; };
   if (blk.has_tm) {
     const uint32_t cm = cfg.C_z_mid ? cfg.C_z_mid : cfg.C_z;
-    upd(pf_trimul_bwd_scratch_bytes(cfg.L, cfg.C_z, cm));
+    const uint64_t v = pf_trimul_bwd_scratch_bytes(cfg.L, cfg.C_z, cm);
+    if (v == 0ULL) return false;
+    upd(v);
   }
   if (blk.has_ta && cfg.H_tri > 0u && cfg.D_tri > 0u) {
-    upd(pf_triattn_bwd_scratch_bytes(cfg.L, cfg.C_z, cfg.H_tri, cfg.D_tri));
+    const uint64_t v = pf_triattn_bwd_scratch_bytes(cfg.L, cfg.C_z, cfg.H_tri, cfg.D_tri);
+    if (v == 0ULL) return false;
+    upd(v);
   }
   if (blk.has_pair_trans && blk.pair_trans.H > 0u) {
-    upd(pf_trans_swiglu_bwd_scratch_bytes(
-        L2, blk.pair_trans.C, blk.pair_trans.H, blk.pair_trans.is_swiglu ? 1u : 0u, 0u));
+    const uint64_t v = pf_trans_swiglu_bwd_scratch_bytes(
+        L2, blk.pair_trans.C, blk.pair_trans.H, blk.pair_trans.is_swiglu ? 1u : 0u, 0u);
+    if (v == 0ULL) return false;
+    upd(v);
   }
-  if (blk.has_single && cfg.H_s > 0u && cfg.D_s > 0u) {
+  if (include_single && blk.has_single && cfg.H_s > 0u && cfg.D_s > 0u) {
     if (blk.single_trans.H > 0u) {
-      upd(pf_trans_swiglu_bwd_scratch_bytes(
+      const uint64_t v = pf_trans_swiglu_bwd_scratch_bytes(
           cfg.L, blk.single_trans.C, blk.single_trans.H,
-          blk.single_trans.is_swiglu ? 1u : 0u, blk.single_apb.has_adaln ? 1u : 0u));
+          blk.single_trans.is_swiglu ? 1u : 0u, blk.single_apb.has_adaln ? 1u : 0u);
+      if (v == 0ULL) return false;
+      upd(v);
     }
-    upd(pf_single_apb_bwd_scratch_bytes(
+    const uint64_t apb_v = pf_single_apb_bwd_scratch_bytes(
         1u, cfg.L, cfg.C_s, cfg.C_z, cfg.H_s, cfg.D_s,
-        blk.single_apb.has_adaln ? 1u : 0u, blk.single_apb.has_z_proj ? 0u : 1u));
+        blk.single_apb.has_adaln ? 1u : 0u, blk.single_apb.has_z_proj ? 0u : 1u);
+    if (apb_v == 0ULL) return false;
+    upd(apb_v);
   }
-  return sub;
+  *out_bytes = sub;
+  return true;
 }
 
 #if AFM_PF_BWD_HAS_CUDA
@@ -701,7 +936,7 @@ inline PfAtomWindowBlockBwdParams grad_fill_aw_block(
   const PfTransOffsets& st = blk.single_trans;
   ap.B = cfg.B_samples ? cfg.B_samples : 1u;
   ap.N_atoms = n_atoms;
-  ap.W = (n_atoms + mda_detail::kAtomWinQ - 1u) / mda_detail::kAtomWinQ;
+  ap.W = grad_atom_num_windows(n_atoms);
   ap.C_atom = cfg.C_s;
   ap.C_s_cond = grad_resolve_c_s_cond(spec, cfg, cfg.C_s);
   ap.C_atompair = cfg.C_z;
@@ -718,7 +953,11 @@ inline PfAtomWindowBlockBwdParams grad_fill_aw_block(
   ap.has_qk_norm = spec.has_qk_norm;
   ap.has_post_ln = spec.has_post_ln;
   ap.s_cond_broadcast_b = ((spec.flags & AFM_PF_GRAD_FLAG_BROADCAST_SCOND) != 0u) ? 1u : 0u;
-  ap.precomp_bias = ((spec.flags & AFM_PF_GRAD_FLAG_PRECOMP_BIAS) != 0u) ? 1u : 0u;
+  ap.precomp_bias =
+      ((spec.flags & AFM_PF_GRAD_FLAG_PRECOMP_BIAS) != 0u ||
+       (cfg.op_flags & AFM_PF_OP_SINGLE_PRECOMPUTED_BIAS) != 0ULL)
+          ? 1u
+          : 0u;
   ap.zero_invalid_queries = ((spec.flags & AFM_PF_GRAD_FLAG_ZERO_INVALID_Q) != 0u) ? 1u : 0u;
   ap.mask_batch_stride = ((spec.flags & AFM_PF_GRAD_FLAG_MASK_BATCH) != 0u) ? n_atoms : 0ULL;
   ap.eps_a = single_eps;
@@ -901,9 +1140,6 @@ int32_t pf_grad_query_v1(
 
   uint32_t rcaps = AFM_PF_GRAD_RCAP_SEGMENTED_REPLAY | AFM_PF_GRAD_RCAP_ZERO_ATOMIC |
                    AFM_PF_GRAD_RCAP_LORA_HOOK;
-  const uint8_t save_o_res =
-      ((spec->save_o_res != 0u) || ((spec->flags & AFM_PF_GRAD_FLAG_SAVE_O_RES) != 0u)) ? 1u : 0u;
-  if (save_o_res != 0u) rcaps |= AFM_PF_GRAD_RCAP_O_RES_COMP;
   if (blk.has_ta && cfg->H_tri > 0u && cfg->D_tri > 0u &&
       pf_triattn_bwd_classify_route(cfg->L, cfg->C_z, cfg->H_tri, cfg->D_tri) ==
           AFM_PF_GRAD_TA_FB_NONE) {
@@ -921,7 +1157,7 @@ int32_t pf_grad_query_v1(
     PfBwdSegmentedPlanV1 seg{};
     rc = pf_bwd_segmented_plan_v1(
         cfg->num_blocks, spec->segment_blocks, cfg->L, cfg->C_z, cfg->C_s,
-        blk.has_single, &seg, cfg->H_tri * cfg->D_tri, save_o_res);
+        blk.has_single, &seg, cfg->H_tri * cfg->D_tri, /*save_o_res=*/0u);
     if (rc != AFM_PF_OK) {
       out_sizes->status = rc;
       return rc;
@@ -929,22 +1165,27 @@ int32_t pf_grad_query_v1(
     const uint64_t n_z_slots =
         4ULL + (blk.has_tm ? 2ULL : 0ULL) + (blk.has_ta ? 2ULL : 0ULL) + (blk.has_single ? 1ULL : 0ULL);
     const uint64_t n_s_slots = blk.has_single ? 4ULL : 0ULL;
-    const uint64_t bwd_sub = grad_pair_bwd_sub_bytes(*cfg, blk);
-    const uint64_t fwd_sub = grad_pair_fwd_sub_bytes(*cfg, blk);
-    uint64_t bwd_ws = 0ULL, fwd_ws = 0ULL, o_res_tot = 0ULL;
-    if (!bwd_detail::chk_mul(seg.z_bytes, n_z_slots, &bwd_ws) ||
-        !bwd_detail::chk_add(bwd_ws, seg.s_bytes * n_s_slots, &bwd_ws) ||
-        !bwd_detail::chk_add(bwd_ws, bwd_sub, &bwd_ws) ||
-        !bwd_detail::chk_align256(bwd_ws, &bwd_ws) ||
-        !bwd_detail::chk_mul(seg.z_bytes, 3ULL, &fwd_ws) ||
-        !bwd_detail::chk_add(fwd_ws, seg.s_bytes * 2ULL, &fwd_ws) ||
-        !bwd_detail::chk_add(fwd_ws, fwd_sub, &fwd_ws) ||
-        !bwd_detail::chk_align256(fwd_ws, &fwd_ws) ||
-        !bwd_detail::chk_mul(seg.o_res_slot_bytes, seg.num_intra_slots, &o_res_tot)) {
+    uint64_t fwd_sub = 0ULL, bwd_sub = 0ULL;
+    if (!grad_pair_fwd_sub_bytes(*cfg, blk, /*include_single=*/true, &fwd_sub) ||
+        !grad_pair_bwd_sub_bytes(*cfg, blk, /*include_single=*/true, &bwd_sub)) {
       out_sizes->status = AFM_PF_ERR_OVERFLOW;
       return AFM_PF_ERR_OVERFLOW;
     }
-    if (sz.fwd_scratch_bytes > fwd_ws) fwd_ws = sz.fwd_scratch_bytes;
+    const uint64_t max_sub = (bwd_sub > fwd_sub) ? bwd_sub : fwd_sub;
+    uint64_t s_bwd_fixed = 0ULL, s_fwd_fixed = 0ULL, bwd_ws = 0ULL, fwd_ws = 0ULL;
+    if (!bwd_detail::chk_mul(seg.z_bytes, n_z_slots, &bwd_ws) ||
+        !bwd_detail::chk_mul(seg.s_bytes, n_s_slots, &s_bwd_fixed) ||
+        !bwd_detail::chk_add(bwd_ws, s_bwd_fixed, &bwd_ws) ||
+        !bwd_detail::chk_add(bwd_ws, max_sub, &bwd_ws) ||
+        !bwd_detail::chk_align256(bwd_ws, &bwd_ws) ||
+        !bwd_detail::chk_mul(seg.z_bytes, 3ULL, &fwd_ws) ||
+        !bwd_detail::chk_mul(seg.s_bytes, 2ULL, &s_fwd_fixed) ||
+        !bwd_detail::chk_add(fwd_ws, s_fwd_fixed, &fwd_ws) ||
+        !bwd_detail::chk_add(fwd_ws, fwd_sub, &fwd_ws) ||
+        !bwd_detail::chk_align256(fwd_ws, &fwd_ws)) {
+      out_sizes->status = AFM_PF_ERR_OVERFLOW;
+      return AFM_PF_ERR_OVERFLOW;
+    }
     out_sizes->tape_bytes = seg.total_tape_bytes;
     out_sizes->fwd_scratch_bytes = fwd_ws;
     out_sizes->bwd_scratch_bytes = bwd_ws;
@@ -954,16 +1195,17 @@ int32_t pf_grad_query_v1(
     out_sizes->route_caps = rcaps;
     out_sizes->full_t0_tape_bytes = seg.full_t0_tape_bytes;
     out_sizes->plan_hash_u64 = seg.plan_hash_u64;
-    out_sizes->o_res_bytes = o_res_tot;
+    out_sizes->o_res_bytes = 0ULL;
     out_sizes->status = AFM_PF_OK;
     return AFM_PF_OK;
   }
 
   if (spec->kind == AFM_PF_GRAD_KIND_MSA) {
     uint64_t z_b = 0ULL, m_b = 0ULL, slot_b = 0ULL;
-    const uint64_t L2 = static_cast<uint64_t>(cfg->L) * cfg->L;
-    const uint64_t SL = static_cast<uint64_t>(cfg->N_msa) * cfg->L;
-    if (!bwd_detail::chk_mul3(L2, cfg->C_z, 2ULL, &z_b) || !bwd_detail::chk_align256(z_b, &z_b) ||
+    uint64_t L2 = 0ULL, SL = 0ULL;
+    if (!bwd_detail::chk_mul(cfg->L, cfg->L, &L2) ||
+        !bwd_detail::chk_mul(cfg->N_msa, cfg->L, &SL) ||
+        !bwd_detail::chk_mul3(L2, cfg->C_z, 2ULL, &z_b) || !bwd_detail::chk_align256(z_b, &z_b) ||
         !bwd_detail::chk_mul3(SL, cfg->C_m, 2ULL, &m_b) || !bwd_detail::chk_align256(m_b, &m_b) ||
         !bwd_detail::chk_add(z_b, m_b, &slot_b) || !bwd_detail::chk_align256(slot_b, &slot_b)) {
       out_sizes->status = AFM_PF_ERR_OVERFLOW;
@@ -977,22 +1219,40 @@ int32_t pf_grad_query_v1(
       out_sizes->status = AFM_PF_ERR_OVERFLOW;
       return AFM_PF_ERR_OVERFLOW;
     }
-    uint64_t sub = grad_pair_bwd_sub_bytes(*cfg, blk);
-    sub = std::max(sub, pf_opm_bwd_scratch_bytes(cfg->L, cfg->N_msa, cfg->C_m, cfg->C_z, kPfOpmC));
-    sub = std::max(sub, pf_msa_pwa_bwd_scratch_bytes(cfg->L, cfg->N_msa, cfg->C_m, cfg->C_z, cfg->H_m, cfg->D_m));
-    sub = std::max(sub, pf_trans_swiglu_bwd_scratch_bytes(
-                            SL, blk.msa_trans.C, blk.msa_trans.H,
-                            blk.msa_trans.is_swiglu ? 1u : 0u, 0u));
-    uint64_t fixed = 0ULL, bwd_ws = 0ULL, fwd_ws = 0ULL;
-    // Include outer 2*z_b + 2*m_b ping-pong buffers consumed before sub-launcher dispatch.
-    if (!bwd_detail::chk_add(8ULL * z_b, 5ULL * m_b, &fixed) ||
-        !bwd_detail::chk_add(fixed, sub, &bwd_ws) || !bwd_detail::chk_align256(bwd_ws, &bwd_ws) ||
-        !bwd_detail::chk_add(4ULL * z_b, 3ULL * m_b, &fwd_ws) ||
-        !bwd_detail::chk_add(fwd_ws, sub, &fwd_ws) || !bwd_detail::chk_align256(fwd_ws, &fwd_ws)) {
+    uint64_t fwd_sub = 0ULL, bwd_sub = 0ULL;
+    if (!grad_msa_fwd_sub_bytes(*cfg, blk, &fwd_sub) ||
+        !grad_pair_bwd_sub_bytes(*cfg, blk, /*include_single=*/false, &bwd_sub)) {
       out_sizes->status = AFM_PF_ERR_OVERFLOW;
       return AFM_PF_ERR_OVERFLOW;
     }
-    if (sz.fwd_scratch_bytes > fwd_ws) fwd_ws = sz.fwd_scratch_bytes;
+    const uint64_t opm_bwd = pf_opm_bwd_scratch_bytes(cfg->L, cfg->N_msa, cfg->C_m, cfg->C_z, kPfOpmC);
+    const uint64_t pwa_bwd = pf_msa_pwa_bwd_scratch_bytes(cfg->L, cfg->N_msa, cfg->C_m, cfg->C_z, cfg->H_m, cfg->D_m);
+    const uint64_t tr_bwd = pf_trans_swiglu_bwd_scratch_bytes(
+        SL, blk.msa_trans.C, blk.msa_trans.H, blk.msa_trans.is_swiglu ? 1u : 0u, 0u);
+    if (opm_bwd == 0ULL || pwa_bwd == 0ULL || tr_bwd == 0ULL) {
+      out_sizes->status = AFM_PF_ERR_OVERFLOW;
+      return AFM_PF_ERR_OVERFLOW;
+    }
+    uint64_t max_sub = std::max(fwd_sub, bwd_sub);
+    max_sub = std::max(max_sub, opm_bwd);
+    max_sub = std::max(max_sub, pwa_bwd);
+    max_sub = std::max(max_sub, tr_bwd);
+    uint64_t z8 = 0ULL, m5 = 0ULL, z4 = 0ULL, m3 = 0ULL, bwd_fixed = 0ULL, fwd_fixed = 0ULL;
+    uint64_t bwd_ws = 0ULL, fwd_ws = 0ULL;
+    // Outer 2Z+2M ping-pong + inner 2Z+M fwd / 6Z+3M bwd replay buffers, THEN max subkernel ws.
+    if (!bwd_detail::chk_mul(8ULL, z_b, &z8) ||
+        !bwd_detail::chk_mul(5ULL, m_b, &m5) ||
+        !bwd_detail::chk_add(z8, m5, &bwd_fixed) ||
+        !bwd_detail::chk_add(bwd_fixed, max_sub, &bwd_ws) ||
+        !bwd_detail::chk_align256(bwd_ws, &bwd_ws) ||
+        !bwd_detail::chk_mul(4ULL, z_b, &z4) ||
+        !bwd_detail::chk_mul(3ULL, m_b, &m3) ||
+        !bwd_detail::chk_add(z4, m3, &fwd_fixed) ||
+        !bwd_detail::chk_add(fwd_fixed, fwd_sub, &fwd_ws) ||
+        !bwd_detail::chk_align256(fwd_ws, &fwd_ws)) {
+      out_sizes->status = AFM_PF_ERR_OVERFLOW;
+      return AFM_PF_ERR_OVERFLOW;
+    }
     out_sizes->tape_bytes = tape_b;
     out_sizes->fwd_scratch_bytes = fwd_ws;
     out_sizes->bwd_scratch_bytes = bwd_ws;
@@ -1017,8 +1277,9 @@ int32_t pf_grad_query_v1(
          (cfg->op_flags & AFM_PF_OP_SINGLE_PRECOMPUTED_BIAS) != 0ULL)
             ? 1u
             : 0u;
-    uint64_t a_b = 0ULL;
-    if (!bwd_detail::chk_mul4(B, cfg->L, cfg->C_s, 2ULL, &a_b) || !bwd_detail::chk_align256(a_b, &a_b)) {
+    uint64_t a_b = 0ULL, a2 = 0ULL;
+    if (!bwd_detail::chk_mul4(B, cfg->L, cfg->C_s, 2ULL, &a_b) || !bwd_detail::chk_align256(a_b, &a_b) ||
+        !bwd_detail::chk_mul(2ULL, a_b, &a2)) {
       out_sizes->status = AFM_PF_ERR_OVERFLOW;
       return AFM_PF_ERR_OVERFLOW;
     }
@@ -1031,7 +1292,7 @@ int32_t pf_grad_query_v1(
         !grad_compute_linear_seg_tape(
             cfg->num_blocks, spec->segment_blocks, a_b, spec->kind, cfg->L, B,
             &n_seg, &k, &tape_b, &full_t0, &ph) ||
-        !bwd_detail::chk_add(2ULL * a_b, blk_ws, &tot_ws) ||
+        !bwd_detail::chk_add(a2, blk_ws, &tot_ws) ||
         !bwd_detail::chk_align256(tot_ws, &tot_ws)) {
       out_sizes->status = AFM_PF_ERR_OVERFLOW;
       return AFM_PF_ERR_OVERFLOW;
@@ -1054,11 +1315,16 @@ int32_t pf_grad_query_v1(
     const uint32_t Hf = blk.single_trans.H
                             ? blk.single_trans.H
                             : (cfg->C_s * afm_pf_get_single_trans_factor(cfg));
-    const uint32_t W = (n_atoms + mda_detail::kAtomWinQ - 1u) / mda_detail::kAtomWinQ;
-    const uint8_t precomp_bias = ((spec->flags & AFM_PF_GRAD_FLAG_PRECOMP_BIAS) != 0u) ? 1u : 0u;
+    const uint32_t W = grad_atom_num_windows(n_atoms);
+    const uint8_t precomp_bias =
+        ((spec->flags & AFM_PF_GRAD_FLAG_PRECOMP_BIAS) != 0u ||
+         (cfg->op_flags & AFM_PF_OP_SINGLE_PRECOMPUTED_BIAS) != 0ULL)
+            ? 1u
+            : 0u;
     const uint8_t ffn_mode = grad_resolve_diff_ffn_mode(*spec, *cfg);
-    uint64_t a_b = 0ULL;
-    if (!bwd_detail::chk_mul4(B, n_atoms, cfg->C_s, 2ULL, &a_b) || !bwd_detail::chk_align256(a_b, &a_b)) {
+    uint64_t a_b = 0ULL, a2 = 0ULL;
+    if (!bwd_detail::chk_mul4(B, n_atoms, cfg->C_s, 2ULL, &a_b) || !bwd_detail::chk_align256(a_b, &a_b) ||
+        !bwd_detail::chk_mul(2ULL, a_b, &a2)) {
       out_sizes->status = AFM_PF_ERR_OVERFLOW;
       return AFM_PF_ERR_OVERFLOW;
     }
@@ -1071,7 +1337,7 @@ int32_t pf_grad_query_v1(
         !grad_compute_linear_seg_tape(
             cfg->num_blocks, spec->segment_blocks, a_b, spec->kind, n_atoms, B,
             &n_seg, &k, &tape_b, &full_t0, &ph) ||
-        !bwd_detail::chk_add(2ULL * a_b, blk_ws, &tot_ws) ||
+        !bwd_detail::chk_add(a2, blk_ws, &tot_ws) ||
         !bwd_detail::chk_align256(tot_ws, &tot_ws)) {
       out_sizes->status = AFM_PF_ERR_OVERFLOW;
       return AFM_PF_ERR_OVERFLOW;
@@ -1097,8 +1363,9 @@ int32_t pf_grad_query_v1(
                             : (cfg->C_s * afm_pf_get_single_trans_factor(cfg));
     const uint8_t mod_pre = ((spec->flags & AFM_PF_GRAD_FLAG_USE_MOD_PRECOMP) != 0u) ? 1u : 0u;
     const uint8_t mod_bcast = ((spec->flags & AFM_PF_GRAD_FLAG_MOD_BCAST_B) != 0u) ? 1u : 0u;
-    uint64_t a_b = 0ULL;
-    if (!bwd_detail::chk_mul4(B, n_atoms, cfg->C_s, 2ULL, &a_b) || !bwd_detail::chk_align256(a_b, &a_b)) {
+    uint64_t a_b = 0ULL, a2 = 0ULL;
+    if (!bwd_detail::chk_mul4(B, n_atoms, cfg->C_s, 2ULL, &a_b) || !bwd_detail::chk_align256(a_b, &a_b) ||
+        !bwd_detail::chk_mul(2ULL, a_b, &a2)) {
       out_sizes->status = AFM_PF_ERR_OVERFLOW;
       return AFM_PF_ERR_OVERFLOW;
     }
@@ -1111,7 +1378,7 @@ int32_t pf_grad_query_v1(
         !grad_compute_linear_seg_tape(
             cfg->num_blocks, spec->segment_blocks, a_b, spec->kind, n_atoms, B,
             &n_seg, &k, &tape_b, &full_t0, &ph) ||
-        !bwd_detail::chk_add(2ULL * a_b, blk_ws, &tot_ws) ||
+        !bwd_detail::chk_add(a2, blk_ws, &tot_ws) ||
         !bwd_detail::chk_align256(tot_ws, &tot_ws)) {
       out_sizes->status = AFM_PF_ERR_OVERFLOW;
       return AFM_PF_ERR_OVERFLOW;
@@ -1281,7 +1548,7 @@ int32_t pf_grad_save_v1(const AfmPfGradCallV1* call, void* stream) noexcept {
     const uint64_t sub_rem = ws_cap - 2ULL * a_b;
     const auto* q_ws = static_cast<const int32_t*>(call->msa_mask_u8);
     const auto* k_ws = static_cast<const int32_t*>(call->seq_weights_f32);
-    const uint32_t W = (n_atoms + mda_detail::kAtomWinQ - 1u) / mda_detail::kAtomWinQ;
+    const uint32_t W = grad_atom_num_windows(n_atoms);
     const bool per_blk_bias = ((spec.flags & AFM_PF_GRAD_FLAG_PER_BLOCK_BIAS) != 0u);
     const uint64_t bias_blk_b = static_cast<uint64_t>(W) * cfg.H_s * 32ULL * 128ULL * 2ULL;
     for (uint32_t b = 0u; b < cfg.num_blocks; ++b) {
@@ -1553,7 +1820,7 @@ int32_t pf_grad_bwd_v1(const AfmPfGradCallV1* call, void* stream) noexcept {
     const uint64_t sub_rem = ws_cap - 2ULL * a_b;
     const auto* q_ws = static_cast<const int32_t*>(call->msa_mask_u8);
     const auto* k_ws = static_cast<const int32_t*>(call->seq_weights_f32);
-    const uint32_t W = (n_atoms + mda_detail::kAtomWinQ - 1u) / mda_detail::kAtomWinQ;
+    const uint32_t W = grad_atom_num_windows(n_atoms);
     const bool per_blk_bias = ((spec.flags & AFM_PF_GRAD_FLAG_PER_BLOCK_BIAS) != 0u);
     const uint64_t bias_blk_b = static_cast<uint64_t>(W) * cfg.H_s * 32ULL * 128ULL * 2ULL;
     for (int32_t si = static_cast<int32_t>(n_seg) - 1; si >= 0; --si) {

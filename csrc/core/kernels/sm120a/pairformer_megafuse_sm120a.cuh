@@ -28,7 +28,7 @@
 
 #include "../../abi/afm_pairformer_v2_api.h"
 
-#if defined(TC2_HAS_CUDA) || defined(__CUDACC__)
+#if (defined(TC2_HAS_CUDA) && TC2_HAS_CUDA) || defined(__CUDACC__)
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #endif

@@ -225,6 +225,7 @@ def test_doctor_json_and_human_across_mocked_accelerators(monkeypatch, capsys, t
         "opendde",
     }
 
+    monkeypatch.setattr(afm_backends, "_safe_find_spec", lambda name: name == "boltz")
     for mode, kwargs, recs in (
         ("cuda", {"cuda_avail": True}, ()),
         ("metal", {"metal_avail": True}, ()),
@@ -478,6 +479,7 @@ def test_prebuild_metal_tpu_cuda_and_cpu(monkeypatch, capsys, tmp_path: Path):
     fake_metal = types.ModuleType("ariax_formers.metal.backend")
     fake_metal.get_metal_af2_backend = lambda: _ReadyMetal()
     monkeypatch.setitem(sys.modules, "ariax_formers.metal.backend", fake_metal)
+    monkeypatch.setattr(afm_backends, "_safe_find_spec", lambda _name: False)
     capsys.readouterr()
     assert cli.main(["prebuild", "--backend", "metal"]) == 0
     assert "pure-Python backend ready" in capsys.readouterr().out
@@ -1316,6 +1318,7 @@ def test_reaudit_honest_af3_doctor_and_strict_cuda_gating(monkeypatch):
     monkeypatch.setitem(sys.modules, "ariax_formers.metal.backend", m_mod)
     monkeypatch.setitem(sys.modules, "ariax_formers.tpu.backend", t_mod)
 
+    monkeypatch.setattr(afm_backends, "_safe_find_spec", lambda name: name == "alphafold3")
     rows_metal = {r["tool"]: r for r in afm_backends.discover_tools("metal")}
     assert rows_metal["alphafold3"]["accelerated"] is False
     assert rows_metal["alphafold3"]["status"] == "graceful fail-open"
@@ -1664,7 +1667,7 @@ def test_startup_banner_once_per_process_and_opt_outs(monkeypatch):
     monkeypatch.delenv("AFM_BANNER", raising=False)
     out = buf.getvalue()
     assert "▄▀█ █▀█ █ ▄▀█ ▀▄▀ ▄▄ █▀▀ █▀█ █▀█ █▀▄▀█ █▀▀ █▀█ █▀" in out
-    assert "Powered by ariax-formers 0.1.0" in out
+    assert f"Powered by ariax-formers {afm.__version__}" in out
     assert "CUDA (PyTorch sm120a)" in out
     assert "AFM_NO_BANNER=1" in out
     assert "\033[" not in out  # non-TTY StringIO emits clean plain text

@@ -580,23 +580,133 @@ def _try_native_ipa_fwd(
     logit_scale_pair: float,
     raw_head_weights: bool,
     eps: float,
+    allow_mps: bool = True,
 ) -> Any | None:
-    if not q_scalar.is_cuda:
-        return None
     if (
         float(logit_scale_scalar) == 0.0
         and float(logit_scale_point) == 0.0
         and float(logit_scale_pair) == 0.0
     ):
         return None
+    dev = q_scalar.device
+    all_tensors = (
+        q_scalar, k_scalar, v_scalar, q_pts, k_pts, v_pts,
+        rot, trans, head_weights, pair_bias, z, mask,
+    )
+    torch = _require_torch()
+    if dev.type == "mps":
+        if not allow_mps:
+            return None
+        for t in all_tensors:
+            if t is not None and (t.device.type != "mps" or t.device != dev or t.dtype != torch.float32):
+                return None
+        if q_scalar.ndim < 3 or v_scalar.ndim < 3 or q_pts.ndim < 4 or v_pts.ndim < 4:
+            return None
+        lead = tuple(int(d) for d in q_scalar.shape[:-3])
+        lead_ndim = len(lead)
+        n = int(q_scalar.shape[-3])
+        h = int(q_scalar.shape[-2])
+        c_h = int(q_scalar.shape[-1])
+        c_v = int(v_scalar.shape[-1])
+        n_qp = int(q_pts.shape[-2])
+        n_vp = int(v_pts.shape[-2])
+        c_z = int(z.shape[-1]) if z is not None else 0
+        b_flat = math.prod(lead) if lead else 1
+        if b_flat <= 0 or n <= 0:
+            return None
+        if not (
+            1 <= h <= 32
+            and 1 <= c_h <= 64
+            and c_v == c_h
+            and 0 <= n_qp <= 16
+            and 1 <= n_vp <= 16
+            and 0 <= c_z <= 256
+        ):
+            return None
+        if mask is not None and mask.ndim != len(lead) + 1:
+            return None
+        lead_checks = (
+            (q_scalar, 3), (k_scalar, 3), (v_scalar, 3),
+            (q_pts, 4), (k_pts, 4), (v_pts, 4),
+            (rot, 3), (trans, 2),
+            (pair_bias, 3), (z, 3), (mask, 1),
+        )
+        for t, tail_ndim in lead_checks:
+            if t is not None and (
+                t.ndim != lead_ndim + tail_ndim
+                or tuple(int(d) for d in t.shape[:lead_ndim]) != lead
+            ):
+                return None
+        try:
+            from ariax_formers.core import backends as _afm_backends
+            from ariax_formers.metal import _mps_dispatch
+        except Exception:
+            return None
+        afm_backend = _afm_backends.configured_backend()
+        if afm_backend in ("cuda", "tpu"):
+            return None
+        if not _mps_dispatch.is_mps_native_available(
+            auto_build=True,
+            require_experimental_flag=(afm_backend == "auto"),
+        ):
+            return None
+
+        def _flat(t: Any | None) -> Any | None:
+            if t is None:
+                return None
+            tc = t.contiguous()
+            if lead_ndim == 1:
+                return tc
+            return tc.reshape(b_flat, *tc.shape[lead_ndim:])
+
+        def _unflat(t: Any | None) -> Any | None:
+            if t is None or lead_ndim == 1 or not isinstance(t, torch.Tensor):
+                return t
+            if t.ndim >= 1 and int(t.shape[0]) == b_flat:
+                return t.reshape(*lead, *t.shape[1:])
+            return t
+
+        try:
+            res = _mps_dispatch.flash_ipa_fwd(
+                _flat(q_scalar),
+                _flat(k_scalar),
+                _flat(v_scalar),
+                _flat(v_pts),
+                _flat(rot),
+                _flat(trans),
+                head_weights.contiguous(),
+                q_pts=_flat(q_pts) if n_qp > 0 else None,
+                k_pts=_flat(k_pts) if n_qp > 0 else None,
+                pair_bias=_flat(pair_bias),
+                z=_flat(z),
+                mask=_flat(mask),
+                raw_head_weights=bool(raw_head_weights),
+                no_pair_term_scale=False,
+                write_pts_norm=True,
+                write_lse=False,
+                logit_scale_scalar=float(logit_scale_scalar),
+                logit_scale_point=float(logit_scale_point),
+                logit_scale_pair=float(logit_scale_pair),
+                norm_eps=float(eps),
+            )
+            if isinstance(res, (tuple, list)) and len(res) >= 4:
+                out_s = _unflat(res[0])
+                out_pl = _unflat(res[1])
+                out_pn = _unflat(res[2])
+                out_p = _unflat(res[3]) if z is not None else None
+                extras = tuple(_unflat(extra) for extra in res[4:])
+                return (out_s, out_pl, out_pn, out_p, *extras)
+            return None
+        except Exception:
+            return None
+    if not q_scalar.is_cuda:
+        return None
     op = _get_native_op("ipa_fwd")
     if op is None:
         return None
-    dev = q_scalar.device
-    for t in (k_scalar, v_scalar, q_pts, k_pts, v_pts, rot, trans, head_weights, pair_bias, z, mask):
+    for t in all_tensors[1:]:
         if t is not None and (not t.is_cuda or t.device != dev):
             return None
-    torch = _require_torch()
     if q_scalar.dtype not in (torch.float32, torch.bfloat16, torch.float16):
         return None
     try:
@@ -719,6 +829,7 @@ def _get_ipa_autograd_fn() -> type:
                 return out_s, out_pl, out_pn, out_p
             ctx.is_empty = False
 
+            needs_any_grad = any(bool(g) for g in getattr(ctx, "needs_input_grad", ()))
             native_res = _try_native_ipa_fwd(
                 q_scalar,
                 k_scalar,
@@ -737,7 +848,16 @@ def _get_ipa_autograd_fn() -> type:
                 logit_scale_pair=s_pair,
                 raw_head_weights=bool(raw_head_weights),
                 eps=float(eps),
+                allow_mps=not needs_any_grad,
             )
+            if (
+                native_res is not None
+                and q_scalar.device.type == "mps"
+                and not needs_any_grad
+                and isinstance(native_res, (tuple, list))
+                and len(native_res) >= 4
+            ):
+                return native_res[0], native_res[1], native_res[2], (native_res[3] if z_eff is not None else None)
             if native_res is not None and _get_native_op("ipa_bwd") is not None:
                 if isinstance(native_res, (tuple, list)) and len(native_res) >= 4:
                     out_s, out_pl, out_pn, out_p = native_res[0], native_res[1], native_res[2], native_res[3]
@@ -1055,6 +1175,10 @@ def ipa_fwd(
         out_p = z_eff.new_zeros((*lead, 0, h, c_z)) if z_eff is not None else None
         return out_s, out_pl, out_pn, out_p
 
+    any_req_grad = torch.is_grad_enabled() and any(
+        isinstance(t, torch.Tensor) and t.requires_grad
+        for t in (q_scalar, k_scalar, v_scalar, q_pts, k_pts, v_pts, rot, trans, head_weights, pair_bias, z)
+    )
     native_res = _try_native_ipa_fwd(
         q_scalar,
         k_scalar,
@@ -1073,6 +1197,7 @@ def ipa_fwd(
         logit_scale_pair=s_pair,
         raw_head_weights=bool(raw_head_weights),
         eps=float(eps),
+        allow_mps=not any_req_grad,
     )
     if native_res is not None and isinstance(native_res, (tuple, list)) and len(native_res) >= 4:
         return native_res[0], native_res[1], native_res[2], native_res[3]

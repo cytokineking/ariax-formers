@@ -236,17 +236,8 @@ def _get_tpu_hw() -> tuple[int, int, str]:
     """Return ``(vmem_capacity_bytes, mxu_column_size, chip_label)``."""
     if not _is_tpu():
         return _DEFAULT_VMEM_BYTES, _DEFAULT_MXU_SIZE, "non_tpu"
-    try:
-        from jax.experimental.pallas import tpu as pltpu
-
-        ti = pltpu.get_tpu_info()
-        vmem = int(getattr(ti, "vmem_capacity_bytes", 0) or _DEFAULT_VMEM_BYTES)
-        mxu = int(getattr(ti, "mxu_column_size", 0) or _DEFAULT_MXU_SIZE)
-        cv = getattr(ti, "chip_version", None)
-        label = str(getattr(cv, "value", cv) or "tpu")
-        return vmem, mxu, label
-    except Exception:
-        return _DEFAULT_VMEM_BYTES, _DEFAULT_MXU_SIZE, "tpu"
+    vmem, _cores, mxu, label = _tpu.query_tpu_hw_info(jax_mod=jax)
+    return vmem, mxu, label
 
 
 def _disk_qual_key(namespace: str, subkey: tuple) -> str | None:
@@ -307,26 +298,13 @@ def _is_v5e_chip(chip_label: str | None) -> bool:
 
 def _get_tpu_num_cores(chip_label: str | None = None) -> int:
     """Return active TensorCore count per chip (2 on v5p Megacore, 1 on v5e/v6e)."""
-    if chip_label is None and _is_tpu():
-        try:
-            from jax.experimental.pallas import tpu as pltpu
-
-            ti = pltpu.get_tpu_info()
-            nc = int(getattr(ti, "num_cores", 0) or 0)
-            if nc > 0:
-                return nc
-        except Exception:
-            pass
-    elif _is_tpu() and str(chip_label).strip().lower() in ("tpu", ""):
-        try:
-            from jax.experimental.pallas import tpu as pltpu
-
-            ti = pltpu.get_tpu_info()
-            nc = int(getattr(ti, "num_cores", 0) or 0)
-            if nc > 0:
-                return nc
-        except Exception:
-            pass
+    if _is_tpu() and (chip_label is None or str(chip_label).strip().lower() in ("tpu", "")):
+        _vmem, cores, _mxu, _label = _tpu.query_tpu_hw_info(jax_mod=jax)
+        if cores > 0:
+            return cores
+    parsed = _tpu.parse_tpu_hw_label(chip_label)
+    if parsed is not None:
+        return parsed[1]
     return 2 if _is_v5p_chip(chip_label) else 1
 
 
@@ -3137,6 +3115,20 @@ def can_use_triattn_fused_v2(
     chip: str | None = None,
 ) -> bool:
     """Return True if ``pallas_triattn_fused_v2`` is alignment- and VMEM-eligible."""
+    has_gti: bool | None = None
+    if _is_tpu():
+        try:
+            from jax.experimental.pallas import tpu as pltpu
+
+            has_gti = hasattr(pltpu, "get_tpu_info")
+        except Exception:
+            has_gti = False
+    jax_ok, _ = _tpu.tpu_jax_version_supported(
+        jax_version=getattr(jax, "__version__", None),
+        has_get_tpu_info=has_gti,
+    )
+    if not jax_ok:
+        return False
     return bool(
         select_triattn_fused_v2_plan(
             n, c, h, d,
@@ -4810,7 +4802,8 @@ def pallas_triattn_fused_v2(
         b_precompute=b_precompute,
         o_dq_mode=o_dq_mode,
     )
-    if x_ln.dtype != jnp.bfloat16 or not _is_tpu() or not plan["eligible"]:
+    jax_tpu_ok, _ = _tpu.tpu_jax_version_supported(jax_mod=jax)
+    if x_ln.dtype != jnp.bfloat16 or not _is_tpu() or not plan["eligible"] or not jax_tpu_ok:
         # Never materialize cubic [N, H, N, N] logits when ineligible on TPU or at large N.
         if _is_tpu() or s_dim > 256:
             return _chunked_triattn_fused_v2_fallback(
@@ -5628,7 +5621,8 @@ def pallas_triattn_fused_v2_c64(
         b_cache=b_cache,
         b_precompute=b_precompute,
     )
-    if x_ln.dtype != jnp.bfloat16 or not plan["eligible"] or (not _is_tpu() and interpret is None):
+    jax_tpu_ok = True if use_interp else _tpu.tpu_jax_version_supported(jax_mod=jax)[0]
+    if x_ln.dtype != jnp.bfloat16 or not plan["eligible"] or not jax_tpu_ok or (not _is_tpu() and interpret is None):
         if _is_tpu() or s_dim > 256:
             return _chunked_triattn_fused_v2_fallback(
                 x_ln, bias, seq_mask, w_q, w_k, w_v, w_g, w_o, b_o,

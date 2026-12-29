@@ -328,7 +328,7 @@ def test_convert_wide_h16_and_xla_mps_routing(monkeypatch: pytest.MonkeyPatch) -
         primary_t=_FakeTensor("mps"), grad_on=False,
     )
     assert ok is False and rsn == "mps_op_unsupported"
-    assert seen_flags[-1] == (False, False)
+    assert seen_flags[-1] == (True, False)
 
     # ops.py W8 firewall enforces exact default
     monkeypatch.delenv("AFM_PRECISION", raising=False)

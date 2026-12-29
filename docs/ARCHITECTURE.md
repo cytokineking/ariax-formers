@@ -1,4 +1,4 @@
-# `ariax-formers` Technical Architecture & ABI Reference (`v0.1.0`)
+# `ariax-formers` Technical Architecture & ABI Reference (`v1.0.0`)
 
 > **License:** `LicenseRef-AriaxBio-SAL-1.1` (see [LICENSE](../LICENSE), [AGENTS.md](../AGENTS.md), and [LICENSES/THIRD_PARTY_NOTICES.md](../LICENSES/THIRD_PARTY_NOTICES.md))
 

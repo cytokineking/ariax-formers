@@ -18,7 +18,14 @@ jobs:
       - name: Clean checkout
         uses: actions/checkout@v4
 
+      - name: Set up Python 3.10
+        id: py310
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
       - name: Set up Python 3.12
+        id: py312
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -136,9 +143,13 @@ jobs:
           print(f"OK wheel={whl.name} ({whl.stat().st_size} B), sdist={sdist.name} ({sdist.stat().st_size} B)")
           PY
 
-      - name: Smoke test clean wheel and sdist installs in fresh venvs
+      - name: Smoke test clean wheel and sdist installs in fresh venvs (Python 3.10 & 3.12)
+        env:
+          PY310: ${{ steps.py310.outputs.python-path }}
+          PY312: ${{ steps.py312.outputs.python-path }}
         run: |
           python - <<'PY'
+          import os
           from pathlib import Path
           import subprocess
           import tempfile
@@ -146,32 +157,33 @@ jobs:
           whl = next(Path("dist").glob("*.whl"))
           sdist = next(Path("dist").glob("*.tar.gz"))
 
-          for label, pkg in (("wheel", whl), ("sdist", sdist)):
-              with tempfile.TemporaryDirectory() as td:
-                  venv = Path(td) / "venv"
-                  subprocess.run(["python", "-m", "venv", str(venv)], check=True)
-                  py = venv / "bin" / "python"
-                  cli = venv / "bin" / "ariax-formers"
-                  subprocess.run([str(py), "-m", "pip", "install", "--no-cache-dir", str(pkg)], check=True)
-                  # Zero eager heavy imports
-                  subprocess.run(
-                      [
-                          str(py),
-                          "-B",
-                          "-c",
-                          (
-                              "import sys, ariax_formers; "
-                              "bad = [m for m in ('torch', 'jax', 'jaxlib', 'numpy') if m in sys.modules]; "
-                              "assert not bad, f'Eager imports: {bad}'; "
-                              "print('ZERO_EAGER_OK')"
-                          ),
-                      ],
-                      check=True,
-                  )
-                  subprocess.run([str(cli), "doctor"], check=True)
-                  subprocess.run([str(cli), "activate"], check=True)
-                  subprocess.run([str(cli), "deactivate"], check=True)
-                  print(f"CLEAN_{label.upper()}_SMOKE_OK")
+          for py_ver, py_exe in (("3.10", os.environ["PY310"]), ("3.12", os.environ["PY312"])):
+              for label, pkg in (("wheel", whl), ("sdist", sdist)):
+                  with tempfile.TemporaryDirectory() as td:
+                      venv = Path(td) / "venv"
+                      subprocess.run([py_exe, "-m", "venv", str(venv)], check=True)
+                      py = venv / "bin" / "python"
+                      cli = venv / "bin" / "ariax-formers"
+                      subprocess.run([str(py), "-m", "pip", "install", "--no-cache-dir", str(pkg)], check=True)
+                      # Zero eager heavy imports
+                      subprocess.run(
+                          [
+                              str(py),
+                              "-B",
+                              "-c",
+                              (
+                                  "import sys, ariax_formers; "
+                                  "bad = [m for m in ('torch', 'jax', 'jaxlib', 'numpy') if m in sys.modules]; "
+                                  "assert not bad, f'Eager imports: {bad}'; "
+                                  "print('ZERO_EAGER_OK')"
+                              ),
+                          ],
+                          check=True,
+                      )
+                      subprocess.run([str(cli), "doctor"], check=True)
+                      subprocess.run([str(cli), "activate"], check=True)
+                      subprocess.run([str(cli), "deactivate"], check=True)
+                      print(f"CLEAN_PY{py_ver}_{label.upper()}_SMOKE_OK")
           PY
 
       - name: Generate SHA256SUMS

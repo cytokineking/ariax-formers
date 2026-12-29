@@ -1009,19 +1009,21 @@ struct ForkDagSlot {
   UniqueCudaEvent ev_fork;
   UniqueCudaEvent ev_join;
   std::atomic<bool> ready{false};
+  bool in_use{false};
 };
 
 namespace fork_pool {
+inline constexpr size_t kMinStandby = 16;
 inline std::mutex& map_mu() noexcept {
   static std::mutex m;
   return m;
 }
-inline std::map<std::tuple<int, uintptr_t, uint8_t>, std::unique_ptr<ForkDagSlot>>& slots_map() noexcept {
-  static std::map<std::tuple<int, uintptr_t, uint8_t>, std::unique_ptr<ForkDagSlot>> m;
+inline std::map<std::pair<int, uint8_t>, std::vector<std::unique_ptr<ForkDagSlot>>>& pool_map() noexcept {
+  static std::map<std::pair<int, uint8_t>, std::vector<std::unique_ptr<ForkDagSlot>>> m;
   return m;
 }
-inline std::map<std::pair<int, uint8_t>, std::vector<std::unique_ptr<ForkDagSlot>>>& standby_map() noexcept {
-  static std::map<std::pair<int, uint8_t>, std::vector<std::unique_ptr<ForkDagSlot>>> m;
+inline std::map<std::pair<int, uint8_t>, size_t>& cursor_map() noexcept {
+  static std::map<std::pair<int, uint8_t>, size_t> m;
   return m;
 }
 
@@ -1058,40 +1060,109 @@ inline bool create_slot_resources(ForkDagSlot* slot, bool low_prio) noexcept {
   slot->ready.store(true, std::memory_order_release);
   return true;
 }
+
+inline bool prewarm(int dev, size_t min_slots = kMinStandby) noexcept {
+  const uint8_t lp = aux_low_prio_enabled() ? 1u : 0u;
+  const std::pair<int, uint8_t> key{dev, lp};
+  size_t need = 0;
+  {
+    std::lock_guard<std::mutex> lock(map_mu());
+    const size_t have = pool_map()[key].size();
+    if (have >= min_slots) return true;
+    need = min_slots - have;
+  }
+  std::vector<std::unique_ptr<ForkDagSlot>> created;
+  created.reserve(need);
+  for (size_t i = 0; i < need; ++i) {
+    auto pre = std::make_unique<ForkDagSlot>();
+    if (!create_slot_resources(pre.get(), lp != 0u)) {
+      return false;
+    }
+    created.push_back(std::move(pre));
+  }
+  std::lock_guard<std::mutex> lock(map_mu());
+  auto& pool = pool_map()[key];
+  for (auto& pre : created) {
+    if (pool.size() >= min_slots) break;
+    pre->in_use = false;
+    pool.push_back(std::move(pre));
+  }
+  return true;
+}
 }  // namespace fork_pool
 
-// Pre-allocated per-(device, caller_stream, low_prio) auxiliary stream + reusable non-timing events.
-// NEVER creates streams/events while caller_stream is capturing (safe for CMDBUF=1 replay!).
-// Lock ordering is strictly fork_pool::map_mu() -> slot->mu.
-ForkDagSlot* acquire_fork_dag_slot(int dev, Tc2StreamHandle caller_stream, bool capturing) noexcept {
-  const uint8_t lp = aux_low_prio_enabled() ? 1u : 0u;
-  const std::tuple<int, uintptr_t, uint8_t> key{dev, reinterpret_cast<uintptr_t>(caller_stream), lp};
-  ForkDagSlot* slot = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(fork_pool::map_mu());
-    auto& up = fork_pool::slots_map()[key];
-    if (!up) up = std::make_unique<ForkDagSlot>();
-    slot = up.get();
-    if (slot->ready.load(std::memory_order_acquire)) return slot;
-    auto& standby = fork_pool::standby_map()[std::pair<int, uint8_t>{dev, lp}];
-    if (!standby.empty()) {
-      std::unique_ptr<ForkDagSlot> pre = std::move(standby.back());
-      standby.pop_back();
-      std::lock_guard<std::mutex> slock(slot->mu);
-      if (!slot->ready.load(std::memory_order_acquire)) {
-        slot->aux_stream = std::move(pre->aux_stream);
-        slot->ev_fork = std::move(pre->ev_fork);
-        slot->ev_join = std::move(pre->ev_join);
-        slot->ready.store(true, std::memory_order_release);
-      }
-      return slot;
+// RAII borrow-and-return handle for a ForkDagSlot owned by fork_pool::pool_map().
+// Returns the slot to the (dev, lp) pool on scope exit after caller joins sB back into sA.
+class ScopedForkDagSlot {
+ public:
+  ScopedForkDagSlot() noexcept = default;
+  explicit ScopedForkDagSlot(ForkDagSlot* slot) noexcept : slot_(slot) {}
+  ~ScopedForkDagSlot() noexcept { reset(); }
+  ScopedForkDagSlot(const ScopedForkDagSlot&) = delete;
+  ScopedForkDagSlot& operator=(const ScopedForkDagSlot&) = delete;
+  ScopedForkDagSlot(ScopedForkDagSlot&& other) noexcept : slot_(other.slot_) {
+    other.slot_ = nullptr;
+  }
+  ScopedForkDagSlot& operator=(ScopedForkDagSlot&& other) noexcept {
+    if (this != &other) {
+      reset();
+      slot_ = other.slot_;
+      other.slot_ = nullptr;
+    }
+    return *this;
+  }
+  void reset() noexcept {
+    if (slot_ != nullptr) {
+      std::lock_guard<std::mutex> lock(fork_pool::map_mu());
+      slot_->in_use = false;
+      slot_ = nullptr;
     }
   }
-  if (capturing) return nullptr;
-  std::lock_guard<std::mutex> lock(slot->mu);
-  if (slot->ready.load(std::memory_order_acquire)) return slot;
-  if (!fork_pool::create_slot_resources(slot, lp != 0u)) return nullptr;
-  return slot;
+  ForkDagSlot* get() const noexcept { return slot_; }
+  ForkDagSlot* operator->() const noexcept { return slot_; }
+  explicit operator bool() const noexcept { return slot_ != nullptr; }
+
+ private:
+  ForkDagSlot* slot_ = nullptr;
+};
+
+// Borrow a pre-warmed auxiliary stream + reusable non-timing events from the (device, low_prio)
+// pool (never permanently pinned per caller_stream, so XLA StreamPool rotation never exhausts it).
+// NEVER creates streams/events while caller_stream is capturing (safe for CMDBUF=1 replay!).
+// Lock ordering is strictly fork_pool::map_mu() -> slot->mu.
+ScopedForkDagSlot acquire_fork_dag_slot(
+    int dev, Tc2StreamHandle caller_stream, bool capturing) noexcept {
+  (void)caller_stream;
+  const uint8_t lp = aux_low_prio_enabled() ? 1u : 0u;
+  const std::pair<int, uint8_t> key{dev, lp};
+  {
+    std::lock_guard<std::mutex> lock(fork_pool::map_mu());
+    auto& pool = fork_pool::pool_map()[key];
+    const size_t n = pool.size();
+    if (n > 0) {
+      size_t& cur = fork_pool::cursor_map()[key];
+      const size_t start = cur % n;
+      for (size_t off = 0; off < n; ++off) {
+        const size_t idx = (start + off) % n;
+        ForkDagSlot* cand = pool[idx].get();
+        if (cand && !cand->in_use && cand->ready.load(std::memory_order_acquire)) {
+          cand->in_use = true;
+          cur = (idx + 1) % n;
+          return ScopedForkDagSlot(cand);
+        }
+      }
+    }
+  }
+  if (capturing) return ScopedForkDagSlot{};
+  auto fresh = std::make_unique<ForkDagSlot>();
+  if (!fork_pool::create_slot_resources(fresh.get(), lp != 0u)) return ScopedForkDagSlot{};
+  ForkDagSlot* slot_ptr = fresh.get();
+  {
+    std::lock_guard<std::mutex> lock(fork_pool::map_mu());
+    slot_ptr->in_use = true;
+    fork_pool::pool_map()[key].push_back(std::move(fresh));
+  }
+  return ScopedForkDagSlot(slot_ptr);
 }
 
 bool profile_env_enabled() noexcept {
@@ -5863,7 +5934,7 @@ Tc2Status run_evoformer_fwd(
     };
     std::vector<DbgBlkTiming> dbg_timings;
     const bool dbg_timing_on = fork_debug_enabled() && !stream_capturing(ctx.stream);
-    ForkDagSlot* fork_slot = nullptr;
+    ScopedForkDagSlot fork_slot;
     std::unique_lock<std::mutex> fork_lock;
     const bool want_fork = host_env_default_on("AFM_FORK_DAG", "TC2_TRUNK_FORK_DAG") &&
                            (dims.opm_first != 0u) && (ctx.stream != nullptr);
@@ -5982,6 +6053,8 @@ Tc2Status run_evoformer_fwd(
             opm_u_lookahead_en = true;
           }
           sa_fwd_bytes = tail_cur;
+        } else {
+          fork_slot.reset();
         }
         if (__builtin_expect(fork_debug_enabled(), 0)) {
           std::fprintf(stderr,
@@ -7320,7 +7393,7 @@ Tc2Status run_evoformer_bwd(
 #endif
     (void)sm90_bwd_full_nocublas;
     (void)sm120_bwd_full_nocublas;
-    ForkDagSlot* bwd_fork_slot = nullptr;
+    ScopedForkDagSlot bwd_fork_slot;
     std::unique_lock<std::mutex> bwd_fork_lock;
     if (want_bwd_fork && can_arch_bwd_fork) {
       bwd_fork_slot = acquire_fork_dag_slot(
@@ -7328,7 +7401,7 @@ Tc2Status run_evoformer_bwd(
       if (bwd_fork_slot && bwd_fork_slot->ready.load(std::memory_order_acquire)) {
         bwd_fork_lock = std::unique_lock<std::mutex>(bwd_fork_slot->mu);
       } else {
-        bwd_fork_slot = nullptr;
+        bwd_fork_slot.reset();
       }
     }
     const uint64_t sb_bwd_need = compute_sb_bwd_scratch_bytes(L, S);
@@ -7789,7 +7862,7 @@ Tc2Status run_evoformer_bwd(
       void* dz_mr_ptr = nullptr;
       void* sb_bwd_ptr = nullptr;
       uint64_t sa_bwd_bytes = tape_sub_ctx.scratch_bytes;
-      if (bwd_fork_slot != nullptr && dims.opm_first != 0u &&
+      if (bwd_fork_slot && dims.opm_first != 0u &&
           (sm90 || bt.ta_y_cols == 512u)) {
         const uint64_t ta_bwd_need = compute_sa_bwd_ta_scratch_bytes(
             plan.arch_id, L, bt.ta_s_pad, bt.db_atomic != 0u, use_drop);
@@ -9823,26 +9896,13 @@ TC2_EXPORT Tc2Status tc2_trunk_fork_dag_prealloc(int dev, Tc2StreamHandle stream
   if (dev != orig_dev && cudaSetDevice(dev) != cudaSuccess) return TC2_ERR_CUDA;
   Tc2Status out_st = tc2::trunk::ensure_w4_warmed_once(dev, stream);
   if (out_st == TC2_OK) {
-    if (stream != nullptr) {
 #if TC2_ARCH_ID == 90 || TC2_ARCH_ID == 100
+    if (stream != nullptr) {
       tc2::trunk::ensure_w8_qtail_stream_registered(dev, stream);
+    }
 #endif
-      if (!tc2::trunk::acquire_fork_dag_slot(dev, stream, /*capturing=*/false)) {
-        out_st = TC2_ERR_CUDA;
-      }
-    } else {
-      constexpr size_t kMinStandby = 2;
-      const uint8_t lp = tc2::trunk::aux_low_prio_enabled() ? 1u : 0u;
-      std::lock_guard<std::mutex> lock(tc2::trunk::fork_pool::map_mu());
-      auto& standby = tc2::trunk::fork_pool::standby_map()[std::pair<int, uint8_t>{dev, lp}];
-      while (standby.size() < kMinStandby) {
-        auto pre = std::make_unique<tc2::trunk::ForkDagSlot>();
-        if (!tc2::trunk::fork_pool::create_slot_resources(pre.get(), lp != 0u)) {
-          out_st = TC2_ERR_CUDA;
-          break;
-        }
-        standby.push_back(std::move(pre));
-      }
+    if (!tc2::trunk::fork_pool::prewarm(dev, tc2::trunk::fork_pool::kMinStandby)) {
+      out_st = TC2_ERR_CUDA;
     }
   }
   const cudaError_t rest = (dev != orig_dev) ? cudaSetDevice(orig_dev) : cudaSuccess;

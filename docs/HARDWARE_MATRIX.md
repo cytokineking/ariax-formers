@@ -1,6 +1,6 @@
 # Hardware Capabilities Matrix
 
-> **Package version:** `ariax-formers v0.1.0`  
+> **Package version:** `ariax-formers v1.0.0`  
 > **License:** `LicenseRef-AriaxBio-SAL-1.1`
 
 Use this guide to pick the right machine for your folding, protein design, or protein language model job. Any hardware/model pair that is not natively accelerated **fails open cleanly** to unmodified PyTorch or JAX — your scripts never crash when moving between a laptop, a GPU workstation, and a Cloud TPU.
@@ -11,7 +11,7 @@ Use this guide to pick the right machine for your folding, protein design, or pr
 
 - **Certified:** Measured end-to-end on live hardware for speed, memory, and numerical accuracy.
 - **Preview:** Same compiled native kernels and dispatch path, awaiting dedicated live PyTorch smoke checks.
-- **Planned:** Not yet supported or packaged in `v0.1.0`.
+- **Planned:** Not yet supported or packaged in `v1.0.0`.
 - **Graceful fail-open:** Runs unmodified upstream PyTorch or JAX with zero crashes and exact upstream behavior.
 
 ---
@@ -29,7 +29,7 @@ Use this guide to pick the right machine for your folding, protein design, or pr
 | **Google Cloud TPU** | `v5e`, `v5p`, `v6e` (Pallas Mosaic) | AF2 / ColabDesign / ColabFold / BindCraft2 sublayer `TriMul`, `TriAttn`, `Transition`, `OPM`, `IPA` + chip-aware HBM remat; AF3 48-blk Pairformer, 4-blk MSAModule, 24-blk Diffusion (`v6e-1`) | Unmodified PyTorch | **Certified on `v5e` / `v5p` / `v6e`** *(PyTorch graceful fail-open)* |
 | **CPU / Unsupported Hardware** | `x86_64` / `arm64` CPUs, other GPUs | Unmodified JAX | Unmodified PyTorch | **Graceful fail-open** *(zero crashes)* |
 
-> **Note on Blackwell Datacenter (`sm_100a`):** B200 and GB200 (`tcgen05` / TMEM kernels) are **planned** and are not bundled in `v0.1.0` multi-arch wheels.
+> **Note on Blackwell Datacenter (`sm_100a`):** B200 and GB200 (`tcgen05` / TMEM kernels) are **planned** and are not bundled in `v1.0.0` multi-arch wheels.
 
 ---
 
@@ -60,18 +60,18 @@ Use this guide to pick the right machine for your folding, protein design, or pr
 | **`sm_90a`** (H100, H200) | `BF16 × BF16 → FP32`, IEEE-FP32 IPA/LN | FP8 | Supported | Certified (`0.0` drift EDM/Diff CG) | `libariax_formers_core_sm90a.so.3` |
 | **`sm_80`** (A100) | `BF16 × BF16 → FP32`, IEEE-FP32 IPA/LN | Not used (stays `exact` BF16) | — | Certified (`0.0` drift EDM/Diff CG) | `libariax_formers_core_sm80.so.3` |
 | **`sm_89 / sm_86`** (L40S, RTX 4090, RTX 3090, A6000) | `BF16 × BF16 → FP32`, IEEE-FP32 IPA/LN | FP8 (`sm_89`) / `exact` (`sm_86`) | Supported (`sm_89`) | Preview | `libariax_formers_core_sm89.so.3`, `libariax_formers_core_sm86.so.3` |
-| **`sm_100a`** (B200, GB200) | Planned | Planned | Planned | Planned | **Excluded** from `v0.1.0` wheels |
+| **`sm_100a`** (B200, GB200) | Planned | Planned | Planned | Planned | **Excluded** from `v1.0.0` wheels |
 | **Cloud TPU (`v5e / v5p / v6e`)** | `BF16 → FP32` (`exact` only) | Fail-open to `exact` | Auto HBM remat tiers | XLA compiled | Pure Python (no DSO) |
 | **Apple Silicon (`M1–M5`)** | `BF16 → FP32`, IEEE-FP32 IPA (`exact` only) | Fail-open to `exact` | Unified-memory governor | Metal command buffers | Pure Python + `metaljax` + native MPS `.metallib` |
 | **CPU / Unsupported** | Upstream framework default | Fail-open | Fail-open | — | Fail-open |
 
-*Packaging & distribution (`v0.1.0`):* PyPI ships the universal `py3-none-any` wheel + sdist (`< 10 MiB`), bundling native C++/CUDA/Metal sources for automatic JIT compilation or `ariax-formers prebuild` across `sm_80/86/89/90a/120a` and Apple Silicon MPS. Prebuilt Linux CUDA multi-arch binary wheels can be built via `tools/build_wheel.py` or distributed via GitHub Releases, bundling the five per-architecture CUDA libraries (`libariax_formers_core_sm{80,86,89,90a,120a}.so.3`), a `Py_LIMITED_API` stable ABI3 PyTorch bridge (`libariax_formers_torch_ext_stable_abi3.so` with `0` `libtorch_python.so` or `libpython3.*` dependencies), persistent `mmap` disk slab caching (`AFM_SLAB_CACHE_DIR`), and `ariax-formers serve` resident daemon mode.
+*Packaging & distribution (`v1.0.0`):* PyPI ships the universal `py3-none-any` wheel + sdist (`< 10 MiB`), bundling native C++/CUDA/Metal sources for automatic JIT compilation or `ariax-formers prebuild` across `sm_80/86/89/90a/120a` and Apple Silicon MPS. Prebuilt Linux CUDA multi-arch binary wheels can be built via `tools/build_wheel.py` or distributed via GitHub Releases, bundling the five per-architecture CUDA libraries (`libariax_formers_core_sm{80,86,89,90a,120a}.so.3`), a `Py_LIMITED_API` stable ABI3 PyTorch bridge (`libariax_formers_torch_ext_stable_abi3.so` with `0` `libtorch_python.so` or `libpython3.*` dependencies), persistent `mmap` disk slab caching (`AFM_SLAB_CACHE_DIR`), and `ariax-formers serve` resident daemon mode.
 
 ---
 
 ## 4. Quick Hardware Guidance for Protein Designers
 
-- **Single workstation doing everything (folding + design + PLMs + MPNN):** Pick an **RTX PRO 6000 (96 GB)** or **RTX 5090 (32 GB)** (`sm_120a`) — every PyTorch and JAX feature in `v0.1.0` is live-certified there.
+- **Single workstation doing everything (folding + design + PLMs + MPNN):** Pick an **RTX PRO 6000 (96 GB)** or **RTX 5090 (32 GB)** (`sm_120a`) — every PyTorch and JAX feature in `v1.0.0` is live-certified there.
 - **Datacenter GPU & Cloud TPU clusters:** **H100/H200 (`sm_90a`)** and **A100 (`sm_80`)** are live-certified for **both PyTorch and JAX** (`13.11×` / `11.62×` Pairformer, `8.58×` / `9.90×` Diffusion, `9.64×` / `8.47×` ESMC, `33.2` / `43.4 ms` MPNN), and **Cloud TPU `v5e/v5p/v6e`** is live-certified for JAX (fitting full 48-block AF3 Pairformer up to `L=1024` inside 32 GiB HBM on `v6e-1`).
 - **Interactive prototyping on a Mac:** Any **Apple Silicon `M1–M5`** Mac accelerates JAX AF2/design ops via `metaljax` (requires the FBC Metal kernel ABI and Python `3.12+`; `M5 Max` certified) and supports standalone zero-`metaljax` native PyTorch MPS (`AFM_MPS_EXPERIMENTAL=1`, Python `3.10+`, PyTorch `>= 2.6`) for `MPNN`, `TriMul`, `ESMC`, `Flash-IPA`, and `TriAttn`.
 - **B200 / GB200 (`sm_100a`) nodes:** Run unmodified PyTorch/JAX on `sm_100a` for now — native `sm_100a` support is planned.

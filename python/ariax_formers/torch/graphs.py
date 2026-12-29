@@ -73,6 +73,18 @@ class CapturedGraph:
                     f"Expected {len(self.static_inputs)} inputs for graph replay, got {len(new_inputs)}"
                 )
             for dst, src in zip(self.static_inputs, new_inputs):
+                if tuple(src.shape) != tuple(dst.shape):
+                    raise ValueError(
+                        f"Graph replay input shape mismatch: expected {tuple(dst.shape)}, got {tuple(src.shape)}"
+                    )
+                if src.dtype != dst.dtype:
+                    raise ValueError(
+                        f"Graph replay input dtype mismatch: expected {dst.dtype}, got {src.dtype}"
+                    )
+                if src.device != dst.device:
+                    raise ValueError(
+                        f"Graph replay input device mismatch: expected {dst.device}, got {src.device}"
+                    )
                 dst.copy_(src)
         if self.is_cuda_graph and self._graph is not None:
             self._graph.replay()

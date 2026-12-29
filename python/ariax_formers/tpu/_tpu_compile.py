@@ -68,12 +68,13 @@ def async_post_compile_enabled(env: Mapping[str, str] | None = None) -> bool:
 
 
 def default_tpu_cache_dir(env: Mapping[str, str] | None = None) -> str | None:
-    """Resolve ``~/.cache/ariax_formers/jax_tpu_cache`` without importing JAX."""
-    mapping = os.environ if env is None else env
-    home = str(mapping.get("HOME", "") or "").strip() or os.path.expanduser("~")
-    if not home:
+    """Resolve ``<cache_root>/jax_tpu_cache`` without importing JAX."""
+    from ariax_formers.tpu import _tpu
+
+    root = _tpu._resolve_cache_root(env)
+    if not root:
         return None
-    return os.path.join(home, DEFAULT_TPU_CACHE_SUBPATH)
+    return os.path.join(root, "jax_tpu_cache")
 
 
 def _norm_cache_path(path_obj: Any) -> str | None:

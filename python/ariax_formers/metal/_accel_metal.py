@@ -1313,6 +1313,13 @@ def _haiku_ln_bwd(res, dy):
 # Lazy-registered via _ensure_lazy_ops(): _metal_haiku_layernorm
 
 
+def _haiku_ln_flag(mod, temp_attr: str, std_attr: str) -> bool:
+    """Resolve LayerNorm create_scale/create_offset across AF2 subclasses and stock hk.LayerNorm."""
+    if hasattr(mod, temp_attr):
+        return bool(getattr(mod, temp_attr))
+    return bool(getattr(mod, std_attr, False))
+
+
 def metal_layernorm_forward(ln_module, x):
     """1-dispatch Metal Haiku LayerNorm fwd+bwd (returns None to fall back to stock)."""
     _ensure_lazy_ops()
@@ -1329,8 +1336,10 @@ def metal_layernorm_forward(ln_module, x):
         axis_ok = len(axis) == 1 and (axis[0] == -1 or axis[0] == x.ndim - 1)
     else:
         axis_ok = False
-    param_axis = ln_module.param_axis
-    if isinstance(param_axis, int):
+    param_axis = getattr(ln_module, "param_axis", None)
+    if param_axis is None:
+        param_axis_ok = True
+    elif isinstance(param_axis, int):
         param_axis_ok = param_axis == -1 or param_axis == x.ndim - 1
     elif isinstance(param_axis, (tuple, list)):
         param_axis_ok = len(param_axis) == 0 or (
@@ -1338,11 +1347,13 @@ def metal_layernorm_forward(ln_module, x):
         )
     else:
         param_axis_ok = False
+    create_scale = _haiku_ln_flag(ln_module, "_temp_create_scale", "create_scale")
+    create_offset = _haiku_ln_flag(ln_module, "_temp_create_offset", "create_offset")
     if not (
         axis_ok
         and param_axis_ok
-        and ln_module._temp_create_scale
-        and ln_module._temp_create_offset
+        and create_scale
+        and create_offset
         and x.ndim >= 1
         and x.dtype in (jnp.bfloat16, jnp.float32)
     ):

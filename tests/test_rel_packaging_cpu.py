@@ -15,13 +15,15 @@ import zipfile
 
 import pytest
 
+import ariax_formers as afm
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 import build_wheel  # noqa: E402
 
-EXPECTED_VERSION = "0.1.0"
+EXPECTED_VERSION = afm.__version__
 EXPECTED_METAL_FILES = (
     "metal_core/afm_metal_core.mm",
     "metal_core/afm_metal_kernels.metal",

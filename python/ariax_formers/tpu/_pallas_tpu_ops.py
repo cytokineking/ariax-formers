@@ -213,14 +213,9 @@ def _select_ln_tiles(
 def _tpu_vmem_mib() -> float:
     if not _is_tpu_backend():
         return 128.0
-    try:
-        from ariax_formers.tpu import _accel_tpu
-        ti = _accel_tpu.tpu_info()
-        vmem_b = getattr(ti, "vmem_capacity_bytes", None)
-        if vmem_b and int(vmem_b) > 0:
-            return float(vmem_b) / (1024.0 ** 2)
-    except Exception:
-        pass
+    vmem_b, _cores, _mxu, _chip = _tpu.query_tpu_hw_info(jax_mod=jax)
+    if vmem_b > 0:
+        return float(vmem_b) / (1024.0 ** 2)
     return 64.0
 
 
@@ -770,14 +765,24 @@ def tpu_layernorm_forward(ln_module, x: jax.Array):
     import haiku as hk
 
     c = int(x.shape[-1])
+    create_scale = (
+        bool(ln_module._temp_create_scale)
+        if hasattr(ln_module, "_temp_create_scale")
+        else bool(getattr(ln_module, "create_scale", False))
+    )
+    create_offset = (
+        bool(ln_module._temp_create_offset)
+        if hasattr(ln_module, "_temp_create_offset")
+        else bool(getattr(ln_module, "create_offset", False))
+    )
     scale = (
         hk.get_parameter("scale", (c,), jnp.float32, init=ln_module.scale_init)
-        if bool(getattr(ln_module, "_temp_create_scale", False))
+        if create_scale
         else None
     )
     offset = (
         hk.get_parameter("offset", (c,), jnp.float32, init=ln_module.offset_init)
-        if bool(getattr(ln_module, "_temp_create_offset", False))
+        if create_offset
         else None
     )
     eps = float(getattr(ln_module, "eps", 1e-5))
@@ -807,23 +812,14 @@ def _is_v5p_hw() -> tuple[float, bool]:
     """Return ``(vmem_mib_per_core, is_v5p)`` for fused pair-bias / OPM tile selection."""
     if not _is_tpu_backend():
         return 128.0, False
-    try:
-        from ariax_formers.tpu import _accel_tpu
-        from ariax_formers.tpu._pallas_tpu import _is_v5p_chip
+    from ariax_formers.tpu._pallas_tpu import _is_v5p_chip
 
-        ti = _accel_tpu.tpu_info()
-        if ti is not None:
-            cv = getattr(ti, "chip_version", None)
-            chip_label = getattr(cv, "value", str(cv)) if cv is not None else ""
-            is_v5p = _is_v5p_chip(chip_label) or bool(getattr(ti, "is_megacore", False))
-            vmem_b = getattr(ti, "vmem_capacity_bytes", None)
-            vmem_mib = float(vmem_b) / (1024.0 ** 2) if (vmem_b and int(vmem_b) > 0) else (64.0 if is_v5p else 128.0)
-            if is_v5p:
-                vmem_mib = min(vmem_mib, 64.0)
-            return vmem_mib, is_v5p
-    except Exception:
-        pass
-    return 64.0, False
+    vmem_b, cores, _mxu, chip_label = _tpu.query_tpu_hw_info(jax_mod=jax)
+    is_v5p = _is_v5p_chip(chip_label) or cores >= 2
+    vmem_mib = float(vmem_b) / (1024.0 ** 2) if vmem_b > 0 else (64.0 if is_v5p else 128.0)
+    if is_v5p:
+        vmem_mib = min(vmem_mib, 64.0)
+    return vmem_mib, is_v5p
 
 
 def _ln_proj_bias_h_pad(h: int) -> int:

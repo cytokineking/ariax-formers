@@ -45,6 +45,117 @@ def _metaljax_version() -> str | None:
         return None
 
 
+def _macho_exported_symbols(path: str, targets: tuple[bytes, ...]) -> set[bytes]:
+    """Return subset of *targets* exported by a Mach-O 64-bit dylib without dlopen/JAX.
+
+    Parses only load commands, ``LC_SYMTAB`` string table, and (when a target
+    name appears in the string table) ``nlist_64`` entries. Returns an empty set
+    for non-Mach-O files or unreadable paths.
+    """
+    import struct
+
+    if not targets or not path or not os.path.isfile(path):
+        return set()
+    needles = {t: (b"_" + t) for t in targets}
+    try:
+        with open(path, "rb") as fh:
+            hdr4 = fh.read(4)
+            if len(hdr4) < 4:
+                return set()
+            magic_le = struct.unpack("<I", hdr4)[0]
+            magic_be = struct.unpack(">I", hdr4)[0]
+            slice_off = 0
+            if magic_le == 0xFEEDFACF:
+                slice_off = 0
+            elif magic_be == 0xCAFEBABE:
+                nfat_raw = fh.read(4)
+                if len(nfat_raw) < 4:
+                    return set()
+                nfat = struct.unpack(">I", nfat_raw)[0]
+                chosen = None
+                for _ in range(min(nfat, 16)):
+                    arch_raw = fh.read(20)
+                    if len(arch_raw) < 20:
+                        return set()
+                    cputype, _cpusub, offset, _size, _align = struct.unpack(">IIIII", arch_raw)
+                    if cputype == 0x0100000C:  # CPU_TYPE_ARM64
+                        chosen = offset
+                        break
+                    if chosen is None:
+                        chosen = offset
+                if chosen is None:
+                    return set()
+                slice_off = chosen
+                fh.seek(slice_off)
+                sub_magic = fh.read(4)
+                if len(sub_magic) < 4 or struct.unpack("<I", sub_magic)[0] != 0xFEEDFACF:
+                    return set()
+            else:
+                return set()
+
+            rest = fh.read(28)
+            if len(rest) < 28:
+                return set()
+            _cputype, _cpusub, _filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack("<IIIIIII", rest)
+            cmds = fh.read(sizeofcmds)
+            if len(cmds) < sizeofcmds:
+                return set()
+
+            sym_info = None
+            pos = 0
+            for _ in range(ncmds):
+                if pos + 8 > len(cmds):
+                    break
+                cmd, cmdsize = struct.unpack_from("<II", cmds, pos)
+                if cmdsize < 8 or pos + cmdsize > len(cmds):
+                    break
+                if cmd == 0x2 and cmdsize >= 24:  # LC_SYMTAB
+                    sym_info = struct.unpack_from("<IIII", cmds, pos + 8)
+                    break
+                pos += cmdsize
+            if sym_info is None:
+                return set()
+
+            symoff, nsyms, stroff, strsize = sym_info
+            if strsize <= 0 or nsyms <= 0:
+                return set()
+            fh.seek(slice_off + stroff)
+            strtab = fh.read(strsize)
+            if len(strtab) < strsize:
+                return set()
+
+            # Map exact strtab offsets matching null-terminated exported symbol names.
+            strx_to_target: dict[int, bytes] = {}
+            for orig, sym in needles.items():
+                pat = b"\x00" + sym + b"\x00"
+                start = 0
+                while True:
+                    idx = strtab.find(pat, start)
+                    if idx < 0:
+                        break
+                    strx_to_target[idx + 1] = orig
+                    start = idx + 1
+                if strtab.startswith(sym + b"\x00"):
+                    strx_to_target[0] = orig
+            if not strx_to_target:
+                return set()
+
+            fh.seek(slice_off + symoff)
+            symtab = fh.read(nsyms * 16)
+            if len(symtab) < nsyms * 16:
+                return set()
+            found: set[bytes] = set()
+            for strx, n_type, _n_sect, _n_desc, _n_val in struct.iter_unpack("<IBBHQ", symtab):
+                target = strx_to_target.get(strx)
+                if target is not None and (n_type & 0xE1) == 0x01 and (n_type & 0x0E) != 0:
+                    found.add(target)
+                    if len(found) == len(needles):
+                        break
+            return found
+    except (OSError, struct.error, ValueError):
+        return set()
+
+
 def _probe_caps_pair(*, probe_device: bool = False) -> tuple[int, int, bool, bool]:
     """Return ``(caps_v1, caps_v2, has_abi_v1, has_abi_v2)`` without initializing JAX unless requested."""
     ident = mem_policy.metal_plugin_identity()
@@ -95,6 +206,19 @@ def _probe_caps_pair(*, probe_device: bool = False) -> tuple[int, int, bool, boo
             except OSError:
                 has_abi_v1 = False
         return caps_v1, caps_v2, has_abi_v1, caps_v2 != caps_v1
+
+    dylib_path = ident.get("dylib_path")
+    if dylib_path and os.path.isfile(str(dylib_path)):
+        syms = _macho_exported_symbols(
+            str(dylib_path),
+            (b"metaljax_fbc_kernels_abi", b"metaljax_fbc_kernels_abi_v2"),
+        )
+        return (
+            0,
+            0,
+            b"metaljax_fbc_kernels_abi" in syms,
+            b"metaljax_fbc_kernels_abi_v2" in syms,
+        )
 
     return 0, 0, False, False
 
@@ -494,6 +618,7 @@ def _install_hint(
     plugin_installed: bool,
     has_abi_v1: bool,
     plugin_loaded: bool,
+    plugin_on_disk: bool = False,
     disabled: bool,
     afm_backend: str,
     precision_supported: bool,
@@ -515,10 +640,12 @@ def _install_hint(
             "Install 'metaljax' (pip install 'ariax-formers[metal]') into this Python "
             "environment, then re-run 'ariax-formers doctor'."
         )
-    if plugin_loaded and not has_abi_v1:
+    if (plugin_loaded or plugin_on_disk) and not has_abi_v1:
         return (
-            "Installed 'metaljax' plugin does not export 'metaljax_fbc_kernels_abi'. "
-            "Upgrade 'metaljax' (pip install -U 'ariax-formers[metal]')."
+            "Installed 'metaljax' from public PyPI does not include Ariax's "
+            "'metaljax_fbc_kernels_abi'. Baseline JAX still runs on Metal; native "
+            "Ariax JAX kernels require an FBC-enabled 'metaljax' wheel. PyTorch users "
+            "can opt into standalone native Metal MPS via AFM_MPS_EXPERIMENTAL=1."
         )
     return None
 
@@ -569,7 +696,9 @@ class MetalAf2Backend:
             except Exception:
                 return False
         ident = mem_policy.metal_plugin_identity()
-        if ident.get("loaded") and ident.get("dylib_path") and os.path.isfile(str(ident["dylib_path"])):
+        plugin_dylib = ident.get("dylib_path")
+        plugin_on_disk = bool(plugin_dylib and os.path.isfile(str(plugin_dylib)))
+        if ident.get("loaded") or plugin_on_disk:
             _, _, has_abi_v1, _ = _probe_caps_pair(probe_device=False)
             if not has_abi_v1:
                 return False
@@ -593,11 +722,16 @@ class MetalAf2Backend:
         if jax_choice and jax_choice != "metal":
             return False, f"jax_backend_{jax_choice}"
         ident = mem_policy.metal_plugin_identity()
-        if ident.get("loaded") or probe_device or sys.modules.get("jax") is not None:
+        plugin_dylib = ident.get("dylib_path")
+        plugin_on_disk = bool(plugin_dylib and os.path.isfile(str(plugin_dylib)))
+        if ident.get("loaded") or plugin_on_disk or probe_device or sys.modules.get("jax") is not None:
             if not self.is_available(probe_device=probe_device):
+                _, _, has_abi_v1, _ = _probe_caps_pair(probe_device=probe_device)
+                if (ident.get("loaded") or plugin_on_disk) and not has_abi_v1:
+                    return False, "missing_metaljax_fbc_kernels_abi"
                 return False, "no_metal_device"
             _, _, has_abi_v1, _ = _probe_caps_pair(probe_device=probe_device)
-            if (ident.get("loaded") or ident.get("dylib_path")) and not has_abi_v1:
+            if (ident.get("loaded") or plugin_on_disk) and not has_abi_v1:
                 return False, "missing_metaljax_fbc_kernels_abi"
         return True, "ok"
 
@@ -615,13 +749,17 @@ class MetalAf2Backend:
         decoded = _decode_caps(caps_v1, caps_v2)
 
         plugin_loaded = bool(ident.get("loaded"))
-        abi_ok = (has_abi_v1 if (plugin_loaded or (probe_device and available)) else True)
+        plugin_dylib = ident.get("dylib_path")
+        plugin_on_disk = bool(plugin_dylib and os.path.isfile(str(plugin_dylib)))
+        abi_checked = plugin_loaded or plugin_on_disk or (probe_device and available)
+        abi_ok = has_abi_v1 if abi_checked else True
         eligible = bool(available and prec_ok and abi_ok)
-        missing_extras: list[str] = (
-            []
-            if (plugin_installed and (not plugin_loaded or has_abi_v1))
-            else ["metaljax", "ariax-formers[metal]"]
-        )
+        if plugin_installed and abi_ok:
+            missing_extras: list[str] = []
+        elif plugin_installed and not abi_ok:
+            missing_extras = ["metaljax"]
+        else:
+            missing_extras = ["metaljax", "ariax-formers[metal]"]
 
         if disabled:
             reason = "disabled_by_env"
@@ -633,7 +771,7 @@ class MetalAf2Backend:
             reason = "not_apple_silicon"
         elif not plugin_installed:
             reason = "metaljax_not_installed"
-        elif plugin_loaded and not has_abi_v1:
+        elif (plugin_loaded or plugin_on_disk) and not has_abi_v1:
             reason = "missing_metaljax_fbc_kernels_abi"
         elif not available:
             reason = "no_metal_device"
@@ -721,6 +859,7 @@ class MetalAf2Backend:
                 plugin_installed=plugin_installed,
                 has_abi_v1=has_abi_v1,
                 plugin_loaded=plugin_loaded,
+                plugin_on_disk=plugin_on_disk,
                 disabled=disabled,
                 afm_backend=afm_backend,
                 precision_supported=prec_ok,

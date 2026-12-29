@@ -15,7 +15,7 @@
 #include "pairformer_mxfp8_sm120a.cuh"
 #include "core/afm_env.hpp"
 
-#if (defined(TC2_HAS_CUDA) && (TC2_HAS_CUDA != 0)) || defined(__CUDACC__)
+#if ((defined(TC2_HAS_CUDA) && (TC2_HAS_CUDA != 0)) || defined(__CUDACC__)) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
 #include "kernels/common/pair_swiglu.cuh"
 #endif
 
@@ -91,7 +91,7 @@ inline bool validate_norm(uint8_t kind, uint8_t has_scale, uint8_t has_offset, f
   return std::isfinite(eps) && eps > 0.0f;
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
 // Capture-safe cached env selector for Diffusion MXFP8 FFW down-projection:
 //   0 = W8 custom (bn32 / <32> / <64>)
 //   1 = W9 optimized BM=128xBN=128xBK=64 8-warp fused MXFP8 (default/auto)
@@ -189,7 +189,7 @@ int32_t launch_mxfp8_trimul_k1_producer(
       byte_ranges_overlap(p.z_in, z_bytes, p.out_sb_u8, s_bytes)) {
     return AFM_PF_ERR_INVALID_ARG;
   }
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
   // Launch Lp32/32 blocks along Y so tail [L .. np32) is zero-padded in-kernel.
   const dim3 grid(p.L, p.Lp64 >> 5, 1u);
   cudaStream_t stream = static_cast<cudaStream_t>(stream_v);
@@ -262,7 +262,7 @@ int32_t launch_mxfp8_trimul_contraction(
       byte_ranges_overlap(p.out_bf16, out_bytes, p.s_b_u8, s_bytes)) {
     return AFM_PF_ERR_INVALID_ARG;
   }
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
   const dim3 grid((p.L + 127u) >> 7, (p.L + 127u) >> 7, static_cast<unsigned>(c_mid));
   cudaStream_t stream = static_cast<cudaStream_t>(stream_v);
   // Note: pf_mxfp8_trimul_contraction_kernel<C_MID> uses C_MID solely for static_assert
@@ -302,7 +302,7 @@ int32_t launch_mxfp8_pair_swiglu(
       !ptr_aligned(p.w_b_q, 16u) || !ptr_aligned(p.w_out_q, 16u)) {
     return AFM_PF_ERR_INVALID_ARG;
   }
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
   cudaStream_t stream = static_cast<cudaStream_t>(stream_v);
   #define LAUNCH_MX_SW(CZ) do { \
     constexpr uint32_t kBM = static_cast<uint32_t>(MxFp8SwiGluSmemBytes<CZ>::kBM); \
@@ -361,7 +361,7 @@ int32_t launch_mxfp8_diff_ffw_swiglu(
       !ptr_aligned(p.b_c, 4u) || !ptr_aligned(p.og, 4u)) {
     return AFM_PF_ERR_INVALID_ARG;
   }
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
   cudaStream_t stream = static_cast<cudaStream_t>(stream_v);
   #define LAUNCH_DIFF_FFW(CS) do { \
     constexpr uint32_t kBM = static_cast<uint32_t>(MxFp8DiffFfwSmemBytes<CS>::kBM); \
@@ -452,7 +452,7 @@ int32_t launch_mxfp8_diff_ffw_swiglu_ws(
     }
     return AFM_PF_ERR_OOM;
   }
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
   const uint64_t per_tok_approx = cs_u + (cs_u >> 5) + h_u + (h_u >> 5);
   cudaStream_t stream = static_cast<cudaStream_t>(stream_v);
   uint32_t T_max = static_cast<uint32_t>(std::min<uint64_t>(p.num_tokens, 32768ULL));
@@ -721,7 +721,7 @@ int32_t launch_t2_gate_write_inplace_e4m3(
   if (byte_ranges_overlap(src_bf16, num_elems * 2ULL, t2_buf, t2_bytes)) {
     return AFM_PF_ERR_INVALID_ARG;
   }
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
   const uint64_t num_blk32 = num_elems >> 5;
   const unsigned grid = static_cast<unsigned>((num_blk32 + 63ULL) >> 6);
   pf_t2_gate_write_inplace_e4m3_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream_v)>>>(
@@ -758,7 +758,7 @@ int32_t launch_t2_gate_read_inplace_e4m3_to_bf16(
   if (byte_ranges_overlap(t2_buf, t2_bytes, dst_bf16, num_elems * 2ULL)) {
     return AFM_PF_ERR_INVALID_ARG;
   }
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
   const uint64_t num_blk32 = num_elems >> 5;
   const unsigned grid = static_cast<unsigned>((num_blk32 + 255ULL) >> 8);
   pf_t2_gate_read_inplace_e4m3_to_bf16_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream_v)>>>(
@@ -787,7 +787,7 @@ int32_t launch_fp8_f16_trimul_contraction(
   if (!p.a_q || !p.b_q || !p.s_a_row || !p.s_b_row || !p.out_bf16) return AFM_PF_ERR_INVALID_ARG;
   if (!ptr_aligned(p.a_q, 16u) || !ptr_aligned(p.b_q, 16u) ||
       !ptr_aligned(p.s_a_row, 4u) || !ptr_aligned(p.s_b_row, 4u)) return AFM_PF_ERR_INVALID_ARG;
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
   const dim3 grid((p.L + 63u) >> 6, (p.L + 63u) >> 6, static_cast<unsigned>(c_mid));
   constexpr size_t kSmem = static_cast<size_t>(Fp8F16TriMulCtrSmemBytes::kTotal);
   cudaStream_t stream = static_cast<cudaStream_t>(stream_v);
@@ -825,7 +825,7 @@ int32_t launch_fp8_f16_pair_swiglu(
       !ptr_aligned(p.w_b_q, 16u) || !ptr_aligned(p.w_out_q, 16u)) {
     return AFM_PF_ERR_INVALID_ARG;
   }
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
   cudaStream_t stream = static_cast<cudaStream_t>(stream_v);
   #define LAUNCH_F16_SW(CZ) do { \
     constexpr uint32_t kBM = static_cast<uint32_t>(Fp8F16SwiGluSmemBytes<CZ>::kBM); \
@@ -873,7 +873,7 @@ int32_t launch_pack_bf16_to_mxfp8_hbm(
     return AFM_PF_ERR_INVALID_ARG;
   }
   if (!ptr_aligned(src_bf16, 16u) || !ptr_aligned(dst_e4m3, 8u)) return AFM_PF_ERR_INVALID_ARG;
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
   const uint64_t num_blk32 = num_elems >> 5;
   const unsigned grid = static_cast<unsigned>((num_blk32 + 63ULL) >> 6);
   pf_pack_bf16_to_mxfp8_hbm_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream_v)>>>(
@@ -902,7 +902,7 @@ int32_t launch_unpack_mxfp8_hbm_to_bf16(
     return AFM_PF_ERR_INVALID_ARG;
   }
   if (!ptr_aligned(src_e4m3, 16u) || !ptr_aligned(dst_bf16, 16u)) return AFM_PF_ERR_INVALID_ARG;
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && (!defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 89))
   const uint64_t num_blk32 = num_elems >> 5;
   const unsigned grid = static_cast<unsigned>((num_blk32 + 255ULL) >> 8);
   pf_unpack_mxfp8_hbm_to_bf16_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream_v)>>>(

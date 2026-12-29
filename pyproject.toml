@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ariax-formers"
-version = "0.1.0"
+version = "1.0.0"
 description = "Standalone, multi-architecture native engine for biomolecular folding, protein design, and protein language models across CUDA, Cloud TPU, and Apple Metal."
 dynamic = ["readme"]
 requires-python = ">=3.10"
@@ -47,6 +47,10 @@ jax-cuda = [
     "jax[cuda12]>=0.5.0; sys_platform == 'linux'",
     "dm-haiku>=0.0.12; sys_platform == 'linux'",
 ]
+jax-cuda13 = [
+    "jax[cuda13]>=0.5.0; sys_platform == 'linux'",
+    "dm-haiku>=0.0.12; sys_platform == 'linux'",
+]
 # Native PyTorch MPS needs zero metaljax dependency and works on Python 3.10+.
 # JAX Metal requires Python 3.12+ and an ABI-compatible metaljax wheel.
 metal = [
@@ -54,7 +58,7 @@ metal = [
     "metaljax>=0.1.0; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12'",
 ]
 tpu = [
-    "jax[tpu]>=0.5.0; sys_platform == 'linux'",
+    "jax[tpu]>=0.8.0; sys_platform == 'linux'",
 ]
 jax = [
     "jax>=0.5.0",
