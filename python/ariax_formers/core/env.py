@@ -1,0 +1,325 @@
+# Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+"""Centralized environment-variable configuration for ``ariax-formers``.
+
+Canonical prefix is ``AFM_*``; legacy ``TC2_TRUNK_*`` / ``BC2_CUDA_*`` aliases
+are honored as fallbacks when the canonical ``AFM_*`` variable is unset so
+existing scripts and benchmarks keep working.
+"""
+from __future__ import annotations
+
+import os
+import sys
+from typing import Sequence
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
+
+# Non-mechanical CUDA env aliases shared by planner, workers, and runtime identity.
+_CUDA_NAMES: dict[str, str] = {
+    "BC2_CUDA_FOLDJET_CMDBUF": "AFM_CMDBUF",
+    "BC2_CUDA_FOLDJET_NVCC_JOBS": "AFM_NVCC_JOBS",
+    "BC2_CUDA_NATIVE_TRUNK_TAPE_TIER": "AFM_TAPE_TIER",
+    "BC2_CUDA_NATIVE_EXTRA_TAPE_TIER": "AFM_EXTRA_TAPE_TIER",
+    "BC2_CUDA_NATIVE_SM_TF32": "AFM_SM_TF32",
+}
+
+
+def get_env_raw(
+    primary: str,
+    aliases: Sequence[str] = (),
+    default: str | None = None,
+) -> str | None:
+    """Return the first set non-empty RAW env value without stripping whitespace."""
+    for name in (primary, *aliases):
+        val = os.environ.get(name)
+        if val is not None and val != "":
+            return val
+    return default
+
+
+def canonical_name(name: str) -> str:
+    """Return the canonical ``AFM_*`` spelling for an engine env control."""
+    if name in _CUDA_NAMES:
+        return _CUDA_NAMES[name]
+    for prefix in ("TC2_TRUNK_", "TC2_CUDA_", "BC2_CUDA_", "TC2_", "BC2_"):
+        if name.startswith(prefix):
+            return "AFM_" + name[len(prefix):]
+    if name.startswith("METALJAX_"):
+        return "AFM_METAL_" + name[len("METALJAX_"):]
+    return name
+
+
+def kernel_env_raw(legacy: str) -> str | None:
+    """Match native ``afm_getenv`` precedence on raw kernel and planner flags."""
+    return get_env_raw(canonical_name(legacy), (legacy,))
+
+
+def package_uses_explicit_api(package_name: str | None) -> bool:
+    """Return True if an already-loaded package root declares ``__ariax_formers_explicit_api__``."""
+    if not package_name:
+        return False
+    root_name = str(package_name).split(".", 1)[0]
+    root = sys.modules.get(root_name)
+    if root is None:
+        return False
+    return bool(getattr(root, "__ariax_formers_explicit_api__", False))
+
+
+def get_env_str(
+    primary: str,
+    aliases: Sequence[str] = (),
+    default: str | None = None,
+) -> str | None:
+    """Return the first non-empty stripped env value across *primary* then *aliases*."""
+    if primary == "BC2_FAST_KERNELS":
+        primary, aliases = "AFM_FAST_KERNELS", ("TC2_FAST_KERNELS", primary, *aliases)
+    elif primary.startswith("BC2_METAL_"):
+        primary, aliases = canonical_name(primary), (primary, *aliases)
+    for name in (primary, *aliases):
+        val = os.environ.get(name)
+        if val is not None and val.strip() != "":
+            return val.strip()
+    return default
+
+
+def get_env_bool(
+    primary: str,
+    aliases: Sequence[str] = (),
+    default: bool = False,
+) -> bool:
+    """Parse a boolean env flag with fallback aliases."""
+    raw = get_env_str(primary, aliases=aliases, default=None)
+    if raw is None:
+        return default
+    low = raw.lower()
+    if low in _TRUTHY:
+        return True
+    if low in _FALSY:
+        return False
+    return default
+
+
+def get_env_int(
+    primary: str,
+    aliases: Sequence[str] = (),
+    default: int = 0,
+) -> int:
+    """Parse an integer env flag with fallback aliases."""
+    raw = get_env_str(primary, aliases=aliases, default=None)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def is_disabled() -> bool:
+    """Global kill switch: ``AFM_DISABLE=1`` disables all native acceleration."""
+    return get_env_bool("AFM_DISABLE", default=False)
+
+
+def native_trunk_enabled() -> bool:
+    """Master enable switch for the native CUDA trunk (default: enabled)."""
+    if is_disabled():
+        return False
+    return get_env_bool(
+        "AFM_NATIVE_TRUNK",
+        aliases=("BC2_CUDA_NATIVE_TRUNK",),
+        default=True,
+    )
+
+
+def fp8_opt_in_enabled() -> bool:
+    """Strict opt-in for FP8/MXFP8 paths (requires exact raw ``'1'``; default OFF)."""
+    raw = get_env_raw("AFM_FP8", aliases=("BC2_CUDA_FP8",), default="0")
+    return raw == "1"
+
+
+def sm_tf32_opt_in_enabled() -> bool:
+    """Strict opt-in for TF32 in StructureModule/IPA (exact raw ``'1'``; default OFF)."""
+    raw = get_env_raw("AFM_SM_TF32", aliases=("BC2_CUDA_NATIVE_SM_TF32",), default="0")
+    return raw == "1"
+
+
+def cmdbuf_enabled() -> bool:
+    """CUDA Graph / XLA command-buffer compatible FFI aliases (default ON)."""
+    return get_env_bool(
+        "AFM_CMDBUF",
+        aliases=("BC2_CUDA_FOLDJET_CMDBUF",),
+        default=True,
+    )
+
+
+def hoist_inference_tensors_enabled() -> bool:
+    """Allow ``PairBiasHoistCache`` to cache versionless inference-mode conditioning tensors.
+
+    Default ``True`` to preserve rollout hoisting hits under ``torch.inference_mode()``,
+    assuming read-only diffusion conditioning tensors are immutable within a rollout.
+    Set ``AFM_HOIST_INFERENCE_TENSORS=0`` to disable inference-tensor hoist caching.
+    """
+    return get_env_bool("AFM_HOIST_INFERENCE_TENSORS", default=True)
+
+
+def verify_enabled() -> bool:
+    """Return True when ``AFM_VERIFY=1`` enables runtime output-structure checks."""
+    return get_env_bool("AFM_VERIFY", default=False)
+
+
+def force_override_enabled() -> bool:
+    """Return True when ``AFM_FORCE_OVERRIDE=1`` overrides host-native yield checks."""
+    return get_env_bool("AFM_FORCE_OVERRIDE", default=False)
+
+
+def strict_audit_enabled() -> bool:
+    """Return True when ``AFM_STRICT_AUDIT=1`` enforces the no-silent-decline invariant."""
+    return get_env_bool("AFM_STRICT_AUDIT", default=False)
+
+
+def no_banner_enabled() -> bool:
+    """Return True when ``AFM_NO_BANNER=1`` suppresses only the ASCII startup banner."""
+    return get_env_bool("AFM_NO_BANNER", default=False)
+
+
+def verbose_summary_enabled() -> bool:
+    """Return True when ``AFM_VERBOSE=1`` requests the dispatch summary (independent of ``AFM_NO_BANNER``)."""
+    if is_disabled():
+        return False
+    return get_env_bool("AFM_VERBOSE", default=False)
+
+
+def nvcc_jobs() -> int:
+    """Parallel host/device build workers (default: 4, min: 1)."""
+    return max(
+        1,
+        get_env_int("AFM_NVCC_JOBS", aliases=("BC2_CUDA_FOLDJET_NVCC_JOBS",), default=4),
+    )
+
+
+def cache_root() -> str:
+    """Content-addressed native build cache root."""
+    override = get_env_str("AFM_CACHE_DIR", default=None)
+    if override:
+        return os.path.expanduser(override)
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = os.path.expanduser(xdg) if xdg else os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "ariax_formers")
+
+
+# ---------------------------------------------------------------------------
+# Wave 16 typed feature & policy getters (exact BF16 defaults preserved)
+# ---------------------------------------------------------------------------
+
+
+def wide_bwd_tc_mode() -> str:
+    """Return ``AFM_WIDE_BWD_TC`` normalized to ``'auto' | 'on' | 'off'`` (default ``'auto'``)."""
+    raw = (get_env_str("AFM_WIDE_BWD_TC", default="auto") or "auto").lower()
+    if raw in _FALSY:
+        return "off"
+    if raw in _TRUTHY:
+        return "on"
+    if raw in ("auto", "on", "off"):
+        return raw
+    return "auto"
+
+
+def pf_segment_blocks() -> int:
+    """Return ``AFM_PF_SEGMENT_BLOCKS`` checkpoint replay segment length (default ``0``)."""
+    return max(0, get_env_int("AFM_PF_SEGMENT_BLOCKS", default=0))
+
+
+def grad_modules() -> frozenset[str]:
+    """Return lowercase module names enabled in ``AFM_GRAD_MODULES`` (default empty)."""
+    raw = get_env_str("AFM_GRAD_MODULES", default="") or ""
+    if not raw:
+        return frozenset()
+    return frozenset(tok.strip().lower() for tok in raw.split(",") if tok.strip())
+
+
+def grad_module_enabled(name: str) -> bool:
+    """Return True iff *name* (or ``'all'``) is enabled in ``AFM_GRAD_MODULES``."""
+    if is_disabled():
+        return False
+    mods = grad_modules()
+    if not mods:
+        return False
+    low = str(name or "").strip().lower()
+    return ("all" in mods) or (low in mods)
+
+
+def rollout_steps() -> str:
+    """Return ``AFM_ROLLOUT_STEPS`` normalized to ``'1' | '4' | '8' | 'while'`` (default ``'1'``)."""
+    raw = (get_env_str("AFM_ROLLOUT_STEPS", default="1") or "1").lower()
+    if raw in ("1", "4", "8", "while"):
+        return raw
+    return "1"
+
+
+def diff_tile_cache_enabled() -> bool:
+    """Return ``AFM_DIFF_TILE_CACHE`` toggle (default ``True``)."""
+    return get_env_bool("AFM_DIFF_TILE_CACHE", default=True)
+
+
+def hopper_wide_mode() -> str:
+    """Return ``AFM_HOPPER_WIDE`` normalized to ``'off' | 'auto' | 'on' | 'profile'`` (default ``'off'``)."""
+    raw = (get_env_str("AFM_HOPPER_WIDE", default="off") or "off").lower()
+    if raw in ("off", "0", "false", "no"):
+        return "off"
+    if raw == "profile":
+        return "profile"
+    if raw in ("on", "1", "true", "yes"):
+        return "on"
+    if raw == "auto":
+        return "auto"
+    return "off"
+
+
+def w8_scope() -> str:
+    """Return explicit ``AFM_W8`` opt-in scope (default ``''`` = disabled)."""
+    return (get_env_str("AFM_W8", default="") or "").lower()
+
+
+def w8_format() -> str:
+    """Return ``AFM_W8_FORMAT`` weight format name (default ``'e4m3_g32'``)."""
+    return (get_env_str("AFM_W8_FORMAT", default="e4m3_g32") or "e4m3_g32").lower()
+
+
+def esmc_residency_mode() -> str:
+    """Return ``AFM_ESMC_RESIDENCY`` policy (``'auto' | 'resident' | 'staged'``)."""
+    raw = (get_env_str("AFM_ESMC_RESIDENCY", default="auto") or "auto").lower()
+    if raw in ("auto", "resident", "staged"):
+        return raw
+    return "auto"
+
+
+def tpu_msa_fwd_mode() -> str:
+    """Return ``AFM_TPU_MSA_FWD`` normalized to ``'auto' | 'xla' | 'pallas' | 'stream'``."""
+    raw = (get_env_str("AFM_TPU_MSA_FWD", default="auto") or "auto").lower()
+    if raw in ("auto", "xla", "pallas", "stream"):
+        return raw
+    return "auto"
+
+
+def tpu_trimul_s2_mxu256_mode() -> str:
+    """Return ``AFM_TPU_TRIMUL_S2_MXU256`` normalized mode (default ``'auto'``)."""
+    raw = (get_env_str("AFM_TPU_TRIMUL_S2_MXU256", default="auto") or "auto").lower()
+    if raw in _FALSY:
+        return "off"
+    if raw in _TRUTHY:
+        return "on"
+    return raw
+
+
+def tpu_torch_xla_enabled() -> bool:
+    """Return ``AFM_TPU_TORCH_XLA`` toggle (default ``True`` when not disabled)."""
+    if is_disabled():
+        return False
+    return get_env_bool("AFM_TPU_TORCH_XLA", default=True)
+
+
+def mps_experimental_enabled() -> bool:
+    """Return ``AFM_MPS_EXPERIMENTAL`` opt-in toggle (default ``False``)."""
+    if is_disabled():
+        return False
+    return get_env_bool("AFM_MPS_EXPERIMENTAL", default=False)

@@ -1,0 +1,59 @@
+# Python / packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+wheelhouse/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Native build artifacts & caches
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.ptx
+*.cubin
+*.fatbin
+*.lock
+*.err
+*.raw
+*.ref
+*.whl
+*.tar.gz
+*.ckpt
+*.npz
+*.pt
+*.pth
+compile_commands.json
+.clangd/
+
+# Credentials & local secrets
+.env
+.env.*
+*.pem
+*.key
+known_hosts
+
+# Benchmark & temporary run outputs (never commit live GPU logs/results)
+results/
+.worktrees/
+.cache/
+*.log
+*.tmp
+
+# OS / editors / agent scratch
+.DS_Store
+.vscode/
+.idea/
+.gemini/
+.claude/
+.cursor/
+*.swp

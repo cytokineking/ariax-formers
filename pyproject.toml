@@ -1,0 +1,126 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ariax-formers"
+version = "0.1.0"
+description = "Standalone, multi-architecture native engine for biomolecular folding, protein design, and protein language models across CUDA, Cloud TPU, and Apple Metal."
+dynamic = ["readme"]
+requires-python = ">=3.10"
+license = "LicenseRef-AriaxBio-SAL-1.1"
+license-files = ["LICENSE", "AGENTS.md", "LICENSES/*"]
+authors = [
+    { name = "Ariax Bio, LLC", email = "engineering@ariax.bio" },
+]
+keywords = [
+    "cuda",
+    "alphafold",
+    "evoformer",
+    "pairformer",
+    "protein-design",
+    "jax",
+    "pytorch",
+    "structural-biology",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+# Framework-neutral extra: never pulls jax[cuda12] into PyTorch-only environments.
+# Use [jax-cuda] when installing JAX with CUDA 12 on Linux, or [torch] for PyTorch.
+cuda = []
+jax-cuda = [
+    "jax[cuda12]>=0.5.0; sys_platform == 'linux'",
+    "dm-haiku>=0.0.12; sys_platform == 'linux'",
+]
+# Native PyTorch MPS needs zero metaljax dependency and works on Python 3.10+.
+# JAX Metal requires Python 3.12+ and an ABI-compatible metaljax wheel.
+metal = [
+    "jax>=0.5.0; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12'",
+    "metaljax>=0.1.0; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12'",
+]
+tpu = [
+    "jax[tpu]>=0.5.0; sys_platform == 'linux'",
+]
+jax = [
+    "jax>=0.5.0",
+    "jaxlib>=0.5.0",
+]
+torch = [
+    "torch>=2.6",
+]
+all = [
+    "ariax-formers[jax,torch]",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "dm-haiku>=0.0.12",
+]
+
+[project.urls]
+Homepage = "https://github.com/cytokineking/ariax-formers"
+Repository = "https://github.com/cytokineking/ariax-formers"
+Documentation = "https://github.com/cytokineking/ariax-formers#readme"
+Issues = "https://github.com/cytokineking/ariax-formers/issues"
+
+[project.scripts]
+ariax-accel = "ariax_formers.cli:accel_main"
+ariax-formers = "ariax_formers.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["ariax_formers*"]
+
+[tool.setuptools.package-data]
+ariax_formers = [
+    "_hook/*.py",
+    "_csrc/**/*.c",
+    "_csrc/**/*.cc",
+    "_csrc/**/*.cpp",
+    "_csrc/**/*.cu",
+    "_csrc/**/*.cuh",
+    "_csrc/**/*.h",
+    "_csrc/**/*.hpp",
+    "_csrc/**/*.inc",
+    "_csrc/**/*.metal",
+    "_csrc/**/*.mm",
+    "_csrc/**/*.ver",
+    "_csrc/**/*.txt",
+    "_csrc/**/*.md",
+    "_licenses/*",
+    "_licenses/**/*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "cuda: requires an NVIDIA CUDA GPU",
+    "gpu: requires live GPU hardware",
+    "live: requires external model weights or live upstream packages",
+    "slow: long-running benchmark or stress test",
+]
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["python", "tools", "tests"]

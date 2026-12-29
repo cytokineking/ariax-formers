@@ -1,0 +1,1754 @@
+{
+  "classes": [
+    {
+      "attributes": {
+        "blocks_per_ckpt": "blocks_per_ckpt",
+        "c_a": "c_a",
+        "c_s": "c_s",
+        "c_z": "c_z",
+        "n_blocks": "n_blocks",
+        "n_heads": "n_heads"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "DiffusionTransformer",
+      "contract_key": "torch.convert.diffusion",
+      "disposition": "native_candidate",
+      "expected_op": "diff_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "a"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_queries"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_keys"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "enable_efficient_fusion"
+          },
+          {
+            "annotation": "Optional[torch.Tensor]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "extra_attn_bias"
+          }
+        ],
+        "raw": "(self, a: torch.Tensor, s: torch.Tensor, z: torch.Tensor, n_queries: Optional[int] = None, n_keys: Optional[int] = None, chunk_size: Optional[int] = None, enable_efficient_fusion: bool = False, extra_attn_bias: Optional[torch.Tensor] = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_a"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "cross_attention_mode"
+          },
+          {
+            "annotation": "float",
+            "default": "0.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "drop_path_rate"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          }
+        ],
+        "raw": "(self, c_a: int, c_s: int, c_z: int, n_blocks: int, n_heads: int, cross_attention_mode: bool = False, drop_path_rate: float = 0.0, blocks_per_ckpt: Optional[int] = None) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "opendde.model.modules.transformer",
+      "notes": "AF3 Alg. 23 diffusion transformer stack with enable_efficient_fusion and extra_attn_bias.",
+      "plugin": "opendde",
+      "qualname": "DiffusionTransformer",
+      "source_file": "opendde/model/modules/transformer.py"
+    },
+    {
+      "attributes": {
+        "c_a": "c_a",
+        "c_s": "c_s",
+        "c_z": "c_z",
+        "n_heads": "n_heads",
+        "residual_path": "DropPath(drop_path_rate) if drop_path_rate > 0.0 else nn.Identity()"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "kwargs": {
+            "biasinit": "biasinit",
+            "c_a": "c_a",
+            "c_s": "c_s",
+            "c_z": "c_z",
+            "create_offset_ln_z": "False",
+            "cross_attention_mode": "cross_attention_mode",
+            "has_s": "True",
+            "n_heads": "n_heads"
+          },
+          "name": "attention_pair_bias",
+          "type": "AttentionPairBias"
+        },
+        {
+          "kwargs": {
+            "biasinit": "biasinit",
+            "c_a": "c_a",
+            "c_s": "c_s",
+            "n": "2"
+          },
+          "name": "conditioned_transition_block",
+          "type": "ConditionedTransitionBlock"
+        }
+      ],
+      "class_name": "DiffusionTransformerBlock",
+      "contract_key": "torch.convert.diffusion",
+      "disposition": "native_candidate",
+      "expected_op": "diff_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "a"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_queries"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_keys"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "enable_efficient_fusion"
+          },
+          {
+            "annotation": "Optional[torch.Tensor]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "extra_attn_bias"
+          }
+        ],
+        "raw": "(self, a: torch.Tensor, s: torch.Tensor, z: torch.Tensor, n_queries: Optional[int] = None, n_keys: Optional[int] = None, chunk_size: Optional[int] = None, enable_efficient_fusion: bool = False, extra_attn_bias: Optional[torch.Tensor] = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]",
+        "return_annotation": "tuple[torch.Tensor, torch.Tensor, torch.Tensor]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_a"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "float",
+            "default": "-2.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "biasinit"
+          },
+          {
+            "annotation": "float",
+            "default": "0.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "drop_path_rate"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "cross_attention_mode"
+          }
+        ],
+        "raw": "(self, c_a: int, c_s: int, c_z: int, n_heads: int, biasinit: float = -2.0, drop_path_rate: float = 0.0, cross_attention_mode: bool = False) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "opendde.model.modules.transformer",
+      "notes": "Single block using AttentionPairBias(create_offset_ln_z=False) and ConditionedTransitionBlock(n=2).",
+      "plugin": "opendde",
+      "qualname": "DiffusionTransformerBlock",
+      "source_file": "opendde/model/modules/transformer.py"
+    },
+    {
+      "attributes": {
+        "create_offset_ln_z": "create_offset_ln_z",
+        "cross_attention_mode": "cross_attention_mode",
+        "has_s": "has_s",
+        "layernorm_a": "LayerNorm(c_a)",
+        "layernorm_kv": "LayerNorm(c_a)",
+        "n_heads": "n_heads"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "kwargs": {
+            "c_hidden": "c_a // n_heads",
+            "c_k": "c_a",
+            "c_q": "c_a",
+            "c_v": "c_a",
+            "gating": "True",
+            "num_heads": "n_heads",
+            "q_linear_bias": "True",
+            "zero_init": "not self.has_s"
+          },
+          "name": "attention",
+          "type": "Attention"
+        },
+        {
+          "kwargs": {
+            "c_a": "c_a",
+            "c_s": "c_s"
+          },
+          "name": "layernorm_a",
+          "type": "AdaptiveLayerNorm"
+        },
+        {
+          "kwargs": {
+            "c_a": "c_a",
+            "c_s": "c_s"
+          },
+          "name": "layernorm_kv",
+          "type": "AdaptiveLayerNorm"
+        },
+        {
+          "args": [
+            "c_z"
+          ],
+          "kwargs": {
+            "create_offset": "self.create_offset_ln_z"
+          },
+          "name": "layernorm_z",
+          "type": "LayerNorm"
+        },
+        {
+          "kwargs": {
+            "bias": "True",
+            "biasinit": "biasinit",
+            "in_features": "c_s",
+            "out_features": "c_a"
+          },
+          "name": "linear_a_last",
+          "type": "BiasInitLinear"
+        },
+        {
+          "kwargs": {
+            "in_features": "c_z",
+            "out_features": "n_heads"
+          },
+          "name": "linear_nobias_z",
+          "type": "LinearNoBias"
+        }
+      ],
+      "class_name": "AttentionPairBias",
+      "contract_key": "torch.convert.diffusion",
+      "disposition": "native_candidate",
+      "expected_op": "diff_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "a"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_queries"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_keys"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "enable_efficient_fusion"
+          },
+          {
+            "annotation": "Optional[torch.Tensor]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "extra_attn_bias"
+          }
+        ],
+        "raw": "(self, a: torch.Tensor, s: torch.Tensor, z: torch.Tensor, n_queries: Optional[int] = None, n_keys: Optional[int] = None, chunk_size: Optional[int] = None, enable_efficient_fusion: bool = False, extra_attn_bias: Optional[torch.Tensor] = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "has_s"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "create_offset_ln_z"
+          },
+          {
+            "annotation": "int",
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "int",
+            "default": "768",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_a"
+          },
+          {
+            "annotation": "int",
+            "default": "384",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "float",
+            "default": "-2.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "biasinit"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "cross_attention_mode"
+          }
+        ],
+        "raw": "(self, has_s: bool = True, create_offset_ln_z: bool = False, n_heads: int = 16, c_a: int = 768, c_s: int = 384, c_z: int = 128, biasinit: float = -2.0, cross_attention_mode: bool = False) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "opendde.model.modules.transformer",
+      "notes": "Uses OpenFoldLayerNorm(create_offset=False) for layernorm_z by default; must classify as AdaLN not RMSNorm.",
+      "plugin": "opendde",
+      "qualname": "AttentionPairBias",
+      "source_file": "opendde/model/modules/transformer.py"
+    },
+    {
+      "attributes": {
+        "c_a": "c_a",
+        "c_s": "c_s",
+        "n": "n"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "kwargs": {
+            "c_a": "c_a",
+            "c_s": "c_s"
+          },
+          "name": "adaln",
+          "type": "AdaptiveLayerNorm"
+        },
+        {
+          "kwargs": {
+            "in_features": "c_a",
+            "initializer": "'relu'",
+            "out_features": "n * c_a"
+          },
+          "name": "linear_nobias_a1",
+          "type": "LinearNoBias"
+        },
+        {
+          "kwargs": {
+            "in_features": "c_a",
+            "initializer": "'relu'",
+            "out_features": "n * c_a"
+          },
+          "name": "linear_nobias_a2",
+          "type": "LinearNoBias"
+        },
+        {
+          "kwargs": {
+            "in_features": "n * c_a",
+            "out_features": "c_a"
+          },
+          "name": "linear_nobias_b",
+          "type": "LinearNoBias"
+        },
+        {
+          "kwargs": {
+            "bias": "True",
+            "biasinit": "biasinit",
+            "in_features": "c_s",
+            "out_features": "c_a"
+          },
+          "name": "linear_s",
+          "type": "BiasInitLinear"
+        }
+      ],
+      "class_name": "ConditionedTransitionBlock",
+      "contract_key": "torch.convert.diffusion",
+      "disposition": "native_candidate",
+      "expected_op": "diff_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "a"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          }
+        ],
+        "raw": "(self, a: torch.Tensor, s: torch.Tensor) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_a"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": "2",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n"
+          },
+          {
+            "annotation": "float",
+            "default": "-2.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "biasinit"
+          }
+        ],
+        "raw": "(self, c_a: int, c_s: int, n: int = 2, biasinit: float = -2.0) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "opendde.model.modules.transformer",
+      "notes": "AF3 Alg. 25 conditioned SwiGLU transition (default expansion n=2; asymmetric c_a vs c_s supported).",
+      "plugin": "opendde",
+      "qualname": "ConditionedTransitionBlock",
+      "source_file": "opendde/model/modules/transformer.py"
+    },
+    {
+      "attributes": {
+        "c_atom": "c_atom",
+        "c_atompair": "c_atompair",
+        "n_blocks": "n_blocks",
+        "n_heads": "n_heads",
+        "n_keys": "n_keys",
+        "n_queries": "n_queries"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "kwargs": {
+            "blocks_per_ckpt": "blocks_per_ckpt",
+            "c_a": "c_atom",
+            "c_s": "c_atom",
+            "c_z": "c_atompair",
+            "cross_attention_mode": "True",
+            "n_blocks": "n_blocks",
+            "n_heads": "n_heads"
+          },
+          "name": "diffusion_transformer",
+          "type": "DiffusionTransformer"
+        }
+      ],
+      "class_name": "AtomTransformer",
+      "contract_key": "torch.convert.atom_transformer",
+      "disposition": "native_candidate",
+      "expected_op": "atom_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "q"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "p"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          }
+        ],
+        "raw": "(self, q: torch.Tensor, c: torch.Tensor, p: torch.Tensor, chunk_size: Optional[int] = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_atom"
+          },
+          {
+            "annotation": "int",
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_atompair"
+          },
+          {
+            "annotation": "int",
+            "default": "3",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "int",
+            "default": "32",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_queries"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_keys"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          }
+        ],
+        "raw": "(self, c_atom: int = 128, c_atompair: int = 16, n_blocks: int = 3, n_heads: int = 4, n_queries: int = 32, n_keys: int = 128, blocks_per_ckpt: Optional[int] = None) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "opendde.model.modules.transformer",
+      "notes": "Local window atom transformer wrapping DiffusionTransformer(cross_attention_mode=True).",
+      "plugin": "opendde",
+      "qualname": "AtomTransformer",
+      "source_file": "opendde/model/modules/transformer.py"
+    },
+    {
+      "attributes": {
+        "c_in": "(c_in,)",
+        "create_offset": "create_offset",
+        "create_scale": "create_scale",
+        "eps": "eps"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "torch.zeros(c_in)"
+          ],
+          "name": "bias",
+          "type": "nn.Parameter"
+        },
+        {
+          "args": [
+            "torch.ones(c_in)"
+          ],
+          "name": "weight",
+          "type": "nn.Parameter"
+        }
+      ],
+      "class_name": "OpenFoldLayerNorm",
+      "contract_key": "torch.convert.norm_detector",
+      "disposition": "structural_component",
+      "expected_op": "norm_detect_adaln",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "x"
+          }
+        ],
+        "raw": "(self, x: torch.Tensor) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_in"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "create_scale"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "create_offset"
+          },
+          {
+            "annotation": "float",
+            "default": "1e-05",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "eps"
+          }
+        ],
+        "raw": "(self, c_in: int, create_scale: bool = True, create_offset: bool = True, eps: float = 1e-05) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "opendde.model.triangular.layers",
+      "notes": "LayerNorm supporting create_offset=False (no additive bias); must NOT be misclassified as RMSNorm.",
+      "plugin": "opendde",
+      "qualname": "OpenFoldLayerNorm",
+      "source_file": "opendde/model/triangular/layers.py"
+    },
+    {
+      "attributes": {
+        "blocks_per_ckpt": "blocks_per_ckpt",
+        "n_blocks": "n_blocks",
+        "n_heads": "n_heads"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "PairformerStack",
+      "contract_key": "torch.convert.protenix_pf",
+      "disposition": "native_candidate",
+      "expected_op": "pairformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          },
+          {
+            "annotation": "str",
+            "default": "'torch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "triangle_multiplicative"
+          },
+          {
+            "annotation": "str",
+            "default": "'torch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "triangle_attention"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          },
+          {
+            "annotation": "Optional[torch.Tensor]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "extra_attn_bias"
+          }
+        ],
+        "raw": "(self, s: torch.Tensor, z: torch.Tensor, pair_mask: torch.Tensor, triangle_multiplicative: str = 'torch', triangle_attention: str = 'torch', chunk_size: Optional[int] = None, extra_attn_bias: Optional[torch.Tensor] = None) -> tuple[torch.Tensor, torch.Tensor]",
+        "return_annotation": "tuple[torch.Tensor, torch.Tensor]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "48",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": "384",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_intermediate_factor"
+          },
+          {
+            "annotation": "float",
+            "default": "0.25",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dropout"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "hidden_scale_up"
+          }
+        ],
+        "raw": "(self, n_blocks: int = 48, n_heads: int = 16, c_z: int = 128, c_s: int = 384, num_intermediate_factor: int = 4, dropout: float = 0.25, blocks_per_ckpt: Optional[int] = None, hidden_scale_up: bool = False) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "opendde.model.modules.pairformer",
+      "notes": "Main OpenDDE-v2 Pairformer trunk (C_z=512 in v2).",
+      "plugin": "opendde",
+      "qualname": "PairformerStack",
+      "source_file": "opendde/model/modules/pairformer.py"
+    },
+    {
+      "attributes": {
+        "blocks_per_ckpt": "blocks_per_ckpt",
+        "c_m": "c_m",
+        "c_s_inputs": "c_s_inputs",
+        "eval_msa_depth": "int(msa_depth)",
+        "input_feature": "{'msa': 32, 'has_deletion': 1, 'deletion_value': 1}",
+        "msa_chunk_size": "msa_chunk_size",
+        "n_blocks": "n_blocks",
+        "train_msa_depth": "int(msa_depth)"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        },
+        {
+          "kwargs": {
+            "in_features": "32 + 1 + 1",
+            "out_features": "self.c_m"
+          },
+          "name": "linear_no_bias_m",
+          "type": "LinearNoBias"
+        },
+        {
+          "kwargs": {
+            "in_features": "self.c_s_inputs",
+            "out_features": "self.c_m"
+          },
+          "name": "linear_no_bias_s",
+          "type": "LinearNoBias"
+        }
+      ],
+      "class_name": "MSAModule",
+      "contract_key": "torch.convert.opendde_msa",
+      "disposition": "native_candidate",
+      "expected_op": "msa_module_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "dict[str, Any]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "input_feature_dict"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s_inputs"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          },
+          {
+            "annotation": "str",
+            "default": "'torch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "triangle_multiplicative"
+          },
+          {
+            "annotation": "str",
+            "default": "'torch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "triangle_attention"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          }
+        ],
+        "raw": "(self, input_feature_dict: dict[str, Any], z: torch.Tensor, s_inputs: torch.Tensor, pair_mask: torch.Tensor, triangle_multiplicative: str = 'torch', triangle_attention: str = 'torch', chunk_size: Optional[int] = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": "64",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_m"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": "449",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s_inputs"
+          },
+          {
+            "annotation": "float",
+            "default": "0.15",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_dropout"
+          },
+          {
+            "annotation": "float",
+            "default": "0.25",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_dropout"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "1",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "2048",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_chunk_size"
+          },
+          {
+            "annotation": "Optional[dict[str, Any]]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_configs"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "hidden_scale_up"
+          }
+        ],
+        "raw": "(self, n_blocks: int = 4, c_m: int = 64, c_z: int = 128, c_s_inputs: int = 449, msa_dropout: float = 0.15, pair_dropout: float = 0.25, blocks_per_ckpt: Optional[int] = 1, msa_chunk_size: Optional[int] = 2048, msa_configs: Optional[dict[str, Any]] = None, hidden_scale_up: bool = False) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "opendde.model.modules.pairformer",
+      "notes": "OpenDDE MSAModule accepting (input_feature_dict, z, s_inputs, pair_mask).",
+      "plugin": "opendde",
+      "qualname": "MSAModule",
+      "source_file": "opendde/model/modules/pairformer.py"
+    },
+    {
+      "attributes": {
+        "base_role_ids": "(STRUCTURAL_TOKEN_ROLES['dna_base'], STRUCTURAL_TOKEN_ROLES['rna_base'])",
+        "c_s": "c_s",
+        "c_s_inputs": "c_s_inputs",
+        "c_z": "c_z",
+        "init_mode": "init_mode",
+        "n_roles": "n_roles",
+        "pair_chunk_size": "None if pair_chunk_size is None else int(pair_chunk_size)",
+        "pair_projection_mode": "pair_projection_mode",
+        "sidechain_role_id": "STRUCTURAL_TOKEN_ROLES['protein_sc']"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "torch.zeros(())"
+          ],
+          "name": "attn_bias_next_bb_chain",
+          "type": "nn.Parameter"
+        },
+        {
+          "args": [
+            "torch.zeros(())"
+          ],
+          "name": "attn_bias_prev_bb_chain",
+          "type": "nn.Parameter"
+        },
+        {
+          "args": [
+            "torch.zeros(8)"
+          ],
+          "name": "attn_bias_role_pair_type",
+          "type": "nn.Parameter"
+        },
+        {
+          "args": [
+            "torch.zeros(())"
+          ],
+          "name": "attn_bias_same_parent",
+          "type": "nn.Parameter"
+        },
+        {
+          "args": [
+            "torch.zeros(())"
+          ],
+          "name": "attn_bias_same_residue_twin",
+          "type": "nn.Parameter"
+        },
+        {
+          "args": [
+            "2",
+            "c_z"
+          ],
+          "name": "next_bb_chain_embedding",
+          "type": "nn.Embedding"
+        },
+        {
+          "args": [
+            "[LinearNoBias(c_z, c_z, initializer='zeros') for _ in range(n_roles * n_roles)]"
+          ],
+          "name": "pair_block_proj",
+          "type": "nn.ModuleList"
+        },
+        {
+          "args": [
+            "2",
+            "c_z"
+          ],
+          "name": "prev_bb_chain_embedding",
+          "type": "nn.Embedding"
+        },
+        {
+          "args": [
+            "8",
+            "c_z"
+          ],
+          "name": "role_pair_delta_bias",
+          "type": "nn.Embedding"
+        },
+        {
+          "args": [
+            "8",
+            "c_z"
+          ],
+          "name": "role_pair_gate",
+          "type": "nn.Embedding"
+        },
+        {
+          "args": [
+            "8",
+            "c_z"
+          ],
+          "name": "role_pair_type_embedding",
+          "type": "nn.Embedding"
+        },
+        {
+          "args": [
+            "2",
+            "c_z"
+          ],
+          "name": "same_parent_embedding",
+          "type": "nn.Embedding"
+        },
+        {
+          "args": [
+            "2",
+            "c_z"
+          ],
+          "name": "same_residue_twin_embedding",
+          "type": "nn.Embedding"
+        },
+        {
+          "args": [
+            "c_z",
+            "c_z"
+          ],
+          "kwargs": {
+            "initializer": "'zeros'"
+          },
+          "name": "shared_pair_proj",
+          "type": "LinearNoBias"
+        },
+        {
+          "args": [
+            "n_roles",
+            "c_s_inputs"
+          ],
+          "name": "single_input_role_embedding",
+          "type": "nn.Embedding"
+        },
+        {
+          "args": [
+            "n_roles",
+            "c_s"
+          ],
+          "name": "single_role_embedding",
+          "type": "nn.Embedding"
+        },
+        {
+          "args": [
+            "LayerNorm(c_s)",
+            "LinearNoBias(c_s, 2 * c_s, initializer='relu')",
+            "nn.SiLU()",
+            "LinearNoBias(2 * c_s, c_s, initializer='zeros')"
+          ],
+          "name": "single_split_mlp",
+          "type": "nn.Sequential"
+        }
+      ],
+      "class_name": "StructuralTokenExpander",
+      "contract_key": "upstream_only",
+      "disposition": "expected_reference",
+      "expected_op": "none",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "dict[str, Any]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "input_feature_dict"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s_inputs_res"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s_res"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z_res"
+          }
+        ],
+        "raw": "(self, input_feature_dict: dict[str, Any], s_inputs_res: torch.Tensor, s_res: torch.Tensor, z_res: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]",
+        "return_annotation": "tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s_inputs"
+          },
+          {
+            "annotation": "int",
+            "default": "max(STRUCTURAL_TOKEN_ROLES.values()) + 1",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_roles"
+          },
+          {
+            "annotation": "str",
+            "default": "'scratch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "init_mode"
+          },
+          {
+            "annotation": "float",
+            "default": "0.02",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "role_init_std"
+          },
+          {
+            "annotation": "float",
+            "default": "0.02",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_feature_init_std"
+          },
+          {
+            "annotation": "float",
+            "default": "0.1",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attention_bias_init"
+          },
+          {
+            "annotation": "str",
+            "default": "'factorized'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_projection_mode"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_chunk_size"
+          }
+        ],
+        "raw": "(self, c_s: int, c_z: int, c_s_inputs: int, n_roles: int = max(STRUCTURAL_TOKEN_ROLES.values()) + 1, init_mode: str = 'scratch', role_init_std: float = 0.02, pair_feature_init_std: float = 0.02, attention_bias_init: float = 0.1, pair_projection_mode: str = 'factorized', pair_chunk_size: Optional[int] = None) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "opendde.model.modules.structural_tokens",
+      "notes": "OpenDDE 2.0.0 ships StructuralTokenExpander (no StructuralTokenRefiner class in this checkout).",
+      "plugin": "opendde",
+      "qualname": "StructuralTokenExpander",
+      "source_file": "opendde/model/modules/structural_tokens.py"
+    }
+  ],
+  "commit": "e202c45",
+  "family": "opendde",
+  "package": "opendde",
+  "schema_version": 1,
+  "source_kind": "source_ast",
+  "trigger_modules": [
+    "opendde.model.modules.pairformer",
+    "opendde.model.modules.transformer",
+    "opendde.model.modules.diffusion",
+    "opendde.model.opendde",
+    "opendde.model.utils"
+  ],
+  "upstream_repo": "opendde",
+  "version": "2.0.0"
+}

@@ -1,0 +1,823 @@
+{
+  "classes": [
+    {
+      "attributes": {
+        "c_s": "384",
+        "c_z": "256",
+        "variant": "v2"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "PairformerStack",
+      "contract_key": "protenix.PairformerStack.forward",
+      "disposition": "native_candidate",
+      "expected_op": "pairformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          },
+          {
+            "annotation": "str",
+            "default": "'torch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "triangle_multiplicative"
+          },
+          {
+            "annotation": "str",
+            "default": "'torch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "triangle_attention"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          }
+        ],
+        "raw": "(self, s: torch.Tensor, z: torch.Tensor, pair_mask: torch.Tensor, triangle_multiplicative: str = 'torch', triangle_attention: str = 'torch', inplace_safe: bool = False, chunk_size: int | None = None) -> tuple[torch.Tensor, torch.Tensor]",
+        "return_annotation": "tuple[torch.Tensor, torch.Tensor]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "48",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "int",
+            "default": "256",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": "384",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "float",
+            "default": "0.25",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dropout"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          }
+        ],
+        "raw": "(self, n_blocks: int = 48, n_heads: int = 16, c_z: int = 256, c_s: int = 384, dropout: float = 0.25, blocks_per_ckpt: int | None = None)",
+        "return_annotation": null
+      },
+      "module_path": "protenix.model.modules.pairformer",
+      "notes": "",
+      "plugin": "protenix",
+      "qualname": "PairformerStack",
+      "source_file": "protenix/model/modules/pairformer.py"
+    },
+    {
+      "attributes": {
+        "c_s": "0",
+        "c_z": "64",
+        "pair_only": "True"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "PairformerNoSeq",
+      "contract_key": "protenix.PairformerNoSeq.forward",
+      "disposition": "native_candidate",
+      "expected_op": "pair_only_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          },
+          {
+            "annotation": "str",
+            "default": "'torch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "triangle_multiplicative"
+          },
+          {
+            "annotation": "str",
+            "default": "'torch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "triangle_attention"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          }
+        ],
+        "raw": "(self, z: torch.Tensor, pair_mask: torch.Tensor, triangle_multiplicative: str = 'torch', triangle_attention: str = 'torch', inplace_safe: bool = False, chunk_size: int | None = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "2",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": "64",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "float",
+            "default": "0.25",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dropout"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          }
+        ],
+        "raw": "(self, n_blocks: int = 2, c_z: int = 64, dropout: float = 0.25, blocks_per_ckpt: int | None = None)",
+        "return_annotation": null
+      },
+      "module_path": "protenix.model.modules.pairformer",
+      "notes": "",
+      "plugin": "protenix",
+      "qualname": "PairformerNoSeq",
+      "source_file": "protenix/model/modules/pairformer.py"
+    },
+    {
+      "attributes": {
+        "c_m": "64",
+        "c_z": "256"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        },
+        {
+          "name": "linear_no_bias_m",
+          "type": "LinearNoBias"
+        },
+        {
+          "name": "linear_no_bias_s",
+          "type": "LinearNoBias"
+        }
+      ],
+      "class_name": "MSAModule",
+      "contract_key": "protenix.MSAModule.forward[dict]",
+      "disposition": "native_candidate",
+      "expected_op": "msa_module_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "dict[str, Any]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "input_feature_dict"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s_inputs"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_memory_efficient_kernel"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_deepspeed_evo_attention"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_lma"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          }
+        ],
+        "raw": "(self, input_feature_dict: dict[str, Any], z: torch.Tensor, s_inputs: torch.Tensor, pair_mask: torch.Tensor, use_memory_efficient_kernel: bool = False, use_deepspeed_evo_attention: bool = False, use_lma: bool = False, inplace_safe: bool = False, chunk_size: int | None = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": "64",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_m"
+          },
+          {
+            "annotation": "int",
+            "default": "256",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": "449",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s_inputs"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          }
+        ],
+        "raw": "(self, n_blocks: int = 4, c_m: int = 64, c_z: int = 256, c_s_inputs: int = 449, blocks_per_ckpt: int | None = None)",
+        "return_annotation": null
+      },
+      "module_path": "protenix.model.modules.msa",
+      "notes": "",
+      "plugin": "protenix",
+      "qualname": "MSAModule",
+      "source_file": "protenix/model/modules/msa.py"
+    },
+    {
+      "attributes": {
+        "c_a": "768",
+        "c_s": "384",
+        "c_z": "256",
+        "efficient_fusion_z_layout": "[B, C_z, L, L]"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "DiffusionTransformer",
+      "contract_key": "DiffusionTransformer.forward",
+      "disposition": "native_candidate",
+      "expected_op": "diff_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "a"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_queries"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_keys"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "enable_efficient_fusion"
+          }
+        ],
+        "raw": "(self, a: torch.Tensor, s: torch.Tensor, z: torch.Tensor, n_queries: int | None = None, n_keys: int | None = None, inplace_safe: bool = False, chunk_size: int | None = None, enable_efficient_fusion: bool = False) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "768",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_a"
+          },
+          {
+            "annotation": "int",
+            "default": "384",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": "256",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": "24",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "cross_attention_mode"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          }
+        ],
+        "raw": "(self, c_a: int = 768, c_s: int = 384, c_z: int = 256, n_blocks: int = 24, n_heads: int = 16, cross_attention_mode: bool = False, blocks_per_ckpt: int | None = None)",
+        "return_annotation": null
+      },
+      "module_path": "protenix.model.modules.transformer",
+      "notes": "",
+      "plugin": "protenix",
+      "qualname": "DiffusionTransformer",
+      "source_file": "protenix/model/modules/transformer.py"
+    },
+    {
+      "attributes": {
+        "n_keys": "128",
+        "n_queries": "32",
+        "param_aliases": "q_l, c_l, p_lm"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "diffusion_transformer",
+          "type": "DiffusionTransformer"
+        }
+      ],
+      "class_name": "AtomTransformer",
+      "contract_key": "AtomTransformer.forward",
+      "disposition": "native_candidate",
+      "expected_op": "atom_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "q_l"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_l"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "p_lm"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          }
+        ],
+        "raw": "(self, q_l: torch.Tensor, c_l: torch.Tensor, p_lm: torch.Tensor, inplace_safe: bool = False, chunk_size: int | None = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_atom"
+          },
+          {
+            "annotation": "int",
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_atompair"
+          },
+          {
+            "annotation": "int",
+            "default": "3",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "int",
+            "default": "32",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_queries"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_keys"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          }
+        ],
+        "raw": "(self, c_atom: int = 128, c_atompair: int = 16, n_blocks: int = 3, n_heads: int = 4, n_queries: int = 32, n_keys: int = 128, blocks_per_ckpt: int | None = None)",
+        "return_annotation": null
+      },
+      "module_path": "protenix.model.modules.transformer",
+      "notes": "",
+      "plugin": "protenix",
+      "qualname": "AtomTransformer",
+      "source_file": "protenix/model/modules/transformer.py"
+    }
+  ],
+  "commit": "v2.0.0",
+  "family": "protenix",
+  "package": "protenix",
+  "schema_version": 1,
+  "source_kind": "verified_reference_spec",
+  "trigger_modules": [
+    "protenix.model.modules.pairformer",
+    "protenix.model.modules.msa",
+    "protenix.model.modules.diffusion",
+    "protenix.model.modules.transformer",
+    "protenix.model.utils"
+  ],
+  "upstream_repo": "Protenix",
+  "version": "2.0.0"
+}

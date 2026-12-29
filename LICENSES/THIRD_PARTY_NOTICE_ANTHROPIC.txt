@@ -1,0 +1,30 @@
+NOTE: In accordance with Section 4(d) of the Apache License, Version 2.0, this
+file retains only the attribution notices from the upstream root NOTICE of
+Anthropic's `uplifting-biomolecular-modeling`
+(commit f4f62fa6592ae4938d49b1757bea0cfeff9f468e) that pertain to the adapted
+`common/opt_core` `sm_90a` TriMul CUDA primitives included in `ariax-formers`.
+Notices pertaining solely to unrelated model packages, upstream release
+archives, prebuilt binaries, model weights, example datasets, and third-party
+components not distributed in `ariax-formers` have been omitted.
+
+---
+
+Copyright 2026 Anthropic, PBC
+
+Original code in this tree — each package's opt/ directory, its run.sh
+command-line wrapper, configuration, container recipes, documentation and
+tests, the shared library common/opt_core (including its kit_template/ and
+tools/ directories) and common/mps_packing — is licensed under the Apache
+License, Version 2.0 (the "License"); see the LICENSE file in this directory.
+You may not use these files except in compliance with the License. Unless
+required by applicable law or agreed to in writing, software distributed under
+the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+CONDITIONS OF ANY KIND, either express or implied. Nothing in this NOTICE
+relicenses third-party code or data.
+
+No file of NVIDIA cuEquivariance (source, binary or packaged data) is
+distributed in this tree; NVIDIA libraries are installed from NVIDIA's own
+channels at install or build time under NVIDIA's terms. [...] [T]he kernels in
+common/opt_core that return results bitwise identical to a cuEquivariance
+operation were written independently against that operation's observable
+inputs and outputs.

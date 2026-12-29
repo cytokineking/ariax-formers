@@ -1,0 +1,762 @@
+{
+  "classes": [
+    {
+      "attributes": {
+        "bias_container": "list[torch.Tensor]",
+        "config_class": "EsmFold2Config",
+        "dialect": "hf"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "layers",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "EsmFold2DiffusionTransformer",
+      "contract_key": "esmfold2.diff_transformer.token_a",
+      "disposition": "native_candidate",
+      "expected_op": "diff_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "token_hidden_states"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "single_states"
+          },
+          {
+            "annotation": "list[torch.Tensor]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attention_biases"
+          }
+        ],
+        "raw": "(self, token_hidden_states: torch.Tensor, single_states: torch.Tensor, attention_biases: list[torch.Tensor]) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "transformers.models.esmfold2.configuration_esmfold2.EsmFold2Config",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          }
+        ],
+        "raw": "(self, config: transformers.models.esmfold2.configuration_esmfold2.EsmFold2Config) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "transformers.models.esmfold2.modeling_esmfold2",
+      "notes": "HF signature uses (token_hidden_states, single_states, attention_biases: list[torch.Tensor]).",
+      "plugin": "esmfold2",
+      "qualname": "EsmFold2DiffusionTransformer",
+      "source_file": "transformers/models/esmfold2/modeling_esmfold2.py"
+    },
+    {
+      "attributes": {
+        "atom_config_attr": "atom_config",
+        "config_class": "EsmFold2Config",
+        "rope_arg": "position_embeddings: tuple[torch.Tensor, torch.Tensor]"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "layers",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "EsmFold2AtomEncoder",
+      "contract_key": "esmfold2.atom_swa",
+      "disposition": "expected_reference",
+      "expected_op": "atom_swa_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "hidden_states"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_conditioning"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attention_mask"
+          },
+          {
+            "annotation": "tuple[torch.Tensor, torch.Tensor]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "position_embeddings"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_mask"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_to_token"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_tokens"
+          }
+        ],
+        "raw": "(self, hidden_states: torch.Tensor, atom_conditioning: torch.Tensor, attention_mask: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor], atom_mask: torch.Tensor, atom_to_token: torch.Tensor, num_tokens: int) -> tuple[torch.Tensor, torch.Tensor]",
+        "return_annotation": "tuple[torch.Tensor, torch.Tensor]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "transformers.models.esmfold2.configuration_esmfold2.EsmFold2Config",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": "transformers.models.esmfold2.configuration_esmfold2.EsmFold2AtomEncoderConfig",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_config"
+          }
+        ],
+        "raw": "(self, config: transformers.models.esmfold2.configuration_esmfold2.EsmFold2Config, atom_config: transformers.models.esmfold2.configuration_esmfold2.EsmFold2AtomEncoderConfig) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "transformers.models.esmfold2.modeling_esmfold2",
+      "notes": "Fuses atom_to_token pooling and expects atom_conditioning + position_embeddings tuple; deferred to Wave 15 adapter.",
+      "plugin": "esmfold2",
+      "qualname": "EsmFold2AtomEncoder",
+      "source_file": "transformers/models/esmfold2/modeling_esmfold2.py"
+    },
+    {
+      "attributes": {
+        "atom_config_attr": "atom_config",
+        "config_class": "EsmFold2Config",
+        "rope_arg": "position_embeddings: tuple[torch.Tensor, torch.Tensor]"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "layers",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "EsmFold2AtomDecoder",
+      "contract_key": "esmfold2.atom_swa",
+      "disposition": "expected_reference",
+      "expected_op": "atom_swa_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "token_hidden_states"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "hidden_states"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_conditioning"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attention_mask"
+          },
+          {
+            "annotation": "tuple[torch.Tensor, torch.Tensor]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "position_embeddings"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_to_token"
+          }
+        ],
+        "raw": "(self, token_hidden_states: torch.Tensor, hidden_states: torch.Tensor, atom_conditioning: torch.Tensor, attention_mask: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor], atom_to_token: torch.Tensor) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "transformers.models.esmfold2.configuration_esmfold2.EsmFold2Config",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          }
+        ],
+        "raw": "(self, config: transformers.models.esmfold2.configuration_esmfold2.EsmFold2Config) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "transformers.models.esmfold2.modeling_esmfold2",
+      "notes": "Fuses atom_to_token unpooling and expects atom_conditioning + position_embeddings tuple; deferred to Wave 15 adapter.",
+      "plugin": "esmfold2",
+      "qualname": "EsmFold2AtomDecoder",
+      "source_file": "transformers/models/esmfold2/modeling_esmfold2.py"
+    },
+    {
+      "attributes": {
+        "atom_config_attr": "atom_config",
+        "config_attr": "config",
+        "half_window": "64"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "self_attn",
+          "type": "EsmFold2AtomAttention"
+        },
+        {
+          "name": "mlp",
+          "type": "EsmFold2MLP"
+        }
+      ],
+      "class_name": "EsmFold2AtomLayer",
+      "contract_key": "esmfold2.atom_swa",
+      "disposition": "expected_reference",
+      "expected_op": "atom_swa_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "hidden_states"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_conditioning"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attention_mask"
+          },
+          {
+            "annotation": "tuple[torch.Tensor, torch.Tensor]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "position_embeddings"
+          }
+        ],
+        "raw": "(self, hidden_states: torch.Tensor, atom_conditioning: torch.Tensor, attention_mask: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "transformers.models.esmfold2.configuration_esmfold2.EsmFold2Config",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": "transformers.models.esmfold2.configuration_esmfold2.EsmFold2AtomEncoderConfig",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_config"
+          }
+        ],
+        "raw": "(self, config: transformers.models.esmfold2.configuration_esmfold2.EsmFold2Config, atom_config: transformers.models.esmfold2.configuration_esmfold2.EsmFold2AtomEncoderConfig) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "transformers.models.esmfold2.modeling_esmfold2",
+      "notes": "Uses atom_config instead of config and 4-arg forward(hidden_states, atom_conditioning, attention_mask, position_embeddings).",
+      "plugin": "esmfold2",
+      "qualname": "EsmFold2AtomLayer",
+      "source_file": "transformers/models/esmfold2/modeling_esmfold2.py"
+    },
+    {
+      "attributes": {
+        "atom_config_attr": "atom_config",
+        "config_attr": "config",
+        "returns_tuple": "True"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [],
+      "class_name": "EsmFold2AtomAttention",
+      "contract_key": "upstream_only",
+      "disposition": "expected_reference",
+      "expected_op": "none",
+      "forward_signature": {
+        "has_var_keyword": true,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "hidden_states"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attention_mask"
+          },
+          {
+            "annotation": "tuple[torch.Tensor, torch.Tensor]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "position_embeddings"
+          },
+          {
+            "annotation": "Unpack[transformers.utils.generic.TransformersKwargs]",
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "VAR_KEYWORD",
+            "name": "kwargs"
+          }
+        ],
+        "raw": "(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor], **kwargs: Unpack[transformers.utils.generic.TransformersKwargs]) -> tuple[torch.Tensor, torch.Tensor | None]",
+        "return_annotation": "tuple[torch.Tensor, torch.Tensor | None]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "transformers.models.esmfold2.configuration_esmfold2.EsmFold2Config",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": "transformers.models.esmfold2.configuration_esmfold2.EsmFold2AtomEncoderConfig",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_config"
+          }
+        ],
+        "raw": "(self, config: transformers.models.esmfold2.configuration_esmfold2.EsmFold2Config, atom_config: transformers.models.esmfold2.configuration_esmfold2.EsmFold2AtomEncoderConfig) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "transformers.models.esmfold2.modeling_esmfold2",
+      "notes": "Attention-only sublayer returning (attn_out, attn_weights|None); must NOT be patched as a full transformer layer.",
+      "plugin": "esmfold2",
+      "qualname": "EsmFold2AtomAttention",
+      "source_file": "transformers/models/esmfold2/modeling_esmfold2.py"
+    },
+    {
+      "attributes": {
+        "c_z": "256",
+        "skip_triattn": "True",
+        "trans_kind": "swiglu"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "EsmFold2Trunk",
+      "contract_key": "esmfold2.trunk",
+      "disposition": "native_candidate",
+      "expected_op": "pair_only_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          },
+          {
+            "annotation": "int",
+            "default": "3",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_recycles"
+          }
+        ],
+        "raw": "(self, z: torch.Tensor, pair_mask: torch.Tensor | None = None, no_recycles: int = 3) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          }
+        ],
+        "raw": "(self, config)",
+        "return_annotation": null
+      },
+      "module_path": "esmfold2.model.trunk",
+      "notes": "C_z=256 TriMul+SwiGLU pair-only trunk (no TriAttn).",
+      "plugin": "esmfold2",
+      "qualname": "EsmFold2Trunk",
+      "source_file": "esmfold2/model/trunk.py"
+    },
+    {
+      "attributes": {
+        "config_class": "EsmcConfig"
+      },
+      "bases": [
+        "PreTrainedModel"
+      ],
+      "child_modules": [
+        {
+          "name": "embed_tokens",
+          "type": "nn.Embedding"
+        },
+        {
+          "name": "encoder",
+          "type": "EsmcEncoder"
+        }
+      ],
+      "class_name": "EsmcModel",
+      "contract_key": "esmc.hf_esmc_model",
+      "disposition": "native_candidate",
+      "expected_op": "esmc_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "input_ids"
+          },
+          {
+            "annotation": "torch.Tensor | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attention_mask"
+          },
+          {
+            "annotation": "torch.Tensor | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inputs_embeds"
+          },
+          {
+            "annotation": "bool | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "output_attentions"
+          },
+          {
+            "annotation": "bool | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "output_hidden_states"
+          },
+          {
+            "annotation": "bool | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "return_dict"
+          }
+        ],
+        "raw": "(self, input_ids: torch.Tensor | None = None, attention_mask: torch.Tensor | None = None, inputs_embeds: torch.Tensor | None = None, output_attentions: bool | None = None, output_hidden_states: bool | None = None, return_dict: bool | None = None)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          }
+        ],
+        "raw": "(self, config)",
+        "return_annotation": null
+      },
+      "module_path": "transformers.models.esmc.modeling_esmc",
+      "notes": "HF ESMC backbone with rotary embeddings and SwiGLU MLP.",
+      "plugin": "esmc",
+      "qualname": "EsmcModel",
+      "source_file": "transformers/models/esmc/modeling_esmc.py"
+    }
+  ],
+  "commit": "pypi-5.27.1",
+  "family": "esmfold2_hf",
+  "package": "transformers",
+  "schema_version": 1,
+  "source_kind": "live_inspect_log",
+  "trigger_modules": [
+    "transformers.models.esmfold2.modeling_esmfold2",
+    "transformers.models.esmfold2.modeling_esmfold2_common",
+    "transformers.models.esmfold2.generation_esmfold2",
+    "transformers.models.esmc.modeling_esmc",
+    "esmfold2.model.trunk"
+  ],
+  "upstream_repo": "transformers",
+  "version": "5.27.1"
+}

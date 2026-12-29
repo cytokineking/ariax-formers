@@ -1,0 +1,231 @@
+name: Release Package & Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, Audit & Clean-Venv Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Clean checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build and check tooling
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "build>=1.2" "twine>=6.0" "setuptools>=77.0.3" "wheel"
+
+      - name: Build sdist and wheel
+        run: |
+          rm -rf dist build
+          python -m build --sdist --wheel
+
+      - name: Validate distributions with twine
+        run: |
+          twine check --strict dist/*
+
+      - name: Audit archive hygiene, metadata, legal files, and size limits
+        env:
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import tarfile
+          import tomllib
+          import zipfile
+
+          max_bytes = 20 * 1024 * 1024
+          dist = Path("dist")
+          wheels = sorted(dist.glob("*.whl"))
+          sdists = sorted(dist.glob("*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+
+          project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+          version = project["version"]
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              assert ref == f"refs/tags/v{version}", f"Tag {ref} does not match pyproject version v{version}"
+
+          required_metal = (
+              "metal_core/afm_metal_core.mm",
+              "metal_core/afm_metal_kernels.metal",
+              "torch_mps_ext/afm_torch_mps_bridge.mm",
+          )
+          required_legal = (
+              "LICENSE",
+              "AGENTS.md",
+              "LICENSES/THIRD_PARTY_NOTICES.md",
+              "LICENSES/THIRD_PARTY_LICENSE_APACHE2.txt",
+              "LICENSES/THIRD_PARTY_LICENSE_FOLDJET_MIT.txt",
+              "LICENSES/THIRD_PARTY_NOTICE_ANTHROPIC.txt",
+          )
+          forbidden_exts = (".so", ".dylib", ".pyc", ".pyo", ".o")
+          forbidden_prefixes = ("tests/", "results/", ".worktrees/", "dist/", "build/")
+
+          whl = wheels[0]
+          sdist = sdists[0]
+          assert whl.stat().st_size < max_bytes, f"Wheel exceeds 20 MiB: {whl.stat().st_size}"
+          assert sdist.stat().st_size < max_bytes, f"Sdist exceeds 20 MiB: {sdist.stat().st_size}"
+
+          # Inspect sdist tarball
+          with tarfile.open(sdist, "r:gz") as tf:
+              members = tf.getmembers()
+              assert members, "Sdist archive is empty"
+              names = set()
+              for m in members:
+                  uname = (m.uname or "").strip()
+                  gname = (m.gname or "").strip()
+                  assert uname in ("", "root", "0", "runner"), f"Non-neutral tar uname: {uname!r} ({m.name})"
+                  assert gname in ("", "root", "0", "runner", "docker"), f"Non-neutral tar gname: {gname!r} ({m.name})"
+                  assert "/Users/" not in m.name and "/home/" not in m.name, f"Leaked path in sdist: {m.name}"
+                  parts = m.name.split("/", 1)
+                  rel = parts[1] if len(parts) == 2 else m.name
+                  names.add(rel)
+                  for bad_pref in forbidden_prefixes:
+                      assert not rel.startswith(bad_pref), f"Forbidden dir in sdist: {m.name}"
+                  if m.isfile():
+                      for ext in forbidden_exts:
+                          assert not rel.endswith(ext) and ".so." not in rel, f"Forbidden binary in sdist: {m.name}"
+              for rel in required_metal:
+                  assert f"csrc/{rel}" in names, f"Missing Metal/MPS source in sdist: csrc/{rel}"
+              for rel in required_legal:
+                  assert rel in names, f"Missing legal file in sdist: {rel}"
+
+          # Inspect wheel zip
+          dist_info = f"ariax_formers-{version}.dist-info"
+          with zipfile.ZipFile(whl, "r") as zf:
+              znames = set(zf.namelist())
+              for name in znames:
+                  for bad_pref in forbidden_prefixes:
+                      assert not name.startswith(bad_pref), f"Forbidden dir in wheel: {name}"
+                  for ext in forbidden_exts:
+                      assert not name.endswith(ext) and ".so." not in name, f"Forbidden binary in wheel: {name}"
+              for rel in required_metal:
+                  assert f"ariax_formers/_csrc/{rel}" in znames, f"Missing Metal/MPS source in wheel: {rel}"
+              for rel in required_legal:
+                  assert f"{dist_info}/licenses/{rel}" in znames, f"Missing dist-info legal file: {rel}"
+                  assert f"ariax_formers/_licenses/{rel}" in znames, f"Missing package legal file: {rel}"
+
+              metadata = zf.read(f"{dist_info}/METADATA").decode("utf-8")
+              assert "Metadata-Version: 2.4" in metadata, "Expected Metadata-Version: 2.4"
+              assert "License-Expression: LicenseRef-AriaxBio-SAL-1.1" in metadata
+              assert "Description-Content-Type: text/markdown" in metadata
+              hero_url = f"https://raw.githubusercontent.com/cytokineking/ariax-formers/v{version}/docs/assets/hero.png"
+              assert hero_url in metadata, f"Missing rewritten hero image URL: {hero_url}"
+              body = metadata.split("\n\n", 1)[1]
+              for bad_rel in ("](docs/", "](LICENSE)", "](AGENTS.md)", "](LICENSES/", "](pyproject.toml)"):
+                  assert bad_rel not in body, f"Unrewritten relative link in PyPI README: {bad_rel}"
+              assert not re.search(r"\]\((?:\./)?docs/", body), "Unrewritten docs/ link in PyPI README"
+
+          print(f"OK wheel={whl.name} ({whl.stat().st_size} B), sdist={sdist.name} ({sdist.stat().st_size} B)")
+          PY
+
+      - name: Smoke test clean wheel and sdist installs in fresh venvs
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import tempfile
+
+          whl = next(Path("dist").glob("*.whl"))
+          sdist = next(Path("dist").glob("*.tar.gz"))
+
+          for label, pkg in (("wheel", whl), ("sdist", sdist)):
+              with tempfile.TemporaryDirectory() as td:
+                  venv = Path(td) / "venv"
+                  subprocess.run(["python", "-m", "venv", str(venv)], check=True)
+                  py = venv / "bin" / "python"
+                  cli = venv / "bin" / "ariax-formers"
+                  subprocess.run([str(py), "-m", "pip", "install", "--no-cache-dir", str(pkg)], check=True)
+                  # Zero eager heavy imports
+                  subprocess.run(
+                      [
+                          str(py),
+                          "-B",
+                          "-c",
+                          (
+                              "import sys, ariax_formers; "
+                              "bad = [m for m in ('torch', 'jax', 'jaxlib', 'numpy') if m in sys.modules]; "
+                              "assert not bad, f'Eager imports: {bad}'; "
+                              "print('ZERO_EAGER_OK')"
+                          ),
+                      ],
+                      check=True,
+                  )
+                  subprocess.run([str(cli), "doctor"], check=True)
+                  subprocess.run([str(cli), "activate"], check=True)
+                  subprocess.run([str(cli), "deactivate"], check=True)
+                  print(f"CLEAN_{label.upper()}_SMOKE_OK")
+          PY
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.whl *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+
+  github-release:
+    name: Publish GitHub Release
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+
+  pypi-publish:
+    name: Publish to PyPI (OIDC Trusted Publisher)
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/ariax-formers
+    permissions:
+      id-token: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Keep only wheel and sdist for PyPI upload
+        run: rm -f dist/SHA256SUMS
+
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

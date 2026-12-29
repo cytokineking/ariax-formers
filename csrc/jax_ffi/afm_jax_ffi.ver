@@ -1,0 +1,9 @@
+AFM_JAX_FFI_1.0 {
+  global:
+    afm_jax_ffi_*;
+    afm_jax_pf_*;
+    afm_jax_mpnn_*;
+    tc2_trunk_*_ffi;
+  local:
+    *;
+};

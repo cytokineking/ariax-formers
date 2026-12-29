@@ -1,0 +1,13 @@
+include LICENSE
+include AGENTS.md
+include README.md
+include pyproject.toml
+include setup.py
+graft csrc
+graft LICENSES
+prune tests
+prune results
+prune .worktrees
+prune dist
+prune build
+global-exclude __pycache__ *.py[cod] *.o *.so *.so.* *.dylib *.lock *.ref *.err *.raw *.log .DS_Store

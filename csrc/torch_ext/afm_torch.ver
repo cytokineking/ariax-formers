@@ -1,0 +1,7 @@
+AFM_TORCH_1.0 {
+  global:
+    afm_torch_*;
+    PyInit_*;
+  local:
+    *;
+};

@@ -1,0 +1,1012 @@
+{
+  "classes": [
+    {
+      "attributes": {
+        "W_v": "torch.nn.Linear(node_features, hidden_dim, bias=True)",
+        "edge_features": "edge_features",
+        "features": "ProteinFeatures(node_features, edge_features, top_k=k_neighbors, augment_eps=augment_eps)",
+        "hidden_dim": "hidden_dim",
+        "model_type": "model_type",
+        "node_features": "node_features"
+      },
+      "bases": [
+        "torch.nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "hidden_dim",
+            "hidden_dim"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "V_C",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "hidden_dim"
+          ],
+          "name": "V_C_norm",
+          "type": "torch.nn.LayerNorm"
+        },
+        {
+          "args": [
+            "hidden_dim",
+            "hidden_dim"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W_c",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "edge_features",
+            "hidden_dim"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W_e",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "hidden_dim",
+            "hidden_dim"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W_edges_y",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "hidden_dim",
+            "hidden_dim"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W_nodes_y",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "hidden_dim",
+            "num_letters"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W_out",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "vocab",
+            "hidden_dim"
+          ],
+          "name": "W_s",
+          "type": "torch.nn.Embedding"
+        },
+        {
+          "args": [
+            "node_features",
+            "hidden_dim"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W_v",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "[DecLayer(hidden_dim, hidden_dim * 2, dropout=dropout) for _ in range(2)]"
+          ],
+          "name": "context_encoder_layers",
+          "type": "torch.nn.ModuleList"
+        },
+        {
+          "args": [
+            "[DecLayer(hidden_dim, hidden_dim * 3, dropout=dropout) for _ in range(num_decoder_layers)]"
+          ],
+          "name": "decoder_layers",
+          "type": "torch.nn.ModuleList"
+        },
+        {
+          "args": [
+            "dropout"
+          ],
+          "name": "dropout",
+          "type": "torch.nn.Dropout"
+        },
+        {
+          "args": [
+            "[EncLayer(hidden_dim, hidden_dim * 2, dropout=dropout) for _ in range(num_encoder_layers)]"
+          ],
+          "name": "encoder_layers",
+          "type": "torch.nn.ModuleList"
+        },
+        {
+          "args": [
+            "node_features",
+            "edge_features"
+          ],
+          "kwargs": {
+            "atom_context_num": "atom_context_num",
+            "augment_eps": "augment_eps",
+            "device": "device",
+            "top_k": "k_neighbors",
+            "use_side_chains": "ligand_mpnn_use_side_chain_context"
+          },
+          "name": "features",
+          "type": "ProteinFeaturesLigand"
+        },
+        {
+          "args": [
+            "[DecLayerJ(hidden_dim, hidden_dim, dropout=dropout) for _ in range(2)]"
+          ],
+          "name": "y_context_encoder_layers",
+          "type": "torch.nn.ModuleList"
+        }
+      ],
+      "class_name": "ProteinMPNN",
+      "contract_key": "mpnn.sample",
+      "disposition": "native_candidate",
+      "expected_op": "mpnn_sample_fwd",
+      "extra_methods": {
+        "sample": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "feature_dict"
+            }
+          ],
+          "raw": "(self, feature_dict)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": "21",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_letters"
+          },
+          {
+            "annotation": null,
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "node_features"
+          },
+          {
+            "annotation": null,
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "edge_features"
+          },
+          {
+            "annotation": null,
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "hidden_dim"
+          },
+          {
+            "annotation": null,
+            "default": "3",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_encoder_layers"
+          },
+          {
+            "annotation": null,
+            "default": "3",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_decoder_layers"
+          },
+          {
+            "annotation": null,
+            "default": "21",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "vocab"
+          },
+          {
+            "annotation": null,
+            "default": "48",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "k_neighbors"
+          },
+          {
+            "annotation": null,
+            "default": "0.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "augment_eps"
+          },
+          {
+            "annotation": null,
+            "default": "0.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dropout"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "device"
+          },
+          {
+            "annotation": null,
+            "default": "0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_context_num"
+          },
+          {
+            "annotation": null,
+            "default": "'protein_mpnn'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "model_type"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "ligand_mpnn_use_side_chain_context"
+          }
+        ],
+        "raw": "(self, num_letters = 21, node_features = 128, edge_features = 128, hidden_dim = 128, num_encoder_layers = 3, num_decoder_layers = 3, vocab = 21, k_neighbors = 48, augment_eps = 0.0, dropout = 0.0, device = None, atom_context_num = 0, model_type = 'protein_mpnn', ligand_mpnn_use_side_chain_context = False)",
+        "return_annotation": null
+      },
+      "module_path": "LigandMPNN.model_utils",
+      "notes": "Standalone LigandMPNN run.py/score.py imports bare 'model_utils' (checked via sys.modules in mpnn.py).",
+      "plugin": "mpnn",
+      "qualname": "ProteinMPNN",
+      "source_file": "model_utils.py"
+    },
+    {
+      "attributes": {
+        "atom_context_num": "atom_context_num",
+        "augment_eps": "augment_eps",
+        "edge_features": "edge_features",
+        "node_features": "node_features",
+        "num_positional_embeddings": "num_positional_embeddings",
+        "num_rbf": "num_rbf",
+        "periodic_table_features": "torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118], [0, 1, 18, 1, 2, 13, 14, 15, 16, 17, 18, 1, 2, 13, 14, 15, 16, 17, 18, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18], [0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]], dtype=torch.long, device=device)",
+        "side_chain_atom_types": "torch.tensor([6, 6, 6, 8, 8, 16, 6, 6, 6, 7, 7, 8, 8, 16, 6, 6, 6, 6, 7, 7, 7, 8, 8, 6, 7, 7, 8, 6, 6, 6, 7, 8], device=device)",
+        "top_k": "top_k",
+        "use_side_chains": "use_side_chains"
+      },
+      "bases": [
+        "torch.nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "edge_in",
+            "edge_features"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "edge_embedding",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "num_positional_embeddings"
+          ],
+          "name": "embeddings",
+          "type": "PositionalEncodings"
+        },
+        {
+          "args": [
+            "5 * num_rbf + 64 + 4",
+            "node_features"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "node_project_down",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "edge_features"
+          ],
+          "name": "norm_edges",
+          "type": "torch.nn.LayerNorm"
+        },
+        {
+          "args": [
+            "node_features"
+          ],
+          "name": "norm_nodes",
+          "type": "torch.nn.LayerNorm"
+        },
+        {
+          "args": [
+            "node_features"
+          ],
+          "name": "norm_y_edges",
+          "type": "torch.nn.LayerNorm"
+        },
+        {
+          "args": [
+            "node_features"
+          ],
+          "name": "norm_y_nodes",
+          "type": "torch.nn.LayerNorm"
+        },
+        {
+          "args": [
+            "147",
+            "64"
+          ],
+          "name": "type_linear",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "num_rbf",
+            "node_features"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "y_edges",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "147",
+            "node_features"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "y_nodes",
+          "type": "torch.nn.Linear"
+        }
+      ],
+      "class_name": "ProteinFeaturesLigand",
+      "contract_key": "sparse_models.ligandmpnn_features",
+      "disposition": "native_candidate",
+      "expected_op": "edge_knn_build",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "input_features"
+          }
+        ],
+        "raw": "(self, input_features)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "edge_features"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "node_features"
+          },
+          {
+            "annotation": null,
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_positional_embeddings"
+          },
+          {
+            "annotation": null,
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_rbf"
+          },
+          {
+            "annotation": null,
+            "default": "30",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "top_k"
+          },
+          {
+            "annotation": null,
+            "default": "0.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "augment_eps"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "device"
+          },
+          {
+            "annotation": null,
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_context_num"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_side_chains"
+          }
+        ],
+        "raw": "(self, edge_features, node_features, num_positional_embeddings = 16, num_rbf = 16, top_k = 30, augment_eps = 0.0, device = None, atom_context_num = 16, use_side_chains = False)",
+        "return_annotation": null
+      },
+      "module_path": "LigandMPNN.model_utils",
+      "notes": "Explicit sparse_models activation owns ProteinFeaturesLigand cross-kNN acceleration; mpnn owns default trigger.",
+      "plugin": "sparse_models",
+      "qualname": "ProteinFeaturesLigand",
+      "source_file": "model_utils.py"
+    },
+    {
+      "attributes": {
+        "num_hidden": "num_hidden",
+        "num_in": "num_in",
+        "scale": "scale"
+      },
+      "bases": [
+        "torch.nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "num_hidden + num_in",
+            "num_hidden"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W1",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "num_hidden + num_in",
+            "num_hidden"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W11",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "num_hidden",
+            "num_hidden"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W12",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "num_hidden",
+            "num_hidden"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W13",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "num_hidden",
+            "num_hidden"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W2",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "num_hidden",
+            "num_hidden"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W3",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "name": "act",
+          "type": "torch.nn.GELU"
+        },
+        {
+          "args": [
+            "num_hidden",
+            "num_hidden * 4"
+          ],
+          "name": "dense",
+          "type": "PositionWiseFeedForward"
+        },
+        {
+          "args": [
+            "dropout"
+          ],
+          "name": "dropout1",
+          "type": "torch.nn.Dropout"
+        },
+        {
+          "args": [
+            "dropout"
+          ],
+          "name": "dropout2",
+          "type": "torch.nn.Dropout"
+        },
+        {
+          "args": [
+            "dropout"
+          ],
+          "name": "dropout3",
+          "type": "torch.nn.Dropout"
+        },
+        {
+          "args": [
+            "num_hidden"
+          ],
+          "name": "norm1",
+          "type": "torch.nn.LayerNorm"
+        },
+        {
+          "args": [
+            "num_hidden"
+          ],
+          "name": "norm2",
+          "type": "torch.nn.LayerNorm"
+        },
+        {
+          "args": [
+            "num_hidden"
+          ],
+          "name": "norm3",
+          "type": "torch.nn.LayerNorm"
+        }
+      ],
+      "class_name": "EncLayer",
+      "contract_key": "sparse_models.ligandmpnn_enc",
+      "disposition": "native_candidate",
+      "expected_op": "edge_message_reduce_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "h_V"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "h_E"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "E_idx"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask_V"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask_attend"
+          }
+        ],
+        "raw": "(self, h_V, h_E, E_idx, mask_V = None, mask_attend = None)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_hidden"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_in"
+          },
+          {
+            "annotation": null,
+            "default": "0.1",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dropout"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_heads"
+          },
+          {
+            "annotation": null,
+            "default": "30",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "scale"
+          }
+        ],
+        "raw": "(self, num_hidden, num_in, dropout = 0.1, num_heads = None, scale = 30)",
+        "return_annotation": null
+      },
+      "module_path": "LigandMPNN.model_utils",
+      "plugin": "sparse_models",
+      "qualname": "EncLayer",
+      "source_file": "model_utils.py"
+    },
+    {
+      "attributes": {
+        "num_hidden": "num_hidden",
+        "num_in": "num_in",
+        "scale": "scale"
+      },
+      "bases": [
+        "torch.nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "num_hidden + num_in",
+            "num_hidden"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W1",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "num_hidden",
+            "num_hidden"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W2",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "args": [
+            "num_hidden",
+            "num_hidden"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "W3",
+          "type": "torch.nn.Linear"
+        },
+        {
+          "name": "act",
+          "type": "torch.nn.GELU"
+        },
+        {
+          "args": [
+            "num_hidden",
+            "num_hidden * 4"
+          ],
+          "name": "dense",
+          "type": "PositionWiseFeedForward"
+        },
+        {
+          "args": [
+            "dropout"
+          ],
+          "name": "dropout1",
+          "type": "torch.nn.Dropout"
+        },
+        {
+          "args": [
+            "dropout"
+          ],
+          "name": "dropout2",
+          "type": "torch.nn.Dropout"
+        },
+        {
+          "args": [
+            "num_hidden"
+          ],
+          "name": "norm1",
+          "type": "torch.nn.LayerNorm"
+        },
+        {
+          "args": [
+            "num_hidden"
+          ],
+          "name": "norm2",
+          "type": "torch.nn.LayerNorm"
+        }
+      ],
+      "class_name": "DecLayer",
+      "contract_key": "sparse_models.ligandmpnn_dec",
+      "disposition": "native_candidate",
+      "expected_op": "edge_message_reduce_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "h_V"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "h_E"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask_V"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask_attend"
+          }
+        ],
+        "raw": "(self, h_V, h_E, mask_V = None, mask_attend = None)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_hidden"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_in"
+          },
+          {
+            "annotation": null,
+            "default": "0.1",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dropout"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_heads"
+          },
+          {
+            "annotation": null,
+            "default": "30",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "scale"
+          }
+        ],
+        "raw": "(self, num_hidden, num_in, dropout = 0.1, num_heads = None, scale = 30)",
+        "return_annotation": null
+      },
+      "module_path": "LigandMPNN.model_utils",
+      "plugin": "sparse_models",
+      "qualname": "DecLayer",
+      "source_file": "model_utils.py"
+    }
+  ],
+  "commit": "663d5d9",
+  "family": "ligandmpnn",
+  "package": "ligandmpnn",
+  "schema_version": 1,
+  "source_kind": "source_ast",
+  "trigger_modules": [
+    "LigandMPNN.model_utils",
+    "protein_mpnn_utils"
+  ],
+  "upstream_repo": "LigandMPNN",
+  "version": "0.0.0"
+}
