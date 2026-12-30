@@ -604,6 +604,24 @@ _DIFF_TRANSFORMER_CONTRACT = CallContract(
     max_positional=4,
 )
 
+# The OpenFold3 token stack masks the transition separately from attention.
+# Never treat _mask_trans as a no-op or swallow alternate attention backends.
+_OF3_DIFF_TRANSFORMER_CONTRACT = CallContract(
+    name="openfold3.DiffusionTransformer.forward",
+    accepted_params={
+        "a": ("a",), "s_cond": ("s",), "z_bias": ("z",), "seq_mask": ("mask",),
+        "mask_trans": ("_mask_trans",),
+    },
+    default_only_params={
+        "use_deepspeed_evo_attention": False,
+        "use_cueq_triangle_kernels": False,
+        "use_triton_triangle_kernels": False,
+        "use_lma": False,
+        "use_high_precision_attention": False,
+    },
+    max_positional=4,
+)
+
 _ATOM_TRANSFORMER_CONTRACT = CallContract(
     name="AtomTransformer.forward",
     accepted_params={
@@ -4865,6 +4883,7 @@ class DiffusionTransformerSpec:
     has_post_lnorm: bool = False
     layer_owned_adaln: bool = False
     has_stacked_ln_z: bool = False
+    openfold3_layout: bool = False
 
     def __post_init__(self) -> None:
         if self.c_s_cond <= 0:
@@ -4911,12 +4930,33 @@ def _resolve_diff_adaln_and_og(blk: Any, attn: Any) -> tuple[Any | None, Any | N
     return a_adaln, a_og, layer_owned
 
 
+def _diff_conditioning_sites(
+    blk: Any, attn: Any, trans: Any, *, openfold3: bool,
+) -> tuple[Any, Any, Any, Any, bool]:
+    if openfold3:
+        # OpenFold3's linear_g is an output gate on the transition, but the
+        # sigmoid scale *inside* each AdaLN. Its linear_s is the shift.
+        return (
+            _get_sub(attn, ("layer_norm_a",)), _get_linear(attn, ("linear_ada_out",)),
+            _get_sub(trans, ("layer_norm",)), _get_linear(trans, ("linear_g",)), False,
+        )
+    ad, og, layer_owned = _resolve_diff_adaln_and_og(blk, attn)
+    return ad, og, _get_sub(trans, _DIFF_ADALN_ATTRS), _get_og_linear(trans), layer_owned
+
+
+def _diff_adaln_projections(ad: Any, *, openfold3: bool) -> tuple[Any, Any]:
+    if openfold3:
+        return _get_linear(ad, ("linear_g",)), _get_linear(ad, ("linear_s",))
+    return _get_linear(ad, _DIFF_GAMMA_ATTRS), _get_linear(ad, _DIFF_BETA_ATTRS)
+
+
 def _validate_adaln_site(
     ad: Any,
     og: Any,
     *,
     c_s: int,
     c_s_cond: int,
+    openfold3: bool = False,
 ) -> tuple[bool, int]:
     """Validate AdaLN norm & projections for possibly asymmetric ``(c_s_cond -> c_s)``."""
     a_norm = _get_sub(ad, ("a_norm", "norm_a", "ln_a", "layernorm_a", "layer_norm_a"))
@@ -4925,9 +4965,10 @@ def _validate_adaln_site(
     ):
         return False, 0
     ln_s = _get_norm(ad, _DIFF_LN_S_ATTRS)
-    gamma = _get_linear(ad, _DIFF_GAMMA_ATTRS)
-    beta = _get_linear(ad, _DIFF_BETA_ATTRS)
+    gamma, beta = _diff_adaln_projections(ad, openfold3=openfold3)
     if ln_s is None or gamma is None or beta is None or og is None:
+        return False, 0
+    if openfold3 and (gamma.bias is None or og.bias is None):
         return False, 0
     if _is_nonzero_bias(getattr(ln_s, "bias", None)) or beta.bias is not None:
         return False, 0
@@ -5012,10 +5053,11 @@ def detect_diffusion_transformer_module(
     tf = _infer_trans_factor(int(st_h0), c_s)
     if tf is None:
         return None
-    a_adaln0, a_og0, layer_owned0 = _resolve_diff_adaln_and_og(blk0, attn0)
+    of3 = type(mod).__module__.startswith("openfold3.") and hasattr(attn0, "linear_ada_out")
+    a_adaln0, a_og0, _, _, layer_owned0 = _diff_conditioning_sites(blk0, attn0, trans0, openfold3=of3)
     if a_adaln0 is None or a_og0 is None:
         return None
-    ok_ad0, c_s_cond = _validate_adaln_site(a_adaln0, a_og0, c_s=c_s, c_s_cond=0)
+    ok_ad0, c_s_cond = _validate_adaln_site(a_adaln0, a_og0, c_s=c_s, c_s_cond=0, openfold3=of3)
     if not ok_ad0:
         return None
     ln_s0 = _get_norm(a_adaln0, _DIFF_LN_S_ATTRS)
@@ -5103,13 +5145,37 @@ def detect_diffusion_transformer_module(
                 return None
             if ln_z is not None and _is_nonzero_bias(getattr(ln_z, "bias", None)):
                 return None
-        a_adaln, a_og, _ = _resolve_diff_adaln_and_og(blk, attn)
-        t_adaln = _get_sub(trans, _DIFF_ADALN_ATTRS)
-        t_og = _get_og_linear(trans)
+        a_adaln, a_og, t_adaln, t_og, _ = _diff_conditioning_sites(blk, attn, trans, openfold3=of3)
         if a_adaln is None or t_adaln is None or a_og is None or t_og is None:
             return None
+        if of3:
+            mha = getattr(attn, "mha", None)
+            if (
+                not getattr(attn, "use_ada_layer_norm", False)
+                or not getattr(mha, "gating", False)
+                or getattr(mha, "no_heads", None) != h_s
+                or getattr(mha, "c_hidden", None) != d_s
+                or getattr(attn, "inf", None) != -attn_mask_bias
+                or any((lin.in_features, lin.out_features) != (c_s, hd) for lin in (k_lin, v_lin, g_lin))
+                or any(getattr(lin, "precision", None) is not None for lin in blk.modules())
+                or not isinstance(getattr(getattr(trans, "swiglu", None), "swish", None), nn.SiLU)
+                or precomp or has_stacked_ln_z or has_go_bias0 or is_dbl0
+                or has_qk_norm0 or has_post_ln0
+            ):
+                return None
+            # The fused stack has one epsilon and no normalization offsets.
+            if ln_z is None or ln_z.weight is None or ln_z.weight.shape != (c_z,):
+                return None
+            norms = [ln_z]
+            for ad in (a_adaln, t_adaln):
+                norm_s = _get_norm(ad, ("layer_norm_s",))
+                if norm_s is None or norm_s.weight is None or norm_s.weight.shape != (c_s_cond,):
+                    return None
+                norms.extend((norm_s, getattr(ad, "layer_norm_a", None)))
+            if any(getattr(n, "eps", None) != eps or getattr(n, "bias", None) is not None for n in norms):
+                return None
         for ad, og in ((a_adaln, a_og), (t_adaln, t_og)):
-            ok_ad, _ = _validate_adaln_site(ad, og, c_s=c_s, c_s_cond=c_s_cond)
+            ok_ad, _ = _validate_adaln_site(ad, og, c_s=c_s, c_s_cond=c_s_cond, openfold3=of3)
             if not ok_ad:
                 return None
         ln_sb = _get_norm(a_adaln, _DIFF_LN_S_ATTRS)
@@ -5135,13 +5201,15 @@ def detect_diffusion_transformer_module(
         has_post_lnorm=has_post_ln0,
         layer_owned_adaln=layer_owned0,
         has_stacked_ln_z=has_stacked_ln_z,
+        openfold3_layout=of3,
     )
 
 
-def _extract_diff_adaln(dst: dict[str, Any], prefix: str, adaln: Any) -> None:
+def _extract_diff_adaln(dst: dict[str, Any], prefix: str, adaln: Any, *, openfold3: bool = False) -> None:
     _put_norm(dst, f"{prefix}.ln_s", _get_norm(adaln, _DIFF_LN_S_ATTRS))
-    _put_linear(dst, f"{prefix}.gamma", _get_linear(adaln, _DIFF_GAMMA_ATTRS))
-    _put_linear(dst, f"{prefix}.beta", _get_linear(adaln, _DIFF_BETA_ATTRS))
+    gamma, beta = _diff_adaln_projections(adaln, openfold3=openfold3)
+    _put_linear(dst, f"{prefix}.gamma", gamma)
+    _put_linear(dst, f"{prefix}.beta", beta)
 
 
 def _extract_diff_transformer_tensors(
@@ -5170,10 +5238,12 @@ def _extract_diff_transformer_tensors(
         if qk_pair is not None:
             _put_norm(out, f"{p}.apb.q_norm", qk_pair[0])
             _put_norm(out, f"{p}.apb.k_norm", qk_pair[1])
-        a_adaln, a_og, _ = _resolve_diff_adaln_and_og(blk, attn)
+        a_adaln, a_og, t_adaln, t_og, _ = _diff_conditioning_sites(
+            blk, attn, trans, openfold3=spec.openfold3_layout,
+        )
         assert a_adaln is not None and a_og is not None
         _put_linear(out, f"{p}.apb.og", a_og)
-        _extract_diff_adaln(out, f"{p}.apb.adaln", a_adaln)
+        _extract_diff_adaln(out, f"{p}.apb.adaln", a_adaln, openfold3=spec.openfold3_layout)
 
         if spec.is_double_gated:
             out[f"{p}.ct.swish.w"] = trans.swish_gate[0].weight
@@ -5181,10 +5251,9 @@ def _extract_diff_transformer_tensors(
             out[f"{p}.ct.ba.w"] = trans.b_to_a.weight
         else:
             _extract_transition(out, f"{p}.ct", trans)
-        _put_linear(out, f"{p}.ct.og", _get_og_linear(trans))
-        t_adaln = _get_sub(trans, _DIFF_ADALN_ATTRS)
+        _put_linear(out, f"{p}.ct.og", t_og)
         assert t_adaln is not None
-        _extract_diff_adaln(out, f"{p}.ct.adaln", t_adaln)
+        _extract_diff_adaln(out, f"{p}.ct.adaln", t_adaln, openfold3=spec.openfold3_layout)
         post_ln = _extract_post_lnorm(blk)
         if post_ln is not None:
             _put_norm(out, f"{p}.ct.post_ln", post_ln)
@@ -5514,7 +5583,8 @@ def patch_diffusion_transformer_module(
 
             bind_fn, bind_inst = _get_orig_sig_target(orig_attr, orig_kind, self_mod)
             bound_vals, bind_reason = _bind_contract_or_varargs(
-                bind_fn, bind_inst, args, kwargs, contract=_DIFF_TRANSFORMER_CONTRACT
+                bind_fn, bind_inst, args, kwargs,
+                contract=_OF3_DIFF_TRANSFORMER_CONTRACT if spec.openfold3_layout else _DIFF_TRANSFORMER_CONTRACT,
             )
             if bound_vals is None:
                 return _decline(f"contract:{bind_reason}")
@@ -5533,6 +5603,34 @@ def patch_diffusion_transformer_module(
             is_bias_list = isinstance(z_bias, (list, tuple)) and spec.precomputed_bias
             if not (isinstance(z_bias, torch.Tensor) or is_bias_list):
                 return _decline("non_tensor_inputs")
+            restore_query_axis = False
+            if spec.openfold3_layout:
+                # The native rollout is [query, sample, token, channel]; the
+                # kernel shares a single pair tensor across the sample batch.
+                if a.ndim not in (3, 4) or (a.ndim == 4 and a.size(0) != 1):
+                    return _decline("unsupported_query_batch")
+                if s_cond.ndim not in (2, 3, 4) or s_cond.ndim > a.ndim or z_bias.ndim > a.ndim + 1:
+                    return _decline("unsupported_shape")
+                if a.dtype not in (torch.float32, torch.bfloat16) or any(
+                    t.device != a.device or t.dtype != a.dtype for t in (s_cond, z_bias)
+                ):
+                    return _decline("unsupported_openfold3_dtype")
+                if not isinstance(bound_vals.get("mask_trans", True), bool):
+                    return _decline("invalid_mask_trans")
+                if seq_mask is not None and (
+                    not isinstance(seq_mask, torch.Tensor) or seq_mask.device != a.device
+                    or seq_mask.ndim >= a.ndim or seq_mask.dtype != a.dtype
+                ):
+                    return _decline("invalid_seq_mask")
+                if a.ndim == 4:
+                    restore_query_axis = True
+                    a = a.squeeze(0)
+                    if s_cond.ndim == 4:
+                        s_cond = s_cond.squeeze(0)
+                    if z_bias.ndim == 5:
+                        z_bias = z_bias.squeeze(0)
+                    if seq_mask is not None and seq_mask.ndim == 3:
+                        seq_mask = seq_mask.squeeze(0)
             if is_verify_declined(plugin_name, op_name, self_mod):
                 return _decline("verify_mismatch_cached")
             if a.ndim not in (2, 3) or int(a.shape[-1]) != spec.c_s:
@@ -5590,6 +5688,9 @@ def patch_diffusion_transformer_module(
                     return t.to(dtype=torch.bfloat16)
                 return t
 
+            # Hoist by the original tensor's identity/version even when the
+            # OpenFold3 query axis is squeezed for validation and dispatch.
+            z_cache_source = bound_vals["z_bias"]
             orig_z_bias = z_bias
             orig_extra_bias = extra_attn_bias
             z_bias_in: Any = z_bias
@@ -5612,7 +5713,8 @@ def patch_diffusion_transformer_module(
                 else:
                     seq_mask_in = seq_mask
                 orig_sm_shape_ref = seq_mask_in
-                sm_cls = _classify_single_mask_all_valid(seq_mask_in)
+                # Key repeated classifications by the caller's mask, not a temporary view.
+                sm_cls = _classify_single_mask_all_valid(bound_vals["seq_mask"] if restore_query_axis else seq_mask_in)
                 oracle_all_same: bool | None = None
                 capturing_now = _is_stream_capturing_device(a_in.device)
                 if sm_cls == "non_binary":
@@ -5625,6 +5727,20 @@ def patch_diffusion_transformer_module(
                         return _decline("unclassified_mask_during_capture")
                 if sm_cls == "non_binary":
                     return _decline("non_binary_seq_mask")
+                if spec.openfold3_layout:
+                    # Inference tensors have no version token. Inspect them on
+                    # each call outside capture, never cache a guessed mask.
+                    if sm_cls is None:
+                        sm_cls = "all_valid" if bool((seq_mask_in == 1).all().item()) else "opaque"
+                    if sm_cls != "all_valid":
+                        # diff_transformer_fwd masks keys, not the transition.
+                        # A fully masked row differs from OpenFold3's finite -1e9 bias.
+                        if bound_vals.get("mask_trans", True):
+                            return _decline("masked_transition_unsupported")
+                        if capturing_now or _mask_tensor_to_binary_bool(seq_mask_in) is None:
+                            return _decline("unclassified_attention_mask")
+                        if not bool(seq_mask_in.any(dim=-1).all().item()):
+                            return _decline("empty_attention_mask")
                 if seq_mask_in.ndim == 2 and int(seq_mask_in.shape[0]) != 1:
                     if int(seq_mask_in.shape[0]) != b_samples:
                         return _decline("seq_mask_batch_mismatch")
@@ -5892,7 +6008,7 @@ def patch_diffusion_transformer_module(
                             hoist_cache,
                             self_mod,
                             f"diff_precomp:{int(slab_flags)}:{spec.eps_norm}:{eff_norm_kind}",
-                            orig_z_bias,
+                            z_cache_source,
                             _compute_hoisted_raw,
                             extra_attn_bias=orig_extra_bias,
                             slab=proj_slab_v2,
@@ -5984,7 +6100,7 @@ def patch_diffusion_transformer_module(
                                 hoist_cache,
                                 self_mod,
                                 f"diff_precomp:{int(slab_flags)}:{spec.eps_norm}:v1",
-                                orig_z_bias,
+                                z_cache_source,
                                 lambda: _try_diff_precompute_biases(
                                     _materialize_raw_z(),
                                     entry.slab,
@@ -6081,6 +6197,8 @@ def patch_diffusion_transformer_module(
                     False,
                 )
                 a_out = _restore_tensor_dtype(a_out, orig_a_dtype)
+                if restore_query_axis:
+                    a_out = a_out.unsqueeze(0)
             except Exception as exc:
                 logger.debug("%s %s native dispatch failed, falling back: %s", plugin_name, op_name, exc)
                 return _decline(f"dispatch_error:{type(exc).__name__}")
