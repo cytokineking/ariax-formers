@@ -54,6 +54,7 @@ from ariax_formers.plugins.boltz2 import (
     _bf16_denoiser_enabled,
     _can_accelerate_module,
     _capture_orig_forward,
+    _classify_single_mask_all_valid,
     _detect_bias_flags,
     _extract_transition,
     _extract_trimul,
@@ -70,6 +71,7 @@ from ariax_formers.plugins.boltz2 import (
     _infer_trans_factor,
     _is_pair_mask_supported_for_native,
     _is_swiglu_transition,
+    _mask_tensor_to_binary_bool,
     _norm_has_offset,
     _op_flag_bit,
     _patch_weighted_rigid_align_symbols,
@@ -1019,6 +1021,7 @@ class ESMFold2DiffSpec:
     has_go_bias: bool = False
     returns_tuple: bool = False
     c_s_cond: int = 0
+    functional_adaln: bool = False
 
     def __post_init__(self) -> None:
         if self.c_s_cond <= 0:
@@ -1089,6 +1092,57 @@ def _ef2_gamma_dims(gamma: Any, default_c_s: int) -> tuple[int, int] | None:
     return None
 
 
+def _matches_biohub_functional_diff(mod: Any, spec: ESMFold2DiffSpec) -> bool:
+    """Validate the esm 3.4.1.post1 layout before accepting a missing LN module."""
+    import torch.nn as nn
+
+    c, cond, z = spec.c_s, spec.c_s_cond, spec.c_z
+    h, d, hidden = spec.h_s, spec.d_s, spec.single_trans_hidden
+    if not (z > 0 and h * d == c and d <= 64 and spec.eps_norm == 1e-5):
+        return False
+
+    def linear(layer: Any, inputs: int, outputs: int, bias: bool = False) -> bool:
+        return (
+            type(layer) is nn.Linear
+            and layer.weight.shape == (outputs, inputs)
+            and (layer.bias is not None) == bias
+        )
+
+    for attn, tr in zip(mod.attn_blocks, mod.transition_blocks):
+        for layer in (attn, tr):
+            norm = getattr(layer, "adaln", None)
+            scale = getattr(norm, "s_scale", None)
+            if not (
+                isinstance(scale, nn.Parameter) and scale.shape == (cond,)
+                and getattr(norm, "d_model", None) == c and getattr(norm, "d_cond", None) == cond
+                and getattr(norm, "eps", None) == spec.eps_norm
+                and set(norm._modules) == {"s_gate", "s_shift"}
+                and linear(norm.s_gate, cond, c, bias=True) and linear(norm.s_shift, cond, c)
+            ):
+                return False
+        if not (
+            set(attn._modules) == {
+                "adaln", "q_proj", "kv_proj", "g_proj", "out_proj", "out_gate",
+                "pair_norm", "pair_bias_proj",
+            }
+            and set(tr._modules) == {"adaln", "lin_swish", "lin_out", "output_gate"}
+            and getattr(attn, "_kernel_backend", None) in (None, "fused")
+            and getattr(attn, "num_heads", None) == h and getattr(attn, "head_dim", None) == d
+            and getattr(attn, "scale", None) == d**-0.5
+            and type(attn.pair_norm) is nn.LayerNorm and attn.pair_norm.normalized_shape == (z,)
+            and attn.pair_norm.eps == spec.eps_norm
+            and attn.pair_norm.weight is not None and attn.pair_norm.bias is not None
+            and linear(attn.pair_bias_proj, z, h)
+            and linear(attn.q_proj, c, c, bias=True) and linear(attn.kv_proj, c, 2 * c)
+            and linear(attn.g_proj, c, c) and linear(attn.out_proj, c, c)
+            and linear(attn.out_gate, cond, c, bias=True)
+            and linear(tr.lin_swish, c, 2 * hidden) and linear(tr.lin_out, hidden, c)
+            and linear(tr.output_gate, cond, c, bias=True)
+        ):
+            return False
+    return True
+
+
 def _detect_biohub_esmfold2_diff(mod: Any) -> ESMFold2DiffSpec | None:
     import torch.nn as nn
 
@@ -1136,7 +1190,7 @@ def _detect_biohub_esmfold2_diff(mod: Any) -> ESMFold2DiffSpec | None:
         return None
     ln_s, gamma, beta = _get_ef2_adaln_parts(a_adaln)
     gdims = _ef2_gamma_dims(gamma, c_s)
-    if ln_s is None or gdims is None or beta is None:
+    if gdims is None or beta is None:
         return None
     c_s_cond, g_out = gdims
     if g_out != c_s or int(beta.in_features) != c_s_cond or int(beta.out_features) != c_s:
@@ -1159,8 +1213,9 @@ def _detect_biohub_esmfold2_diff(mod: Any) -> ESMFold2DiffSpec | None:
     tf = st_hidden // c_s
     if tf not in (2, 4):
         return None
-    eps = float(getattr(ln_s, "eps", getattr(mod, "eps", 1e-5)))
-    return ESMFold2DiffSpec(
+    norm = a_adaln if ln_s is None else ln_s
+    eps = float(getattr(norm, "eps", getattr(mod, "eps", 1e-5)))
+    spec = ESMFold2DiffSpec(
         n_blocks=len(attn_blocks),
         c_s=c_s,
         c_z=c_z,
@@ -1175,7 +1230,11 @@ def _detect_biohub_esmfold2_diff(mod: Any) -> ESMFold2DiffSpec | None:
         has_go_bias=(g_lin.bias is not None) or (o_lin.bias is not None),
         returns_tuple=True,
         c_s_cond=c_s_cond,
+        functional_adaln=ln_s is None,
     )
+    if spec.functional_adaln and not _matches_biohub_functional_diff(mod, spec):
+        return None
+    return spec
 
 
 def _detect_hf_esmfold2_diff(mod: Any) -> ESMFold2DiffSpec | None:
@@ -1323,12 +1382,19 @@ def detect_esmfold2_diff_module(mod: Any) -> ESMFold2DiffSpec | None:
     )
 
 
-def _extract_ef2_adaln(dst: dict[str, Any], prefix: str, adaln: Any) -> None:
+def _extract_ef2_adaln(
+    dst: dict[str, Any], prefix: str, adaln: Any, *, functional: bool = False
+) -> None:
     import torch
     import torch.nn as nn
 
-    ln_s, gamma, beta = _get_ef2_adaln_parts(adaln)
-    _put_norm(dst, f"{prefix}.ln_s", ln_s)
+    if functional:
+        # s_scale weights F.layer_norm(s), not a diagonal gamma projection.
+        dst[f"{prefix}.ln_s.w"] = adaln.s_scale
+        gamma, beta = adaln.s_gate, adaln.s_shift
+    else:
+        ln_s, gamma, beta = _get_ef2_adaln_parts(adaln)
+        _put_norm(dst, f"{prefix}.ln_s", ln_s)
     if isinstance(gamma, nn.Linear):
         _put_linear(dst, f"{prefix}.gamma", gamma)
     elif isinstance(gamma, torch.Tensor):
@@ -1366,7 +1432,10 @@ def _extract_ef2_diff_tensors(mod: Any, spec: ESMFold2DiffSpec) -> dict[str, Any
             _put_linear(out, f"{p}.apb.g", _get_linear(attn, ("g_proj", "gate_proj", "proj_g", "linear_g")))
             _put_linear(out, f"{p}.apb.o", _get_linear(attn, ("out_proj", "o_proj", "proj_o", "linear_o")))
             _put_linear(out, f"{p}.apb.og", _get_linear(attn, ("out_gate", "output_gate", "og", "proj_og")))
-            _extract_ef2_adaln(out, f"{p}.apb.adaln", _get_sub(attn, ("adaln", "condition_norm", "norm_a")))
+            _extract_ef2_adaln(
+                out, f"{p}.apb.adaln", _get_sub(attn, ("adaln", "condition_norm", "norm_a")),
+                functional=spec.functional_adaln,
+            )
 
             lin_swish = _get_linear(trans, ("lin_swish", "gate_up_proj", "w12", "fc_in", "fc12"))
             lin_out = _get_linear(trans, ("lin_out", "down_proj", "w3", "fc3", "linear_o"))
@@ -1384,7 +1453,10 @@ def _extract_ef2_diff_tensors(mod: Any, spec: ESMFold2DiffSpec) -> dict[str, Any
                 _put_linear(out, f"{p}.ct.b", _get_linear(trans, ("fc2", "w_b", "linear_b", "b")))
                 _put_linear(out, f"{p}.ct.o", _get_linear(trans, ("fc3", "w_out", "linear_o", "o")))
             _put_linear(out, f"{p}.ct.og", _get_linear(trans, ("output_gate", "out_gate", "og", "proj_og")))
-            _extract_ef2_adaln(out, f"{p}.ct.adaln", _get_sub(trans, ("adaln", "condition_norm", "norm_a")))
+            _extract_ef2_adaln(
+                out, f"{p}.ct.adaln", _get_sub(trans, ("adaln", "condition_norm", "norm_a")),
+                functional=spec.functional_adaln,
+            )
         return out
 
     layers = _get_diff_layers(mod)
@@ -1942,6 +2014,44 @@ def _lazy_patch_child_swa_modules(container: Any, *, plugin_name: str = "esmfold
     return patched_count
 
 
+def _biohub_functional_decline(spec: ESMFold2DiffSpec, bound: Any) -> str | None:
+    """Biohub repeats one raw pair tensor and key mask across diffusion samples."""
+    import torch
+    from ariax_formers.torch.weight_cache import is_in_graph_capture
+
+    a, s = bound.values["a"], bound.values["s_cond"]
+    z, mask = bound.values["z_bias"], bound.values.get("seq_mask")
+    if bound.noop_values.get("return_intermediates"):
+        return "return_intermediates"
+    if bound.noop_values.get("beta", 0.0) is None:
+        return "unsupported_beta"
+    if is_in_graph_capture():
+        return "graph_capture"
+    samples = bound.noop_values.get("num_diffusion_samples", 1)
+    if (
+        a.ndim != 3 or a.shape[0] != samples or bound.noop_values.get("multiplicity", 1) != 1
+        or a.shape[1] == 0 or a.shape[2] != spec.c_s or s.shape[:2] != a.shape[:2] or s.ndim != 3
+    ):
+        return "unsupported_sample_layout"
+    # Rank-3 z in esm is a scalar bias per pair, not Ariax's raw [L, L, C_z].
+    length = a.shape[1]
+    if not isinstance(z, torch.Tensor) or z.shape != (1, length, length, spec.c_z):
+        return "unsupported_pair_layout"
+    if a.device.type not in ("cuda", "cpu") or s.device != a.device or z.device != a.device:
+        return "unsupported_device"
+    if a.dtype not in (torch.float32, torch.bfloat16) or s.dtype != a.dtype:
+        return "unsupported_activation_dtype"
+    if mask is not None:
+        if not isinstance(mask, torch.Tensor) or mask.shape != (1, length) or mask.device != a.device:
+            return "unsupported_mask_layout"
+        # An empty key set need not give the same softmax with finite and hard masking.
+        if _classify_single_mask_all_valid(mask) != "all_valid":
+            binary = _mask_tensor_to_binary_bool(mask)
+            if binary is None or not bool(binary.any()):
+                return "unsupported_key_mask"
+    return None
+
+
 def _dispatch_esmfold2_diff_call(
     inst: Any,
     orig_fn: Any,
@@ -2011,6 +2121,11 @@ def _dispatch_esmfold2_diff_call(
         if int(s_cond.shape[-1]) != int(spec.c_s_cond):
             record_decline(plugin_name, "diff_transformer", "s_cond_dim_mismatch")
             return _fb()
+        if spec.functional_adaln:
+            reason = _biohub_functional_decline(spec, bound)
+            if reason:
+                record_decline(plugin_name, "diff_transformer", reason)
+                return _fb()
         # Decouple list[Tensor] precomputed attention_biases acceptance from spec.precomputed_bias:
         # HF transformers 5.27.1 EsmFold2DiffusionTransformer keeps pair_bias_proj AND passes
         # attention_biases: list[Tensor].
@@ -2042,6 +2157,9 @@ def _dispatch_esmfold2_diff_call(
             return _fb()
 
         allow_fp32_cast = _bf16_denoiser_enabled()
+        if spec.functional_adaln and a.is_cuda and not allow_fp32_cast and a.dtype == torch.float32:
+            record_decline(plugin_name, "diff_transformer", "cuda_dtype_not_bf16")
+            return _fb()
         dtype_ok, (a_in, s_cond_in), (orig_a_dt, _), dt_reason = _prepare_cuda_bf16_inputs(
             (a, s_cond), allow_cast_fp32=allow_fp32_cast
         )
@@ -2174,10 +2292,22 @@ def _dispatch_esmfold2_diff_call(
                     device=a_in.device,
                     arch_id=eff_arch,
                 )
-                if a_in.is_cuda
+                if a_in.is_cuda or spec.functional_adaln
                 else None
             )
             if proj_info is not None:
+                if spec.functional_adaln and a_in.is_cuda:
+                    from ariax_formers.torch.ops import _maybe_cuda_ext
+
+                    ext = _maybe_cuda_ext(a_in)
+                    required = (
+                        "afm_torch_bias_projection_pack_v2",
+                        "afm_torch_diff_precompute_biases_v2",
+                        "afm_torch_diff_transformer_fwd",
+                    )
+                    if not all(callable(getattr(ext, name, None)) for name in required):
+                        record_decline(plugin_name, "diff_transformer", "projection_v2_unavailable")
+                        return _fb()
                 proj_slab_v2, proj_flags_v2 = proj_info
                 hoisted = _hoist_cache_get_or_compute(
                     _get_pair_bias_hoist_cache(),
@@ -2232,6 +2362,11 @@ def _dispatch_esmfold2_diff_call(
                         call_flags |= int(OpFlag.SINGLE_PRECOMPUTED_BIAS | OpFlag.SINGLE_PER_BLOCK_BIAS)
                         dispatch_slab = stripped_entry.slab
 
+        # The raw diffusion slab has norm_has_offset=False. Biohub's affine
+        # pair_norm requires the V2 projection (scale + offset) and stripped slab.
+        if dispatch_slab is None and spec.functional_adaln:
+            record_decline(plugin_name, "diff_transformer", "affine_pair_projection_unavailable")
+            return _fb()
         if dispatch_slab is None:
             def _extract_slab_weights() -> dict[str, Any]:
                 w = _extract_ef2_diff_tensors(inst, spec)
