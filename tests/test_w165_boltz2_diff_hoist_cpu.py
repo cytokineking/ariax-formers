@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
 # SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Modified: cover versionless Boltz-2 masks during graph capture.
 """CPU verification suite for Track W165-B:
   1. Boltz-2 Issue 2a: AtomDiffusion.preconditioned_network_forward capture in
      DiffusionGraphRunner (scalar sigma promotion, semi-static conditional copy-in
@@ -1397,8 +1398,10 @@ def test_w165_fix_p1_18_fused_single_seq_fp32_bias_and_ln_gates(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("inference_mask", [False, True])
 def test_w165b_mask_oracle_warmup_capture_hoist_continuity_and_invalidation(
     monkeypatch: pytest.MonkeyPatch,
+    inference_mask: bool,
 ) -> None:
     """Fix 1: warmup->capture mask oracle clears capture declines, preserves hoist hits,
     and invalidates cleanly if a future fold flips mask provenance."""
@@ -1465,7 +1468,10 @@ def test_w165b_mask_oracle_warmup_capture_hoist_continuity_and_invalidation(
             network_condition_kwargs: dict[str, Any],
         ) -> torch.Tensor:
             # Derive a fresh mask tensor lacking _afm_mask_kind, matching Boltz-2.
-            derived_mask = network_condition_kwargs["token_pad_mask"].to(dtype=noised_atom_coords.dtype).clone()
+            with torch.inference_mode(inference_mask):
+                mask = network_condition_kwargs["token_pad_mask"]
+                derived_mask = mask.to(dtype=noised_atom_coords.dtype).clone()
+            assert torch.is_inference(derived_mask) == inference_mask
             z_bias = network_condition_kwargs["z_trunk"]
             s_cond = network_condition_kwargs["s_trunk"]
             sig = sigma.reshape(-1, 1, 1) if isinstance(sigma, torch.Tensor) else float(sigma)
@@ -1479,6 +1485,15 @@ def test_w165b_mask_oracle_warmup_capture_hoist_continuity_and_invalidation(
     monkeypatch.setattr(b2_plugin, "_has_diff_precompute_op", lambda: False)
     monkeypatch.setattr(b2_plugin, "_is_capturing_uncached", lambda *a, **kw: (False, ""))
     monkeypatch.setattr(dg, "_is_cuda_stream_capturing", lambda: capturing_state["active"])
+
+    scan = b2_plugin._scan_single_mask_uncached
+    scans: list[bool] = []
+
+    def _track_scan(mask: torch.Tensor) -> str | None:
+        scans.append(capturing_state["active"])
+        return scan(mask)
+
+    monkeypatch.setattr(b2_plugin, "_scan_single_mask_uncached", _track_scan)
 
     def _mock_diff_fwd(a_in, s_in, z_in, mask_in, *rest):
         # rest = (slab, ws, model_kind, op_flags, ...)
@@ -1590,10 +1605,10 @@ def test_w165b_mask_oracle_warmup_capture_hoist_continuity_and_invalidation(
             o0 = ad.preconditioned_network_forward(
                 a, 1.0, {"s_trunk": s, "z_trunk": z, "token_pad_mask": m_all_valid}
             )
-            assert torch.allclose(o0, torch.full_like(o0, 3.01))
         diags = b2_plugin.get_boltz2_receiver_diagnostics()["counts"]
         assert diags.get("boltz2:diff_transformer_fwd:unclassified_mask_during_capture", 0) == 0
         assert diags.get("boltz2:diff_transformer_fwd:multi_sample_mask_during_capture", 0) == 0
+        assert torch.allclose(o0, torch.full_like(o0, 3.01))
         # Capture call actually dispatched native diff_transformer_fwd with MASK_ALL_VALID!
         cap_calls = [c for c in dt_fwd_calls if c["capturing"]]
         assert len(cap_calls) == 1
@@ -1644,6 +1659,15 @@ def test_w165b_mask_oracle_warmup_capture_hoist_continuity_and_invalidation(
         assert b2_plugin.get_boltz2_receiver_diagnostics()["counts"].get(
             "boltz2:diff_transformer_fwd:multi_sample_heterogeneous_seq_mask", 0
         ) >= 1
+        assert not any(scans), "mask scan during capture"
+
+        # Ordinary eager inference should not pay for graph-only mask scans.
+        scans.clear()
+        dt_fwd_calls.clear()
+        with torch.inference_mode():
+            ad.dt(a, s, z, mask=m_all_valid[0].float())
+        assert len(dt_fwd_calls) == 1
+        assert not scans
     finally:
         b2_plugin.unpatch_module(ad)
         b2_plugin.unpatch_module(ad.dt)

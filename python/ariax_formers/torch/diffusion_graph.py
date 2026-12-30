@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
 # SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Modified: expose when graph mask classifications are being recorded.
 """Per-fold bias hoisting cache & leak-free, negative-cached CUDA Graph runner.
 
 Fixes the two core runtime issues behind slow eager denoising loops:
@@ -637,6 +638,12 @@ def _capture_mask_oracle(
     finally:
         cur.mode = prev_mode
         _MASK_ORACLE_TLS.oracle = prev_oracle
+
+
+def is_recording_capture_masks() -> bool:
+    """Return whether this thread is recording masks for warmup or refresh."""
+    oracle = getattr(_MASK_ORACLE_TLS, "oracle", None)
+    return oracle is not None and oracle.mode == "record"
 
 
 def record_capture_mask_classification(
@@ -3451,6 +3458,7 @@ __all__ = [
     "diffusion_graph_enabled",
     "hoist_scope_context",
     "is_in_diffusion_capture",
+    "is_recording_capture_masks",
     "lookup_capture_mask_classification",
     "make_pair_epoch",
     "record_capture_mask_classification",

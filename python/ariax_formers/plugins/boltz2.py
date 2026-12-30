@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
 # SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Modified: classify versionless diffusion masks when recording for capture.
 """Zero-patch PyTorch plugin for **Boltz-2** (PairformerModule, PairformerNoSeqModule, MSAModule).
 
 Structural discovery inspects submodule layout and parameter shapes (NOT class
@@ -5615,6 +5616,13 @@ def patch_diffusion_transformer_module(
                 sm_cls = _classify_single_mask_all_valid(seq_mask_in)
                 oracle_all_same: bool | None = None
                 capturing_now = _is_stream_capturing_device(a_in.device)
+                # Inference tensors have no version counter for the mask cache.
+                # Scan only while recording, never during capture or ordinary eager calls.
+                if sm_cls is None and not capturing_now and torch.is_inference(seq_mask_in):
+                    from ariax_formers.torch.diffusion_graph import is_recording_capture_masks
+
+                    if is_recording_capture_masks():
+                        sm_cls = _scan_single_mask_uncached(seq_mask_in)
                 if sm_cls == "non_binary":
                     return _decline("non_binary_seq_mask")
                 if sm_cls is None and capturing_now:
