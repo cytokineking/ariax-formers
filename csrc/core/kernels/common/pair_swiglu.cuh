@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Standalone SwiGLU / ReLU Transition, per-site LayerNorm/RMSNorm/Identity,
 // AF3 Alg. 26 AdaLN, adaLN-Zero output gating, PT_SWIGLU_V1 BH=32 streaming

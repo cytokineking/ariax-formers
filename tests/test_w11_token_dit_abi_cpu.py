@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave 11 Track A CPU/ABI/compile verification for Token DiT generalization.
 
 Verifies:
@@ -285,7 +285,8 @@ AFM_PF_OP_ATOM_KV_CHAINED = 1 << 34
 AFM_PF_OP_ATOM_KV_PARALLEL = 1 << 35
 AFM_PF_OP_ATOM_SWA_ROPE = 1 << 36
 AFM_PF_OP_DIFF_SWIGLU_SWAP_AB = 1 << 37
-AFM_PF_OP_VALID_MASK = (1 << 38) - 1
+AFM_PF_OP_SINGLE_SEQ_FP32 = 1 << 38
+AFM_PF_OP_VALID_MASK = (1 << 39) - 1
 
 
 def _make_diff_cfg(
@@ -438,7 +439,7 @@ def test_w11_abi_sizes_helpers_and_headers(tmp_path: Path):
     c_chk = tmp_path / "chk.c"
     c_chk.write_text(
         """#include "afm_pairformer_v2_api.h"
-int check(void) {
+int main(void) {
   AfmPfConfig cfg;
   for (unsigned i = 0; i < 8; ++i) cfg.reserved[i] = 0u;
   cfg.C_s = 768u;
@@ -447,7 +448,7 @@ int check(void) {
   afm_pf_set_c_s_cond(&cfg, 384u);
   if (afm_pf_get_vram_budget_bytes(&cfg) != 0x123456789ABCDEF0ULL) return 2;
   if (afm_pf_get_c_s_cond(&cfg) != 384u) return 3;
-  if (AFM_PF_OP_VALID_MASK != ((1ULL << 38) - 1ULL)) return 4;
+  if (AFM_PF_OP_VALID_MASK != ((1ULL << 39) - 1ULL)) return 4;
   return 0;
 }
 """,
@@ -455,10 +456,12 @@ int check(void) {
     )
     cc = _c_compiler()
     for std in ("-std=c99", "-std=c11"):
+        exe = tmp_path / f"chk_{std[5:]}"
         subprocess.run(
-            [cc, std, "-Wall", "-Wextra", "-Werror", f"-I{root / 'core' / 'abi'}", "-c", str(c_chk), "-o", str(tmp_path / f"chk_{std[5:]}.o")],
+            [cc, std, "-Wall", "-Wextra", "-Werror", f"-I{root / 'core' / 'abi'}", str(c_chk), "-o", str(exe)],
             check=True,
         )
+        subprocess.run([str(exe)], check=True)
 
     # Verify CUDA-stub compile of engine + headers under every available C++20 compiler.
     stub_inc = tmp_path / "cuda_stub"
@@ -926,4 +929,4 @@ def test_w11_source_hygiene_and_p0_fixes():
     assert "cudaMalloc" not in kabsch_fn
     assert "cusolver" not in kabsch_fn.lower()
     # Check SPDX header on this test file itself
-    assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1" in Path(__file__).read_text(encoding="utf-8")
+    assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2" in Path(__file__).read_text(encoding="utf-8")

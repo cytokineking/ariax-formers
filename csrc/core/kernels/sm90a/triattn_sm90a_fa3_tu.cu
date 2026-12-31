@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 // Production Hopper sm_90a TriAttn B2 ABI (exact-BF16 winners: fa3_b2_kr2_bk128,
 // fa3_b2_kr1_bk256 for L <= 256, and fa3_b2_rs64 opt-in via TC2_TRUNK_SM90_FA3_B2_RS64=1 / mode=3).
 #include "triattn_sm90a_fa3.cuh"

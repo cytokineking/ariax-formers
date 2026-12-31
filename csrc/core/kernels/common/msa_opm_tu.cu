@@ -1,18 +1,18 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Native shallow-MSA (N_msa in [1, 8]) & factored frozen-weight OPM kernels
 // conforming to abi/tc2_arch_ops.h (C_m=256, C_z=128, C_o=32, H=8, D=32).
 //
 // Uses capture-safe cublasGemmEx / cublasGemmStridedBatchedEx BF16 Tensor-Core
-// GEMMs via tc2_fj_runtime::ScopedCublasHandle (zero raw cublasCreate/cudaMalloc
+// GEMMs via afm::cuda::ScopedCublasHandle (zero raw cublasCreate/cudaMalloc
 // in hot or captured paths; caller must invoke tc2_trunk_msa_opm_warmup(dev)
 // outside capture and supply the XLA-owned 32 MiB ctx->cublas_ws_ptr for graph
 // recording).
 //
 // Weight slab sublayer layouts (256B-aligned, matching tc2_weight_layout.hpp
 // and weight_pack_tu.cu:pack_aux_sublayers raw copy-through in Haiku [in, out]
-// order — distinct from FoldJet [out, in] TriMul/TriAttn views):
+// order — distinct from transposed [out, in] TriMul/TriAttn views):
 //   OPM (297,728 B):
 //     +0x00000: ln_scale[256] f32 + ln_offset[256] f32      (2,048 B)
 //     +0x00800: w_l[256, 32] bf16                           (16,384 B)
@@ -54,7 +54,7 @@
 #include "abi/tc2_arch_ops.h"
 #include "abi/tc2_weights_abi.h"
 #include "msa_opm_mxfp8.hpp"
-#include "tc2_fj_capture_safe.cuh"
+#include "../../core/afm_cuda_runtime.cuh"
 
 #if defined(TC2_HAS_CUDA) && (TC2_ARCH_ID == 90)
 namespace tc2::trunk::opm_sm90a {
@@ -5335,7 +5335,7 @@ Tc2Status opm_fwd_native(const Tc2OpmFwdArgs* args) {
     }
   } else {
     const int dev = static_cast<int>(args->ctx->device_ordinal);
-    tc2_fj_runtime::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
+    afm::cuda::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
     cublasHandle_t cub = ch.get();
     if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
     for (int s = 0; s < S; ++s) {
@@ -6384,7 +6384,7 @@ Tc2Status opm_bwd_native(const Tc2OpmBwdArgs* args) {
       opm_r_times_w_factored_kernel<<<grw, 128, 0, stream>>>(
           R_buf, w.w_out, T_buf, seq_m, msa_m, S, L);
     } else {
-      tc2_fj_runtime::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
+      afm::cuda::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
       cublasHandle_t cub = ch.get();
       if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
       for (int s = 0; s < S; ++s) {
@@ -6513,7 +6513,7 @@ Tc2Status opm_bwd_native(const Tc2OpmBwdArgs* args) {
   }
 
   // Recompute T_buf via cuBLAS strided-batched Tensor-Core GEMMs!
-  tc2_fj_runtime::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
+  afm::cuda::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
   cublasHandle_t cub = ch.get();
   if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
   for (int s = 0; s < S; ++s) {
@@ -6626,7 +6626,7 @@ Tc2Status msa_row_fwd_native(const Tc2MsaRowFwdArgs* args) {
   const MsaRowWeights w = unpack_msa_row_weights(args->ctx->weight_slab_base, args->weights->offset);
   cudaStream_t stream = static_cast<cudaStream_t>(args->ctx->stream);
   const int dev = static_cast<int>(args->ctx->device_ordinal);
-  tc2_fj_runtime::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
+  afm::cuda::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
   cublasHandle_t cub = ch.get();
   if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
 
@@ -6779,7 +6779,7 @@ Tc2Status msa_row_bwd_native(const Tc2MsaRowBwdArgs* args) {
   const MsaRowWeights w = unpack_msa_row_weights(args->ctx->weight_slab_base, args->weights->offset);
   cudaStream_t stream = static_cast<cudaStream_t>(args->ctx->stream);
   const int dev = static_cast<int>(args->ctx->device_ordinal);
-  tc2_fj_runtime::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
+  afm::cuda::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
   cublasHandle_t cub = ch.get();
   if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
 
@@ -6949,7 +6949,7 @@ Tc2Status msa_col_fwd_native(const Tc2MsaColFwdArgs* args) {
   }
 
   const int dev = static_cast<int>(args->ctx->device_ordinal);
-  tc2_fj_runtime::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
+  afm::cuda::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
   cublasHandle_t cub = ch.get();
   if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
 
@@ -7080,7 +7080,7 @@ Tc2Status msa_col_bwd_native(const Tc2MsaColBwdArgs* args) {
   }
 
   const int dev = static_cast<int>(args->ctx->device_ordinal);
-  tc2_fj_runtime::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
+  afm::cuda::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
   cublasHandle_t cub = ch.get();
   if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
 
@@ -7265,7 +7265,7 @@ Tc2Status msa_trans_fwd_native(const Tc2MsaTransFwdArgs* args) {
   if (!sb.alloc(me, &mn) || !sb.alloc(he, &h) || !sb.alloc(me, &op)) return TC2_ERR_OOM;
 
   const int dev = static_cast<int>(args->ctx->device_ordinal);
-  tc2_fj_runtime::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
+  afm::cuda::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
   cublasHandle_t cub = ch.get();
   if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
 
@@ -7404,7 +7404,7 @@ Tc2Status msa_trans_bwd_native(const Tc2MsaTransBwdArgs* args) {
   if (!sb.alloc(he, &dh) || !sb.alloc(me, &dmn)) return TC2_ERR_OOM;
 
   const int dev = static_cast<int>(args->ctx->device_ordinal);
-  tc2_fj_runtime::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
+  afm::cuda::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
   cublasHandle_t cub = ch.get();
   if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
 
@@ -7690,7 +7690,7 @@ TC2_EXPORT Tc2Status tc2_trunk_msa_opm_warmup(int dev) {
   int orig_dev = 0;
   if (cudaGetDevice(&orig_dev) != cudaSuccess) return TC2_ERR_CUDA;
   if (dev != orig_dev && cudaSetDevice(dev) != cudaSuccess) return TC2_ERR_CUDA;
-  cudaError_t err = tc2_fj_runtime::ScopedCublasHandle::warmup(dev);
+  cudaError_t err = afm::cuda::ScopedCublasHandle::warmup(dev);
   Tc2Status fork_st = TC2_OK;
   if (err == cudaSuccess) {
     cudaFuncAttributes attr{};

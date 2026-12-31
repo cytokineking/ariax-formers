@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Track H5 regression tests for PyTorch PLM & Design plugins on CPU."""
 from __future__ import annotations
 
@@ -247,10 +247,14 @@ def test_esmc_hf_encoder_and_fair_esm_contracts(monkeypatch: pytest.MonkeyPatch)
         p.requires_grad_(False)
 
     fake_ah = torch.randn(5, 1, 4, d)
+    seen_sids: list[Any] = []
     monkeypatch.setattr(
         esmc_plugin,
         "_run_esmc_stack_op",
-        lambda x, sid, slab, spec, collect_all, save_for_bwd, x_out_is_fp32: (x + 1.0, fake_ah),
+        lambda x, sid, slab, spec, collect_all, save_for_bwd, x_out_is_fp32: (
+            seen_sids.append(sid),
+            (x + 1.0, fake_ah),
+        )[1],
     )
     monkeypatch.setattr(esmc_plugin, "_get_or_pack_slab", lambda mod, spec, dev: (torch.ones(16, dtype=torch.uint8), False))
 
@@ -267,8 +271,16 @@ def test_esmc_hf_encoder_and_fair_esm_contracts(monkeypatch: pytest.MonkeyPatch)
         _ = enc(x, None, [None, torch.ones(1), None, None])
         assert enc.orig_calls == 1
 
-        # Padded attention_mask fails open to preserve upstream key-only semantics!
+        # Padded attention_mask uses native AFM_ESMC_SEQID_KEY_MASK_U8 when supported.
         pad_mask = torch.tensor([[1, 1, 1, 0]])
+        _ = enc(x, pad_mask)
+        assert enc.orig_calls == 1
+        assert seen_sids[-1] is not None and seen_sids[-1].dtype == torch.uint8
+        assert seen_sids[-1].tolist() == [[1, 1, 1, 0]]
+        assert afm_contract.get_dispatch_stats()["by_plugin"]["esmc"]["total_dispatches"] == 2
+
+        # Without KEY_MASK_U8 support, padded attention_mask fails open cleanly.
+        monkeypatch.setattr(esmc_plugin, "_esmc_key_mask_u8_supported", lambda _dev: False)
         _ = enc(x, pad_mask)
         assert enc.orig_calls == 2
     finally:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Zero-compile PEP 427 multi-arch wheel assembler for ``ariax-formers``.
 
 Packages:
@@ -73,11 +73,23 @@ GITHUB_REPO = "cytokineking/ariax-formers"
 REQUIRED_LICENSE_FILES: tuple[str, ...] = (
     "LICENSE",
     "AGENTS.md",
+    "CLAUDE.md",
     "LICENSES/THIRD_PARTY_NOTICES.md",
-    "LICENSES/THIRD_PARTY_LICENSE_APACHE2.txt",
     "LICENSES/THIRD_PARTY_LICENSE_FOLDJET_MIT.txt",
+)
+FORBIDDEN_LICENSE_FILES: tuple[str, ...] = (
+    "LICENSES/THIRD_PARTY_LICENSE_APACHE2.txt",
     "LICENSES/THIRD_PARTY_NOTICE_ANTHROPIC.txt",
 )
+_FORBIDDEN_LICENSE_BASENAMES = frozenset(Path(p).name for p in FORBIDDEN_LICENSE_FILES)
+
+
+def _is_forbidden_license_name(name: str) -> bool:
+    low = name.lower()
+    return any(
+        low == bad.lower() or low.startswith(bad.lower() + ".")
+        for bad in _FORBIDDEN_LICENSE_BASENAMES
+    )
 _BRIDGE_CSRC_DIRS: tuple[str, ...] = (
     "csrc/torch_ext",
     "csrc/core/abi",
@@ -86,13 +98,49 @@ _BRIDGE_CSRC_FILES: tuple[str, ...] = (
     "csrc/core/kernels/common/ecosystem_ext.cuh",
 )
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"})
-_REPO_BLOB_FILES = frozenset({"LICENSE", "AGENTS.md", "pyproject.toml", "setup.py", "MANIFEST.in", "README.md"})
+_REPO_BLOB_FILES = frozenset({"LICENSE", "AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "CHANGELOG.md", "pyproject.toml", "setup.py", "MANIFEST.in", "README.md"})
 _MD_LINK_TARGET_RE = re.compile(r"(\]\()([^)\s]+)(\))")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 
 _FIXED_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
 _EXCLUDED_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
-_EXCLUDED_SUFFIXES = frozenset({".pyc", ".pyo", ".pyd", ".lock", ".o", ".so", ".dylib"})
+_PYTHON_ALLOWED_SUFFIXES = frozenset({".py", ".pyi"})
+_PYTHON_ALLOWED_NAMES = frozenset({"py.typed"})
+_BRIDGE_CSRC_ALLOWED_SUFFIXES = frozenset({
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cu",
+    ".cuh",
+    ".h",
+    ".hpp",
+    ".inc",
+    ".metal",
+    ".mm",
+    ".ver",
+    ".txt",
+    ".md",
+})
+_EXCLUDED_SUFFIXES = frozenset({
+    ".pyc",
+    ".pyo",
+    ".pyd",
+    ".lock",
+    ".o",
+    ".so",
+    ".dylib",
+    ".bak",
+    ".orig",
+    ".log",
+    ".ptx",
+    ".cubin",
+    ".fatbin",
+    ".air",
+    ".metallib",
+    ".csv",
+    ".json",
+    ".env",
+})
 _LEAKED_PATH_PATTERNS = (
     re.compile(rb"/Users/[A-Za-z0-9_.\-]+"),
     re.compile(rb"/home/[A-Za-z0-9_.\-]+"),
@@ -155,7 +203,15 @@ def core_so_name(arch_tag: str, major: int = CORE_SONAME_MAJOR) -> str:
     return f"libariax_formers_core_{arch_tag}.so.{int(major)}"
 
 
-def torch_bridge_so_name(short_torch_ver: str, abi_tag: str) -> str:
+def jax_ffi_so_name(arch_tag: str | None = None) -> str:
+    if arch_tag is None:
+        return JAX_FFI_SO_NAME
+    if arch_tag not in SUPPORTED_ARCHES:
+        raise ValueError(f"Unsupported arch tag {arch_tag!r}; expected one of {SUPPORTED_ARCHES}")
+    return f"libariax_formers_jax_ffi_{arch_tag}.so"
+
+
+def torch_bridge_so_name(short_torch_ver: str, abi_tag: str, *, arch_tag: str | None = None) -> str:
     """Return honest ABI-qualified filename for a version-coupled PyTorch bridge.
 
     When *abi_tag* contains runtime metadata delimiters such as ``:``, ``|``, or
@@ -171,6 +227,10 @@ def torch_bridge_so_name(short_torch_ver: str, abi_tag: str) -> str:
     if not _SAFE_TOKEN_RE.fullmatch(s_abi):
         digest = hashlib.sha256(s_abi.encode("utf-8")).hexdigest()[:16]
         s_abi = f"abi_{digest}"
+    if arch_tag is not None:
+        if arch_tag not in SUPPORTED_ARCHES:
+            raise ValueError(f"Unsupported arch tag {arch_tag!r}; expected one of {SUPPORTED_ARCHES}")
+        return f"libariax_formers_torch_ext_torch{s_ver}_{s_abi}_{arch_tag}.so"
     return f"libariax_formers_torch_ext_torch{s_ver}_{s_abi}.so"
 
 
@@ -182,7 +242,29 @@ def parse_torch_bridge_filename(filename: str) -> tuple[str, str] | None:
     return m.group(1), m.group(2)
 
 
+def _normalize_sidecar_fields(sc: dict[str, object]) -> dict[str, object]:
+    """Normalize torch/build.py sidecar keys (torch_ver/python_tag/cuda_ver/arch) to wheel schema."""
+    out = dict(sc)
+    if "arch_tag" not in out and out.get("arch"):
+        out["arch_tag"] = str(out["arch"])
+    if "torch_version" not in out and out.get("torch_ver"):
+        out["torch_version"] = str(out["torch_ver"])
+    if "python_abi" not in out and out.get("python_tag"):
+        py_tag = str(out["python_tag"]).strip()
+        out["python_abi"] = ("cp" + py_tag.replace(".", "")) if "." in py_tag else py_tag
+    if "cuda_major" not in out and out.get("cuda_ver"):
+        cver = str(out["cuda_ver"]).strip().lower()
+        out["cuda_major"] = "cpu" if cver in ("", "none", "cpu") else cver.split(".", 1)[0]
+    return out
+
+
 def _normalize_torch_bridge_entry(entry: dict[str, object]) -> BinaryArtifactSpec:
+    entry = _normalize_sidecar_fields(entry)
+    arch_raw = entry.get("arch_tag")
+    arch_tag: str | None = str(arch_raw).strip() if arch_raw not in (None, "") else None
+    if arch_tag is not None and arch_tag not in SUPPORTED_ARCHES:
+        raise ValueError(f"Unsupported arch tag {arch_tag!r}; expected one of {SUPPORTED_ARCHES}")
+
     fn_raw = entry.get("filename")
     if isinstance(fn_raw, str) and fn_raw.strip():
         fn = Path(fn_raw).name
@@ -197,17 +279,27 @@ def _normalize_torch_bridge_entry(entry: dict[str, object]) -> BinaryArtifactSpe
     else:
         short_raw = str(entry.get("short_torch_ver") or entry.get("torch_version") or "").split("+", 1)[0]
         abi_raw = str(entry.get("torch_abi_tag") or "").strip()
-        fn = torch_bridge_so_name(short_raw, abi_raw)
+        fn = torch_bridge_so_name(short_raw, abi_raw, arch_tag=arch_tag)
         parsed = parse_torch_bridge_filename(fn)
 
     if parsed is None:
         raise ValueError(
             f"Honest PyTorch bridge filename {fn!r} must match "
-            "'libariax_formers_torch_ext_torch<short_ver>_<abi_tag>.so'."
+            "'libariax_formers_torch_ext_torch<short_ver>_<abi_tag>[_<arch>].so'."
         )
     short_ver, file_abi_tag = parsed
+    if arch_tag is None:
+        for cand_arch in SUPPORTED_ARCHES:
+            if file_abi_tag.endswith(f"_{cand_arch}"):
+                arch_tag = cand_arch
+                break
+    clean_file_abi_tag = (
+        file_abi_tag[: -(len(arch_tag) + 1)]
+        if arch_tag is not None and file_abi_tag.endswith(f"_{arch_tag}")
+        else file_abi_tag
+    )
     torch_version = str(entry.get("torch_version") or short_ver.replace("_", "."))
-    torch_abi_tag = str(entry.get("torch_abi_tag") or file_abi_tag)
+    torch_abi_tag = str(entry.get("torch_abi_tag") or clean_file_abi_tag)
     python_abi = str(entry["python_abi"]) if entry.get("python_abi") is not None else None
     cuda_major = str(entry["cuda_major"]) if entry.get("cuda_major") is not None else None
     abi_version = int(entry["abi_version"]) if entry.get("abi_version") is not None else 1
@@ -215,7 +307,7 @@ def _normalize_torch_bridge_entry(entry: dict[str, object]) -> BinaryArtifactSpe
         filename=fn,
         expected_soname=fn,
         kind="torch_ext",
-        arch_tag=None,
+        arch_tag=arch_tag,
         require_origin_rpath=True,
         optional=False,
         abi_stable=False,
@@ -235,6 +327,7 @@ def expected_binary_specs(
     include_stable_abi3: bool = True,
     include_legacy_abi3: bool = True,
     torch_bridges: Sequence[dict[str, object]] = (),
+    per_arch_jax_ffi: bool = False,
 ) -> list[BinaryArtifactSpec]:
     specs = [
         BinaryArtifactSpec(
@@ -246,14 +339,28 @@ def expected_binary_specs(
         )
         for arch in arches
     ]
-    specs.append(
-        BinaryArtifactSpec(
-            filename=JAX_FFI_SO_NAME,
-            expected_soname=JAX_FFI_SO_NAME,
-            kind="jax_ffi",
-            require_origin_rpath=True,
+    if per_arch_jax_ffi:
+        for arch in arches:
+            jname = jax_ffi_so_name(arch)
+            specs.append(
+                BinaryArtifactSpec(
+                    filename=jname,
+                    expected_soname=jname,
+                    kind="jax_ffi",
+                    arch_tag=arch,
+                    require_origin_rpath=True,
+                )
+            )
+    else:
+        specs.append(
+            BinaryArtifactSpec(
+                filename=JAX_FFI_SO_NAME,
+                expected_soname=JAX_FFI_SO_NAME,
+                kind="jax_ffi",
+                arch_tag=arches[0] if len(arches) == 1 else None,
+                require_origin_rpath=True,
+            )
         )
-    )
     if include_stable_abi3:
         specs.append(
             BinaryArtifactSpec(
@@ -622,6 +729,17 @@ def audit_elf_hygiene(
                 for bad in _CORE_FORBIDDEN_NEEDED:
                     if dep == bad or dep.startswith(bad):
                         issues.append(f"Forbidden DT_NEEDED in core DSO: {dep!r}")
+            elif dep.startswith("libariax_formers_core_"):
+                if not re.fullmatch(r"libariax_formers_core_[a-z0-9]+\.so\.\d+", dep):
+                    issues.append(
+                        f"Non-canonical core DT_NEEDED in {spec.filename}: {dep!r} "
+                        "(stage & normalize core SONAME before linking bridge)"
+                    )
+                elif spec.arch_tag is not None and dep != core_so_name(spec.arch_tag):
+                    issues.append(
+                        f"Core DT_NEEDED arch mismatch in {spec.filename}: got {dep!r}, "
+                        f"expected {core_so_name(spec.arch_tag)!r}"
+                    )
             if is_strict_abi3:
                 low_dep = Path(dep).name.lower()
                 if any(low_dep.startswith(bad) for bad in _STABLE_ABI3_FORBIDDEN_NEEDED) or _VERSIONED_LIBPYTHON_RE.match(low_dep):
@@ -660,6 +778,17 @@ def fix_elf_with_patchelf(path: Path, spec: BinaryArtifactSpec) -> None:
         subprocess.run([patchelf, "--set-rpath", "$ORIGIN", str(path)], check=True)
 
 
+def _is_forbidden_artifact_name(path: Path) -> bool:
+    name = path.name
+    return (
+        name == ".DS_Store"
+        or name == ".env"
+        or name.startswith(".env.")
+        or ".so." in name
+        or path.suffix.lower() in _EXCLUDED_SUFFIXES
+    )
+
+
 def collect_python_entries(repo_root: Path) -> list[tuple[str, Path]]:
     """Collect deterministic ``(arcname, src_path)`` pairs from ``python/ariax_formers``."""
     pkg_src = repo_root / "python" / "ariax_formers"
@@ -672,7 +801,9 @@ def collect_python_entries(repo_root: Path) -> list[tuple[str, Path]]:
         rel = p.relative_to(repo_root / "python")
         if any(part in _EXCLUDED_DIR_NAMES for part in rel.parts):
             continue
-        if p.suffix in _EXCLUDED_SUFFIXES or p.name == ".DS_Store":
+        if _is_forbidden_artifact_name(p):
+            continue
+        if p.suffix.lower() not in _PYTHON_ALLOWED_SUFFIXES and p.name not in _PYTHON_ALLOWED_NAMES:
             continue
         entries.append((rel.as_posix(), p))
     return entries
@@ -692,33 +823,24 @@ def collect_bridge_csrc_entries(repo_root: Path) -> list[tuple[str, Path]]:
             rel = p.relative_to(csrc_root)
             if any(part in _EXCLUDED_DIR_NAMES for part in rel.parts):
                 continue
-            if p.suffix in _EXCLUDED_SUFFIXES or p.name == ".DS_Store":
+            if _is_forbidden_artifact_name(p) or p.suffix.lower() not in _BRIDGE_CSRC_ALLOWED_SUFFIXES:
                 continue
             entries[f"ariax_formers/_csrc/{rel.as_posix()}"] = p
     for rel_file in _BRIDGE_CSRC_FILES:
         p = repo_root / rel_file
-        if p.is_file():
+        if p.is_file() and not _is_forbidden_artifact_name(p) and p.suffix.lower() in _BRIDGE_CSRC_ALLOWED_SUFFIXES:
             rel = p.relative_to(csrc_root)
             entries[f"ariax_formers/_csrc/{rel.as_posix()}"] = p
     return sorted(entries.items())
 
 
 def collect_license_entries(repo_root: Path) -> list[tuple[str, Path]]:
-    """Collect ``(rel_arcname, src_path)`` for ``LICENSE``, ``AGENTS.md``, and ``LICENSES/**``."""
+    """Collect ``(rel_arcname, src_path)`` strictly for ``REQUIRED_LICENSE_FILES``."""
     entries: list[tuple[str, Path]] = []
-    for doc_name in ("LICENSE", "AGENTS.md"):
-        doc_path = repo_root / doc_name
-        if doc_path.is_file():
-            entries.append((doc_name, doc_path))
-    licenses_dir = repo_root / "LICENSES"
-    if licenses_dir.is_dir():
-        for p in sorted(licenses_dir.rglob("*")):
-            if not p.is_file():
-                continue
-            rel = p.relative_to(repo_root)
-            if p.name == ".DS_Store":
-                continue
-            entries.append((rel.as_posix(), p))
+    for rel in REQUIRED_LICENSE_FILES:
+        path = repo_root / rel
+        if path.is_file():
+            entries.append((rel, path))
     return entries
 
 
@@ -742,9 +864,10 @@ def _discover_torch_bridges(
                 try:
                     sc = json.loads(sidecar.read_text(encoding="utf-8"))
                     if isinstance(sc, dict):
-                        for key in ("torch_version", "short_torch_ver", "torch_abi_tag", "python_abi", "cuda_major", "abi_version"):
-                            if key in sc and key not in entry and sc[key] is not None:
-                                entry[key] = sc[key]
+                        sc_norm = _normalize_sidecar_fields(sc)
+                        for key in ("torch_version", "short_torch_ver", "torch_abi_tag", "python_abi", "cuda_major", "arch_tag", "abi_version"):
+                            if key in sc_norm and key not in entry and sc_norm[key] is not None:
+                                entry[key] = sc_norm[key]
                 except (OSError, ValueError, TypeError):
                     pass
             by_name[p.name] = entry
@@ -768,6 +891,7 @@ def build_wheel(
     torch_bridges: Sequence[dict[str, object]] | None = None,
     include_stable_abi3: bool = True,
     include_legacy_abi3: bool = True,
+    per_arch_jax_ffi: bool | None = None,
 ) -> dict[str, object]:
     """Assemble (or dry-run plan) a PEP 427 zero-compile multi-arch wheel."""
     root = repo_root or _repo_root()
@@ -797,11 +921,58 @@ def build_wheel(
     license_entries = collect_license_entries(root)
     lic_rel_set = {rel for rel, _ in license_entries}
     missing_lics = [req for req in REQUIRED_LICENSE_FILES if req not in lic_rel_set]
+    licenses_dir = root / "LICENSES"
+    lic_dir_bad: set[str] = set()
+    if licenses_dir.is_dir():
+        for p in licenses_dir.rglob("*"):
+            if not p.is_file() or p.name == ".DS_Store":
+                continue
+            rel_posix = p.relative_to(root).as_posix()
+            if (
+                _is_forbidden_license_name(p.name)
+                or _is_forbidden_artifact_name(p)
+                or rel_posix not in REQUIRED_LICENSE_FILES
+            ):
+                lic_dir_bad.add(rel_posix)
+    pkg_lic_dir = root / "python" / "ariax_formers" / "_licenses"
+    pkg_lic_rels = (
+        {
+            p.relative_to(root / "python").as_posix()
+            for p in pkg_lic_dir.rglob("*")
+            if p.is_file()
+        }
+        if pkg_lic_dir.is_dir()
+        else set()
+    )
+    all_member_rels = (
+        lic_rel_set
+        | {arcname for arcname, _ in py_entries}
+        | {arcname for arcname, _ in bridge_csrc_entries}
+        | pkg_lic_rels
+    )
+    forbidden_lics = sorted(
+        {
+            rel
+            for rel in all_member_rels
+            if rel in FORBIDDEN_LICENSE_FILES or _is_forbidden_license_name(Path(rel).name)
+        }
+        | lic_dir_bad
+        | {bad for bad in FORBIDDEN_LICENSE_FILES if (root / bad).exists()}
+    )
+    eff_per_arch_jax_ffi = (
+        bool(per_arch_jax_ffi)
+        if per_arch_jax_ffi is not None
+        else bool(
+            libs_dir is not None
+            and any((libs_dir / jax_ffi_so_name(a)).is_file() for a in arches)
+        )
+    )
     specs = expected_binary_specs(
         arches,
         include_stable_abi3=include_stable_abi3,
         include_legacy_abi3=eff_include_legacy,
         torch_bridges=discovered_bridges,
+        per_arch_jax_ffi=eff_per_arch_jax_ffi,
     )
     bin_statuses: list[dict[str, object]] = []
     present_bins: list[tuple[BinaryArtifactSpec, Path, ElfAuditResult | None]] = []
@@ -858,6 +1029,7 @@ def build_wheel(
             for k in (
                 "filename",
                 "kind",
+                "arch_tag",
                 "abi_stable",
                 "legacy_alias",
                 "abi_version",
@@ -888,6 +1060,7 @@ def build_wheel(
         "bridge_csrc_file_count": len(bridge_csrc_entries),
         "license_files": [f"{dist_info}/licenses/{rel}" for rel, _ in license_entries],
         "missing_license_files": missing_lics,
+        "forbidden_license_files": forbidden_lics,
         "binaries": bin_statuses,
         "torch_bridges": torch_bridge_summaries,
         "missing_binaries": missing_bins,
@@ -895,6 +1068,7 @@ def build_wheel(
         "ok": (
             len(hygiene_failures) == 0
             and len(missing_lics) == 0
+            and len(forbidden_lics) == 0
             and (allow_partial or len(missing_bins) == 0)
             and (dry_run or len(present_bins) > 0)
         ),
@@ -915,6 +1089,10 @@ def build_wheel(
     if missing_lics:
         raise FileNotFoundError(
             f"Missing required license/notice files in repository root: {', '.join(missing_lics)}"
+        )
+    if forbidden_lics:
+        raise ValueError(
+            f"Forbidden legacy third-party license/notice file(s) present: {', '.join(forbidden_lics)}"
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1050,6 +1228,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--no-stable-abi3", action="store_true", help="Omit optional torch/csrc/stable ABI3 bridge slot.")
     p.add_argument("--no-legacy-abi3", action="store_true", help="Omit deprecated libariax_formers_torch_ext_abi3.so slot.")
+    p.add_argument(
+        "--per-arch-jax-ffi",
+        action="store_true",
+        default=None,
+        help="Require one architecture-qualified libariax_formers_jax_ffi_<arch>.so per arch (auto-enabled if present in --libs-dir).",
+    )
     p.add_argument("--version", default=None, help="Optional PEP 440 version override.")
     p.add_argument("--python-tag", default=DEFAULT_PYTHON_TAG)
     p.add_argument("--abi-tag", default=DEFAULT_ABI_TAG)
@@ -1079,6 +1263,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             torch_bridges=bridges,
             include_stable_abi3=not bool(args.no_stable_abi3),
             include_legacy_abi3=not bool(args.no_legacy_abi3),
+            per_arch_jax_ffi=args.per_arch_jax_ffi,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         if args.json:
@@ -1098,6 +1283,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"  missing      : {', '.join(manifest['missing_binaries'])}")
         if manifest["hygiene_failures"]:
             print(f"  hygiene FAIL : {' | '.join(manifest['hygiene_failures'])}")
+        if manifest.get("forbidden_license_files"):
+            print(f"  forbidden lic: {', '.join(manifest['forbidden_license_files'])}")
     return 0 if manifest["ok"] else 2
 
 

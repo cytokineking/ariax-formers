@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification tests for Python plugins, AF3 JAX FFI wiring,
 frozen-weight Pairformer autograd, Boltz-2 MSA_OPM_AFTER_PWA gating,
 and precision_mode opt-in flags.
@@ -189,6 +189,8 @@ def _make_single_apb_w(
         w["adaln_gamma_w"] = _rng_mat(rng, (c_s, c_s))
         w["adaln_gamma_b"] = _rng_mat(rng, (c_s,), 0.02)
         w["adaln_beta_w"] = _rng_mat(rng, (c_s, c_s))
+        w["ln_z_scale"] = np.ones((c_z,), dtype=np.float32)
+        w["z_proj_w"] = _rng_mat(rng, (h_s, c_z))
         w["og_w"] = _rng_mat(rng, (c_s, c_s))
         w["og_b"] = np.full((c_s,), -2.0, dtype=np.float32)
     else:
@@ -208,33 +210,35 @@ def test_alphafold3_ffi_backend_wired_and_functional(monkeypatch: pytest.MonkeyP
         assert af3_plugin._AF3_FFI_BACKEND is not None
         assert callable(af3_plugin._AF3_FFI_BACKEND)
 
-        fake_evo = types.ModuleType("alphafold3.model.network.evoformer")
+        fake_modules = types.ModuleType("alphafold3.model.network.modules")
         fake_diff = types.ModuleType("alphafold3.model.network.diffusion_transformer")
         fallback_hits: list[str] = []
 
-        class PairformerStack:
-            def __call__(self, s, z, **kwargs):
-                fallback_hits.append("PairformerStack")
-                return s, z
+        class PairFormerIteration:
+            with_single = True
 
-        class MsaModule:
-            def __call__(self, m, z, **kwargs):
-                fallback_hits.append("MsaModule")
-                return m, z
+            def __call__(self, act, pair_mask, single_act=None, seq_mask=None, **kwargs):
+                fallback_hits.append("PairFormerIteration")
+                return act, single_act
 
-        class DiffusionTransformer:
-            def __call__(self, a, s_cond, **kwargs):
-                fallback_hits.append("DiffusionTransformer")
-                return a
+        class EvoformerIteration:
+            def __call__(self, activations, masks, **kwargs):
+                fallback_hits.append("EvoformerIteration")
+                return {"msa": activations["msa"], "pair": activations["pair"]}
 
-        fake_evo.PairformerStack = PairformerStack
-        fake_evo.MsaModule = MsaModule
-        fake_diff.DiffusionTransformer = DiffusionTransformer
+        class Transformer:
+            def __call__(self, act, mask, single_cond, pair_cond, **kwargs):
+                fallback_hits.append("Transformer")
+                return act
+
+        fake_modules.PairFormerIteration = PairFormerIteration
+        fake_modules.EvoformerIteration = EvoformerIteration
+        fake_diff.Transformer = Transformer
 
         monkeypatch.setitem(sys.modules, "alphafold3", types.ModuleType("alphafold3"))
         monkeypatch.setitem(sys.modules, "alphafold3.model", types.ModuleType("alphafold3.model"))
         monkeypatch.setitem(sys.modules, "alphafold3.model.network", types.ModuleType("alphafold3.model.network"))
-        monkeypatch.setitem(sys.modules, "alphafold3.model.network.evoformer", fake_evo)
+        monkeypatch.setitem(sys.modules, "alphafold3.model.network.modules", fake_modules)
         monkeypatch.setitem(sys.modules, "alphafold3.model.network.diffusion_transformer", fake_diff)
 
         # Explicitly simulate an active CUDA backend selection when testing AF3 CUDA FFI wiring on CPU.
@@ -242,9 +246,9 @@ def test_alphafold3_ffi_backend_wired_and_functional(monkeypatch: pytest.MonkeyP
         monkeypatch.setattr(af3_plugin.afm_backends, "get_af3_backend_ops", lambda **_kw: (None, {}))
         res = af3_plugin.patch_alphafold3()
         assert res.active
-        assert "alphafold3.model.network.evoformer.PairformerStack.__call__" in res.patched_symbols
-        assert "alphafold3.model.network.evoformer.MsaModule.__call__" in res.patched_symbols
-        assert "alphafold3.model.network.diffusion_transformer.DiffusionTransformer.__call__" in res.patched_symbols
+        assert "alphafold3.model.network.modules.PairFormerIteration.__call__" in res.patched_symbols
+        assert "alphafold3.model.network.modules.EvoformerIteration.__call__" in res.patched_symbols
+        assert "alphafold3.model.network.diffusion_transformer.Transformer.__call__" in res.patched_symbols
         assert af3_plugin._AF3_FFI_BACKEND is pf_ops.af3_ffi_backend
 
         rng = np.random.default_rng(7)
@@ -260,7 +264,12 @@ def test_alphafold3_ffi_backend_wired_and_functional(monkeypatch: pytest.MonkeyP
         }
         pf_cfg = {
             "model_kind": pf_ops.AFM_PF_MODEL_AF3,
-            "op_flags": pf_ops.AFM_PF_OP_TRANS_SWIGLU | pf_ops.AFM_PF_OP_SINGLE_APB | pf_ops.AFM_PF_OP_SINGLE_Q_BIAS,
+            "op_flags": (
+                pf_ops.AFM_PF_OP_TRANS_SWIGLU
+                | pf_ops.AFM_PF_OP_SINGLE_APB
+                | pf_ops.AFM_PF_OP_SINGLE_Q_BIAS
+                | pf_ops.AFM_PF_OP_TRIATTN_END_BIAS_NO_TRANSPOSE
+            ),
             "num_blocks": 1,
             "L": L,
             "C_z": c_z,
@@ -276,10 +285,13 @@ def test_alphafold3_ffi_backend_wired_and_functional(monkeypatch: pytest.MonkeyP
         pf_slab = pf_ops.pack_pairformer_slab_jax([pf_blk], pf_cfg)
         s = jnp.asarray(_rng_mat(rng, (L, c_s), 0.3), dtype=jnp.bfloat16)
         z = jnp.asarray(_rng_mat(rng, (L, L, c_z), 0.3), dtype=jnp.bfloat16)
+        sm = jnp.ones((L,), dtype=jnp.float32)
+        pm = jnp.ones((L, L), dtype=jnp.float32)
+        mm = jnp.ones((N_msa, L), dtype=jnp.float32)
 
-        pf_inst = PairformerStack()
+        pf_inst = PairFormerIteration()
         pf_inst._afm_packed_slab = pf_slab
-        s_out, z_out = pf_inst(s, z)
+        z_out, s_out = pf_inst(z, pm, s, sm)
         s_ref, z_ref = pf_ops.pairformer_fwd_jax(s, z, pf_slab, use_ffi=False)
         assert not fallback_hits
         np.testing.assert_allclose(np.asarray(s_out, np.float32), np.asarray(s_ref, np.float32), atol=1e-5)
@@ -291,6 +303,7 @@ def test_alphafold3_ffi_backend_wired_and_functional(monkeypatch: pytest.MonkeyP
                 "left_w": _rng_mat(rng, (c_opm, c_m)),
                 "right_w": _rng_mat(rng, (c_opm, c_m)),
                 "out_w": _rng_mat(rng, (c_z, c_opm * c_opm)),
+                "out_b": _rng_mat(rng, (c_z,), 0.02),
             },
             "msa_pwa": {
                 "ln_m_scale": np.ones((c_m,), dtype=np.float32),
@@ -308,8 +321,12 @@ def test_alphafold3_ffi_backend_wired_and_functional(monkeypatch: pytest.MonkeyP
             "pair_trans": _make_trans_w(rng, c_z, 2 * c_z),
         }
         msa_cfg = {
-            "model_kind": pf_ops.AFM_PF_MODEL_AF3,
-            "op_flags": pf_ops.AFM_PF_OP_TRANS_SWIGLU | pf_ops.AFM_PF_OP_OPM_BIAS_AFTER_MEAN,
+            "model_kind": pf_ops.AFM_PF_MODEL_MSA_PAIRFORMER,
+            "op_flags": (
+                pf_ops.AFM_PF_OP_TRANS_SWIGLU
+                | pf_ops.AFM_PF_OP_TRIATTN_END_BIAS_NO_TRANSPOSE
+                | pf_ops.AFM_PF_OP_OPM_HAS_OUT_BIAS
+            ),
             "num_blocks": 1,
             "L": L,
             "N_msa": N_msa,
@@ -325,9 +342,10 @@ def test_alphafold3_ffi_backend_wired_and_functional(monkeypatch: pytest.MonkeyP
         }
         msa_slab = pf_ops.pack_pairformer_slab_jax([msa_blk], msa_cfg)
         m = jnp.asarray(_rng_mat(rng, (N_msa, L, c_m), 0.3), dtype=jnp.bfloat16)
-        msa_inst = MsaModule()
+        msa_inst = EvoformerIteration()
         msa_inst._afm_packed_slab = msa_slab
-        m_out, zm_out = msa_inst(m, z)
+        evo_out = msa_inst({"msa": m, "pair": z}, {"msa": mm, "pair": pm})
+        m_out, zm_out = evo_out["msa"], evo_out["pair"]
         m_ref, zm_ref = pf_ops.msa_module_fwd_jax(m, z, msa_slab, use_ffi=False)
         assert not fallback_hits
         np.testing.assert_allclose(np.asarray(m_out, np.float32), np.asarray(m_ref, np.float32), atol=1e-5)
@@ -343,13 +361,12 @@ def test_alphafold3_ffi_backend_wired_and_functional(monkeypatch: pytest.MonkeyP
                 pf_ops.AFM_PF_OP_TRANS_SWIGLU
                 | pf_ops.AFM_PF_OP_SINGLE_APB
                 | pf_ops.AFM_PF_OP_SINGLE_ADALN
-                | pf_ops.AFM_PF_OP_SINGLE_PRECOMPUTED_BIAS
                 | pf_ops.AFM_PF_OP_SINGLE_Q_BIAS
             ),
             "num_blocks": 1,
             "L": L,
             "B_samples": 2,
-            "C_z": 0,
+            "C_z": c_z,
             "C_s": c_s,
             "H_s": 2,
             "D_s": 8,
@@ -357,20 +374,32 @@ def test_alphafold3_ffi_backend_wired_and_functional(monkeypatch: pytest.MonkeyP
             "norm_has_offset": False,
         }
         diff_slab = pf_ops.pack_pairformer_slab_jax([diff_blk], diff_cfg)
+        diff_inst = Transformer()
+        diff_inst._afm_packed_slab = diff_slab
+        # Unbatched 2D [L, C_s] with 1D [L] mask (matches upstream diffusion_transformer.py:139, 209-223).
+        a_2d = jnp.asarray(_rng_mat(rng, (L, c_s), 0.3), dtype=jnp.bfloat16)
+        s_cond_2d = jnp.asarray(_rng_mat(rng, (L, c_s), 0.3), dtype=jnp.bfloat16)
+        a_out_2d = diff_inst(a_2d, sm, s_cond_2d, z)
+        a_ref_2d = pf_ops.diff_transformer_fwd_jax(
+            a_2d[None, ...], s_cond_2d[None, ...], diff_slab, z_in=z, use_ffi=False
+        )[0]
+        assert not fallback_hits
+        assert a_out_2d.shape == (L, c_s)
+        np.testing.assert_allclose(np.asarray(a_out_2d, np.float32), np.asarray(a_ref_2d, np.float32), atol=1e-5)
+
+        # Batched 3D [2, L, C_s] with uniform 2D [2, L] mask.
         a = jnp.asarray(_rng_mat(rng, (2, L, c_s), 0.3), dtype=jnp.bfloat16)
         s_cond = jnp.asarray(_rng_mat(rng, (2, L, c_s), 0.3), dtype=jnp.bfloat16)
-        bias = jnp.asarray(_rng_mat(rng, (2, L, L), 0.2), dtype=jnp.bfloat16)
-        diff_inst = DiffusionTransformer()
-        diff_inst._afm_packed_slab = diff_slab
-        a_out = diff_inst(a, s_cond, pair_bias_in=bias)
-        a_ref = pf_ops.diff_transformer_fwd_jax(a, s_cond, diff_slab, pair_bias_in=bias, use_ffi=False)
+        sm_2d = jnp.ones((2, L), dtype=jnp.float32)
+        a_out = diff_inst(a, sm_2d, s_cond, z)
+        a_ref = pf_ops.diff_transformer_fwd_jax(a, s_cond, diff_slab, z_in=z, use_ffi=False)
         assert not fallback_hits
         np.testing.assert_allclose(np.asarray(a_out, np.float32), np.asarray(a_ref, np.float32), atol=1e-5)
 
         # Explicit clear disables backend dispatch cleanly.
         af3_plugin.set_af3_ffi_backend(None)
-        _ = pf_inst(s, z)
-        assert fallback_hits == ["PairformerStack"]
+        _ = pf_inst(z, pm, s, sm)
+        assert fallback_hits == ["PairFormerIteration"]
     finally:
         af3_plugin.unpatch_alphafold3()
         af3_plugin._AF3_FFI_BACKEND = saved_backend

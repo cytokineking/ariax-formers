@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification tests for Wave 12 Track B (OpenDDE-v2 C_z=512 MSA PWA & ESMC KEY_MASK_U8 / tf5).
 
 Covers:

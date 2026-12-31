@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Fused in-register / SMEM-tile W8A16 GEMM & SwiGLU-GEMM CUDA kernels:
 //   - INT8 group-128 (symmetric signed int8_t + BF16 group scale)

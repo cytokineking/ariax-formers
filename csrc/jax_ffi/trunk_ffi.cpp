@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Thin XLA FFI adapter for libariax_formers_jax_ffi_*.so (Option-1 Dual-DSO Split).
 // Architectural invariants:
@@ -84,6 +84,70 @@ inline bool ffi_buf_span_ok(const BufT& buf, uint64_t align = 0, uint64_t* out_b
     if (align > 0ULL && (base & (align - 1ULL)) != 0ULL) return false;
   }
   if (out_bytes) *out_bytes = nbytes;
+  return true;
+}
+
+template <typename BufT>
+inline bool ffi_align_u8_buf(
+    const BufT& buf, uint64_t align, uint64_t min_bytes,
+    void** out_ptr, uint64_t* out_bytes) noexcept {
+  if (!out_ptr || !out_bytes || align == 0ULL || (align & (align - 1ULL)) != 0ULL) return false;
+  uint64_t raw_bytes = 0ULL;
+  if (!ffi_buf_span_ok(buf, 1ULL, &raw_bytes)) return false;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(buf.typed_data());
+  if (base == 0ULL) return false;
+  const uintptr_t mask = static_cast<uintptr_t>(align - 1ULL);
+  const uint64_t pad = static_cast<uint64_t>((align - (base & mask)) & mask);
+  if (pad > raw_bytes) return false;
+  const uint64_t avail = raw_bytes - pad;
+  if (avail < min_bytes) return false;
+  *out_ptr = reinterpret_cast<void*>(base + pad);
+  *out_bytes = avail;
+  return true;
+}
+
+template <typename BufT>
+inline bool ffi_align_const_u8_buf(
+    const BufT& buf, uint64_t align, uint64_t min_bytes,
+    const void** out_ptr, uint64_t* out_bytes) noexcept {
+  if (!out_ptr || !out_bytes || align == 0ULL || (align & (align - 1ULL)) != 0ULL) return false;
+  uint64_t raw_bytes = 0ULL;
+  if (!ffi_buf_span_ok(buf, 1ULL, &raw_bytes)) return false;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(buf.typed_data());
+  if (base == 0ULL) return false;
+  const uintptr_t mask = static_cast<uintptr_t>(align - 1ULL);
+  const uint64_t pad = static_cast<uint64_t>((align - (base & mask)) & mask);
+  if (pad > raw_bytes) return false;
+  const uint64_t avail = raw_bytes - pad;
+  if (avail < min_bytes) return false;
+  *out_ptr = reinterpret_cast<const void*>(base + pad);
+  *out_bytes = avail;
+  return true;
+}
+
+template <typename BufT>
+inline bool ffi_align_slab_buf(
+    const BufT& buf, uint64_t align, uint64_t exact_bytes,
+    void** out_ptr, uint64_t* out_bytes) noexcept {
+  if (!out_ptr || !out_bytes || exact_bytes == 0ULL) return false;
+  uint64_t raw_bytes = 0ULL;
+  if (!ffi_buf_span_ok(buf, 1ULL, &raw_bytes)) return false;
+  if (raw_bytes != exact_bytes && raw_bytes != exact_bytes + align) return false;
+  if (!ffi_align_u8_buf(buf, align, exact_bytes, out_ptr, out_bytes)) return false;
+  *out_bytes = exact_bytes;
+  return true;
+}
+
+template <typename BufT>
+inline bool ffi_align_const_slab_buf(
+    const BufT& buf, uint64_t align, uint64_t exact_bytes,
+    const void** out_ptr, uint64_t* out_bytes) noexcept {
+  if (!out_ptr || !out_bytes || exact_bytes == 0ULL) return false;
+  uint64_t raw_bytes = 0ULL;
+  if (!ffi_buf_span_ok(buf, 1ULL, &raw_bytes)) return false;
+  if (raw_bytes != exact_bytes && raw_bytes != exact_bytes + align) return false;
+  if (!ffi_align_const_u8_buf(buf, align, exact_bytes, out_ptr, out_bytes)) return false;
+  *out_bytes = exact_bytes;
   return true;
 }
 
@@ -216,8 +280,11 @@ static ffi::Error PackSlabImpl(
   const uint32_t aid = static_cast<uint32_t>(arch_id);
   const uint32_t nb = static_cast<uint32_t>(num_blocks);
   const uint64_t need = afm_core_weight_slab_bytes(aid, nb);
-  if (out_slab->dimensions().size() != 1 || static_cast<uint64_t>(out_slab->size_bytes()) != need) {
-    return ffi::Error::InvalidArgument("pack_slab: out_slab must be exact uint8[wl_total_slab_bytes]");
+  void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  if (out_slab->dimensions().size() != 1 ||
+      !ffi_align_slab_buf(*out_slab, TC2_CACHE_ALIGN, need, &slab_p, &slab_b)) {
+    return ffi::Error::InvalidArgument("pack_slab: out_slab size/alignment mismatch");
   }
   AfmEvoSlabPackArgs args{};
   args.tm_out = {
@@ -236,8 +303,8 @@ static ffi::Error PackSlabImpl(
       te_wq.typed_data(), te_wk.typed_data(), te_wv.typed_data(), te_wg.typed_data(),
       te_wb.typed_data(), te_gb.typed_data(), te_wo.typed_data(), te_bo.typed_data(),
       te_gamma.typed_data(), te_beta.typed_data()};
-  args.out_slab = out_slab->typed_data();
-  args.out_slab_bytes = static_cast<uint64_t>(out_slab->size_bytes());
+  args.out_slab = slab_p;
+  args.out_slab_bytes = need;
   args.arch_id = aid;
   args.num_blocks = nb;
   args.fp_lo = static_cast<uint32_t>(fp_lo);
@@ -280,9 +347,19 @@ static ffi::Error PairFwdCommon(
       slab.dimensions().size() != 1 ||
       scratch_ws->dimensions().size() != 1 ||
       cublas_ws->dimensions().size() != 1 ||
-      static_cast<uint64_t>(cublas_ws->size_bytes()) < TC2_CUBLAS_WS_BYTES ||
       (tape_out && (*tape_out)->dimensions().size() != 1)) {
     return ffi::Error::InvalidArgument("pair_fwd: operand/output shape mismatch");
+  }
+  void* tape_p = nullptr;
+  uint64_t tape_b = 0ULL;
+  void* sc_p = nullptr;
+  uint64_t sc_b = 0ULL;
+  void* ws_p = nullptr;
+  uint64_t ws_b = 0ULL;
+  if (!ffi_align_u8_buf(*scratch_ws, TC2_CACHE_ALIGN, 1ULL, &sc_p, &sc_b) ||
+      !ffi_align_u8_buf(*cublas_ws, TC2_CACHE_ALIGN, TC2_CUBLAS_WS_BYTES, &ws_p, &ws_b) ||
+      (tape_out && !ffi_align_u8_buf(**tape_out, TC2_CACHE_ALIGN, 1ULL, &tape_p, &tape_b))) {
+    return ffi::Error::InvalidArgument("pair_fwd: workspace/tape buffer alignment or size violation");
   }
   if (use_dropout && (!check_dims(keep_pair_u8, {nb64, 4, L64, 128}) || !check_dims(pair_kr_f32, {1}))) {
     return ffi::Error::InvalidArgument("pair_fwd: dropout keep/kr shape mismatch");
@@ -313,23 +390,35 @@ static ffi::Error PairFwdCommon(
   }
   const uint64_t expected_slab =
       (raw_block_payload != 0) ? afm_core_block_weight_bytes(aid) : afm_core_weight_slab_bytes(aid, nb);
-  if (expected_slab == 0ULL || static_cast<uint64_t>(slab.size_bytes()) != expected_slab) {
-    return ffi::Error::InvalidArgument("pair_fwd: weight slab size mismatch");
+  const void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  if (raw_block_payload != 0) {
+    if (expected_slab == 0ULL || static_cast<uint64_t>(slab.size_bytes()) != expected_slab) {
+      return ffi::Error::InvalidArgument("pair_fwd: weight slab size mismatch");
+    }
+    slab_p = slab.typed_data();
+    slab_b = expected_slab;
+  } else {
+    if (expected_slab == 0ULL ||
+        !ffi_align_const_slab_buf(slab, TC2_CACHE_ALIGN, expected_slab, &slab_p, &slab_b)) {
+      return ffi::Error::InvalidArgument("pair_fwd: weight slab size/alignment mismatch");
+    }
+    slab_b = expected_slab;
   }
   AfmEvoFwdArgs args{};
   args.z_in = z_in.typed_data();
   args.seq_mask_u8 = seq_mask_u8.typed_data();
-  args.slab = slab.typed_data();
-  args.slab_bytes = static_cast<uint64_t>(slab.size_bytes());
+  args.slab = slab_p;
+  args.slab_bytes = slab_b;
   args.keep_pair_u8 = use_dropout ? keep_pair_u8.typed_data() : nullptr;
   args.pair_kr_f32 = use_dropout ? pair_kr_f32.typed_data() : nullptr;
   args.z_out = z_out->typed_data();
-  args.tape_out = tape_out ? (*tape_out)->typed_data() : nullptr;
-  args.tape_bytes = tape_out ? static_cast<uint64_t>((*tape_out)->size_bytes()) : 0ULL;
-  args.scratch_ws = scratch_ws->typed_data();
-  args.scratch_bytes = static_cast<uint64_t>(scratch_ws->size_bytes());
-  args.cublas_ws = cublas_ws->typed_data();
-  args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws->size_bytes());
+  args.tape_out = tape_p;
+  args.tape_bytes = tape_b;
+  args.scratch_ws = sc_p;
+  args.scratch_bytes = sc_b;
+  args.cublas_ws = ws_p;
+  args.cublas_ws_bytes = ws_b;
   args.tap_out = tap_out ? (*tap_out)->typed_data() : nullptr;
   args.block_summary = block_summary ? (*block_summary)->typed_data() : nullptr;
   args.arch_id = aid;
@@ -453,9 +542,19 @@ static ffi::Error PairBwdImpl(
       slab.dimensions().size() != 1 ||
       tape_in.dimensions().size() != 1 ||
       scratch_ws->dimensions().size() != 1 ||
-      cublas_ws->dimensions().size() != 1 ||
-      static_cast<uint64_t>(cublas_ws->size_bytes()) < TC2_CUBLAS_WS_BYTES) {
+      cublas_ws->dimensions().size() != 1) {
     return ffi::Error::InvalidArgument("pair_bwd: operand/output shape mismatch");
+  }
+  const void* tape_p = nullptr;
+  uint64_t tape_b = 0ULL;
+  void* sc_p = nullptr;
+  uint64_t sc_b = 0ULL;
+  void* ws_p = nullptr;
+  uint64_t ws_b = 0ULL;
+  if (!ffi_align_const_u8_buf(tape_in, TC2_CACHE_ALIGN, 1ULL, &tape_p, &tape_b) ||
+      !ffi_align_u8_buf(*scratch_ws, TC2_CACHE_ALIGN, 1ULL, &sc_p, &sc_b) ||
+      !ffi_align_u8_buf(*cublas_ws, TC2_CACHE_ALIGN, TC2_CUBLAS_WS_BYTES, &ws_p, &ws_b)) {
+    return ffi::Error::InvalidArgument("pair_bwd: workspace/tape buffer alignment or size violation");
   }
   if (use_dropout && (!check_dims(keep_pair_u8, {nb64, 4, L64, 128}) || !check_dims(pair_kr_f32, {1}))) {
     return ffi::Error::InvalidArgument("pair_bwd: dropout keep/kr shape mismatch");
@@ -477,23 +576,35 @@ static ffi::Error PairBwdImpl(
   }
   const uint64_t expected_slab =
       (raw_block_payload != 0) ? afm_core_block_weight_bytes(aid) : afm_core_weight_slab_bytes(aid, nb);
-  if (expected_slab == 0ULL || static_cast<uint64_t>(slab.size_bytes()) != expected_slab) {
-    return ffi::Error::InvalidArgument("pair_bwd: weight slab size mismatch");
+  const void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  if (raw_block_payload != 0) {
+    if (expected_slab == 0ULL || static_cast<uint64_t>(slab.size_bytes()) != expected_slab) {
+      return ffi::Error::InvalidArgument("pair_bwd: weight slab size mismatch");
+    }
+    slab_p = slab.typed_data();
+    slab_b = expected_slab;
+  } else {
+    if (expected_slab == 0ULL ||
+        !ffi_align_const_slab_buf(slab, TC2_CACHE_ALIGN, expected_slab, &slab_p, &slab_b)) {
+      return ffi::Error::InvalidArgument("pair_bwd: weight slab size/alignment mismatch");
+    }
+    slab_b = expected_slab;
   }
   AfmEvoBwdArgs args{};
   args.dz_out = dz_out.typed_data();
   args.seq_mask_u8 = seq_mask_u8.typed_data();
-  args.slab = slab.typed_data();
-  args.slab_bytes = static_cast<uint64_t>(slab.size_bytes());
-  args.tape_in = tape_in.typed_data();
-  args.tape_bytes = static_cast<uint64_t>(tape_in.size_bytes());
+  args.slab = slab_p;
+  args.slab_bytes = slab_b;
+  args.tape_in = tape_p;
+  args.tape_bytes = tape_b;
   args.keep_pair_u8 = use_dropout ? keep_pair_u8.typed_data() : nullptr;
   args.pair_kr_f32 = use_dropout ? pair_kr_f32.typed_data() : nullptr;
   args.dz_in = dz_in->typed_data();
-  args.scratch_ws = scratch_ws->typed_data();
-  args.scratch_bytes = static_cast<uint64_t>(scratch_ws->size_bytes());
-  args.cublas_ws = cublas_ws->typed_data();
-  args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws->size_bytes());
+  args.scratch_ws = sc_p;
+  args.scratch_bytes = sc_b;
+  args.cublas_ws = ws_p;
+  args.cublas_ws_bytes = ws_b;
   args.arch_id = aid;
   args.L = static_cast<uint32_t>(L64);
   args.N_msa = 1u;
@@ -618,8 +729,11 @@ static ffi::Error PackFullSlabImpl(
   const uint32_t aid = static_cast<uint32_t>(arch_id);
   const uint32_t nb = static_cast<uint32_t>(num_blocks);
   const uint64_t need = afm_core_weight_slab_bytes(aid, nb);
-  if (out_slab->dimensions().size() != 1 || static_cast<uint64_t>(out_slab->size_bytes()) != need) {
-    return ffi::Error::InvalidArgument("pack_full_slab: out_slab must be exact uint8[wl_total_slab_bytes]");
+  void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  if (out_slab->dimensions().size() != 1 ||
+      !ffi_align_slab_buf(*out_slab, TC2_CACHE_ALIGN, need, &slab_p, &slab_b)) {
+    return ffi::Error::InvalidArgument("pack_full_slab: out_slab size/alignment mismatch");
   }
   AfmEvoSlabPackArgs args{};
   args.tm_out = {
@@ -673,8 +787,8 @@ static ffi::Error PackFullSlabImpl(
   args.pt_b1 = pt_b1.typed_data();
   args.pt_w2 = pt_w2.typed_data();
   args.pt_b2 = pt_b2.typed_data();
-  args.out_slab = out_slab->typed_data();
-  args.out_slab_bytes = static_cast<uint64_t>(out_slab->size_bytes());
+  args.out_slab = slab_p;
+  args.out_slab_bytes = need;
   args.arch_id = aid;
   args.num_blocks = nb;
   args.fp_lo = static_cast<uint32_t>(fp_lo);
@@ -746,7 +860,6 @@ static ffi::Error EvoFwdCommon(
       slab.dimensions().size() != 1 ||
       scratch_ws->dimensions().size() != 1 ||
       cublas_ws->dimensions().size() != 1 ||
-      static_cast<uint64_t>(cublas_ws->size_bytes()) < TC2_CUBLAS_WS_BYTES ||
       (tape_out && (*tape_out)->dimensions().size() != 1) ||
       (ext_token_out && (!check_dims(**ext_token_out, {1}) || !ffi_buf_span_ok(**ext_token_out, 8)))) {
     return ffi::Error::InvalidArgument("evo_fwd: operand/output shape mismatch");
@@ -782,8 +895,13 @@ static ffi::Error EvoFwdCommon(
   const uint32_t aid = static_cast<uint32_t>(arch_id);
   const uint32_t nb = static_cast<uint32_t>(num_blocks);
   const uint64_t need_slab = afm_core_weight_slab_bytes(aid, nb);
+  const void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  if (!ffi_align_const_slab_buf(slab, TC2_CACHE_ALIGN, need_slab, &slab_p, &slab_b)) {
+    return ffi::Error::InvalidArgument("evo_fwd: weight slab size/alignment mismatch");
+  }
   if (auto herr = check_full_evo_slab_meta(
-          stream, slab.typed_data(), static_cast<uint64_t>(slab.size_bytes()), need_slab, slab_is_full_evo);
+          stream, slab_p, need_slab, need_slab, slab_is_full_evo);
       herr.failure()) {
     return herr;
   }
@@ -795,19 +913,27 @@ static ffi::Error EvoFwdCommon(
     return ffi::Error::InvalidArgument("evo_fwd: byte size overflow");
   }
   if (!ffi_ptr_aligned(m_in.typed_data(), 16ULL) || !ffi_ptr_aligned(z_in.typed_data(), 16ULL) ||
-      !ffi_ptr_aligned((*m_out).typed_data(), 16ULL) || !ffi_ptr_aligned((*z_out).typed_data(), 16ULL) ||
-      !ffi_ptr_aligned(scratch_ws->typed_data(), TC2_CACHE_ALIGN) ||
-      !ffi_ptr_aligned(cublas_ws->typed_data(), TC2_CACHE_ALIGN) ||
-      (tape_out && !ffi_ptr_aligned((*tape_out)->typed_data(), TC2_CACHE_ALIGN))) {
+      !ffi_ptr_aligned((*m_out).typed_data(), 16ULL) || !ffi_ptr_aligned((*z_out).typed_data(), 16ULL)) {
     return ffi::Error::InvalidArgument("evo_fwd: buffer alignment violation");
   }
-  void* tape_p = tape_out ? (*tape_out)->typed_data() : nullptr;
-  const uint64_t tape_b = tape_out ? static_cast<uint64_t>((*tape_out)->size_bytes()) : 0ULL;
+  void* tape_p = nullptr;
+  uint64_t tape_b = 0ULL;
+  void* sc_p = nullptr;
+  uint64_t sc_b = 0ULL;
+  void* ws_p = nullptr;
+  uint64_t ws_b = 0ULL;
+  if (!ffi_align_u8_buf(*scratch_ws, TC2_CACHE_ALIGN, 1ULL, &sc_p, &sc_b) ||
+      !ffi_align_u8_buf(*cublas_ws, TC2_CACHE_ALIGN, TC2_CUBLAS_WS_BYTES, &ws_p, &ws_b) ||
+      (tape_out && !ffi_align_u8_buf(**tape_out, TC2_CACHE_ALIGN, 1ULL, &tape_p, &tape_b))) {
+    return ffi::Error::InvalidArgument("evo_fwd: workspace/tape buffer alignment or size violation");
+  }
+  void* raw_tape_p = tape_out ? (*tape_out)->typed_data() : nullptr;
+  const uint64_t raw_tape_b = tape_out ? static_cast<uint64_t>((*tape_out)->size_bytes()) : 0ULL;
   const bool disjoint = check_disjoint_ranges(
       {
           {(*m_out).typed_data(), m_bytes},
           {(*z_out).typed_data(), z_bytes},
-          {tape_p, tape_b},
+          {raw_tape_p, raw_tape_b},
           {ext_token_out ? (*ext_token_out)->typed_data() : nullptr, ext_token_out ? sizeof(uint64_t) : 0ULL},
           {scratch_ws->typed_data(), static_cast<uint64_t>(scratch_ws->size_bytes())},
           {cublas_ws->typed_data(), static_cast<uint64_t>(cublas_ws->size_bytes())},
@@ -831,8 +957,8 @@ static ffi::Error EvoFwdCommon(
   args.z_in = z_in.typed_data();
   args.seq_mask_u8 = seq_mask_u8.typed_data();
   args.msa_mask_u8 = msa_mask_u8.typed_data();
-  args.slab = slab.typed_data();
-  args.slab_bytes = static_cast<uint64_t>(slab.size_bytes());
+  args.slab = slab_p;
+  args.slab_bytes = need_slab;
   args.keep_msa_u8 = use_dropout ? keep_msa_u8.typed_data() : nullptr;
   args.keep_pair_u8 = use_dropout ? keep_pair_u8.typed_data() : nullptr;
   args.msa_kr_f32 = use_dropout ? msa_kr_f32.typed_data() : nullptr;
@@ -841,10 +967,10 @@ static ffi::Error EvoFwdCommon(
   args.z_out = (*z_out).typed_data();
   args.tape_out = tape_p;
   args.tape_bytes = tape_b;
-  args.scratch_ws = scratch_ws->typed_data();
-  args.scratch_bytes = static_cast<uint64_t>(scratch_ws->size_bytes());
-  args.cublas_ws = cublas_ws->typed_data();
-  args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws->size_bytes());
+  args.scratch_ws = sc_p;
+  args.scratch_bytes = sc_b;
+  args.cublas_ws = ws_p;
+  args.cublas_ws_bytes = ws_b;
   args.arch_id = aid;
   args.L = L;
   args.N_msa = S;
@@ -964,14 +1090,13 @@ static ffi::Error WarmupBlasImpl(
     cudaStream_t stream,
     ffi::ResultBuffer<ffi::U8> cublas_ws) {
   if (auto abi_err = check_core_api_version(); abi_err.failure()) return abi_err;
-  if (static_cast<uint64_t>(cublas_ws->size_bytes()) < TC2_CUBLAS_WS_BYTES) {
-    return ffi::Error::InvalidArgument("warmup_blas: cublas_ws must be >= 32 MiB");
+  void* ws_p = nullptr;
+  uint64_t ws_b = 0ULL;
+  if (!ffi_align_u8_buf(*cublas_ws, TC2_CACHE_ALIGN, TC2_CUBLAS_WS_BYTES, &ws_p, &ws_b)) {
+    return ffi::Error::InvalidArgument("warmup_blas: cublas_ws must be >= 32 MiB (256B-aligned span)");
   }
   return to_ffi_err(
-      afm_core_warmup_blas(
-          to_stream_handle(stream),
-          cublas_ws->typed_data(),
-          static_cast<uint64_t>(cublas_ws->size_bytes())),
+      afm_core_warmup_blas(to_stream_handle(stream), ws_p, ws_b),
       "afm_core_warmup_blas");
 }
 
@@ -1022,8 +1147,7 @@ static ffi::Error EvoBwdCommon(
       (!tape_in && !ext_token_in) ||
       (tape_in && ext_token_in) ||
       scratch_ws->dimensions().size() != 1 ||
-      cublas_ws->dimensions().size() != 1 ||
-      static_cast<uint64_t>(cublas_ws->size_bytes()) < TC2_CUBLAS_WS_BYTES) {
+      cublas_ws->dimensions().size() != 1) {
     return ffi::Error::InvalidArgument("evo_bwd: operand/output shape mismatch");
   }
   if (ext_token_in && (ext_slot < 0 || static_cast<uint32_t>(ext_slot) >= AFM_EXT_TAPE_MAX_SLOTS)) {
@@ -1051,8 +1175,13 @@ static ffi::Error EvoBwdCommon(
   const uint32_t aid = static_cast<uint32_t>(arch_id);
   const uint32_t nb = static_cast<uint32_t>(num_blocks);
   const uint64_t need_slab = afm_core_weight_slab_bytes(aid, nb);
+  const void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  if (!ffi_align_const_slab_buf(slab, TC2_CACHE_ALIGN, need_slab, &slab_p, &slab_b)) {
+    return ffi::Error::InvalidArgument("evo_bwd: weight slab size/alignment mismatch");
+  }
   if (auto herr = check_full_evo_slab_meta(
-          stream, slab.typed_data(), static_cast<uint64_t>(slab.size_bytes()), need_slab, slab_is_full_evo);
+          stream, slab_p, need_slab, need_slab, slab_is_full_evo);
       herr.failure()) {
     return herr;
   }
@@ -1064,11 +1193,19 @@ static ffi::Error EvoBwdCommon(
     return ffi::Error::InvalidArgument("evo_bwd: byte size overflow");
   }
   if (!ffi_ptr_aligned(dm_out.typed_data(), 16ULL) || !ffi_ptr_aligned(dz_out.typed_data(), 16ULL) ||
-      !ffi_ptr_aligned((*dm_in).typed_data(), 16ULL) || !ffi_ptr_aligned((*dz_in).typed_data(), 16ULL) ||
-      (tape_in && !ffi_ptr_aligned(tape_in->typed_data(), TC2_CACHE_ALIGN)) ||
-      !ffi_ptr_aligned(scratch_ws->typed_data(), TC2_CACHE_ALIGN) ||
-      !ffi_ptr_aligned(cublas_ws->typed_data(), TC2_CACHE_ALIGN)) {
+      !ffi_ptr_aligned((*dm_in).typed_data(), 16ULL) || !ffi_ptr_aligned((*dz_in).typed_data(), 16ULL)) {
     return ffi::Error::InvalidArgument("evo_bwd: buffer alignment violation");
+  }
+  const void* tape_p = nullptr;
+  uint64_t tape_b = 0ULL;
+  void* sc_p = nullptr;
+  uint64_t sc_b = 0ULL;
+  void* ws_p = nullptr;
+  uint64_t ws_b = 0ULL;
+  if ((tape_in && !ffi_align_const_u8_buf(*tape_in, TC2_CACHE_ALIGN, 1ULL, &tape_p, &tape_b)) ||
+      !ffi_align_u8_buf(*scratch_ws, TC2_CACHE_ALIGN, 1ULL, &sc_p, &sc_b) ||
+      !ffi_align_u8_buf(*cublas_ws, TC2_CACHE_ALIGN, TC2_CUBLAS_WS_BYTES, &ws_p, &ws_b)) {
+    return ffi::Error::InvalidArgument("evo_bwd: workspace/tape buffer alignment or size violation");
   }
   const bool disjoint = check_disjoint_ranges(
       {
@@ -1098,20 +1235,20 @@ static ffi::Error EvoBwdCommon(
   args.dz_out = dz_out.typed_data();
   args.seq_mask_u8 = seq_mask_u8.typed_data();
   args.msa_mask_u8 = msa_mask_u8.typed_data();
-  args.slab = slab.typed_data();
-  args.slab_bytes = static_cast<uint64_t>(slab.size_bytes());
-  args.tape_in = tape_in ? tape_in->typed_data() : nullptr;
-  args.tape_bytes = tape_in ? static_cast<uint64_t>(tape_in->size_bytes()) : 0ULL;
+  args.slab = slab_p;
+  args.slab_bytes = need_slab;
+  args.tape_in = tape_p;
+  args.tape_bytes = tape_b;
   args.keep_msa_u8 = use_dropout ? keep_msa_u8.typed_data() : nullptr;
   args.keep_pair_u8 = use_dropout ? keep_pair_u8.typed_data() : nullptr;
   args.msa_kr_f32 = use_dropout ? msa_kr_f32.typed_data() : nullptr;
   args.pair_kr_f32 = use_dropout ? pair_kr_f32.typed_data() : nullptr;
   args.dm_in = dm_in->typed_data();
   args.dz_in = dz_in->typed_data();
-  args.scratch_ws = scratch_ws->typed_data();
-  args.scratch_bytes = static_cast<uint64_t>(scratch_ws->size_bytes());
-  args.cublas_ws = cublas_ws->typed_data();
-  args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws->size_bytes());
+  args.scratch_ws = sc_p;
+  args.scratch_bytes = sc_b;
+  args.cublas_ws = ws_p;
+  args.cublas_ws_bytes = ws_b;
   args.arch_id = aid;
   args.L = L;
   args.N_msa = S;
@@ -1205,14 +1342,13 @@ static ffi::Error WarmupAuxImpl(
     cudaStream_t stream,
     ffi::ResultBuffer<ffi::U8> cublas_ws) {
   if (auto abi_err = check_core_api_version(); abi_err.failure()) return abi_err;
-  if (static_cast<uint64_t>(cublas_ws->size_bytes()) < TC2_CUBLAS_WS_BYTES) {
-    return ffi::Error::InvalidArgument("warmup_aux: cublas_ws must be >= 32 MiB");
+  void* ws_p = nullptr;
+  uint64_t ws_b = 0ULL;
+  if (!ffi_align_u8_buf(*cublas_ws, TC2_CACHE_ALIGN, TC2_CUBLAS_WS_BYTES, &ws_p, &ws_b)) {
+    return ffi::Error::InvalidArgument("warmup_aux: cublas_ws must be >= 32 MiB (256B-aligned span)");
   }
   return to_ffi_err(
-      afm_core_warmup_aux(
-          to_stream_handle(stream),
-          cublas_ws->typed_data(),
-          static_cast<uint64_t>(cublas_ws->size_bytes())),
+      afm_core_warmup_aux(to_stream_handle(stream), ws_p, ws_b),
       "afm_core_warmup_aux");
 }
 
@@ -1285,9 +1421,10 @@ static ffi::Error PackTmpl64SlabImpl(
     return ffi::Error::InvalidArgument("pack_tmpl64: weight shape mismatch");
   }
   const uint64_t need = static_cast<uint64_t>(num_blocks) * AFM_TMPL64_BLK_BYTES + AFM_TMPL64_TAIL_BYTES;
-  uint64_t out_bytes = 0ULL;
-  if (out_slab->dimensions().size() != 1 || !ffi_buf_span_ok(*out_slab, TC2_CACHE_ALIGN, &out_bytes) ||
-      out_bytes != need) {
+  void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  if (out_slab->dimensions().size() != 1 ||
+      !ffi_align_slab_buf(*out_slab, TC2_CACHE_ALIGN, need, &slab_p, &slab_b)) {
     return ffi::Error::InvalidArgument("pack_tmpl64: out_slab size/alignment mismatch");
   }
   const auto chk_span = [](const auto& b, uint64_t a = 0) { return ffi_buf_span_ok(b, a); };
@@ -1308,7 +1445,7 @@ static ffi::Error PackTmpl64SlabImpl(
   }
   const auto ro = [](const auto& b) { return MemRange{b.typed_data(), static_cast<uint64_t>(b.size_bytes())}; };
   if (!check_disjoint_ranges(
-          {{out_slab->typed_data(), need}},
+          {{out_slab->typed_data(), static_cast<uint64_t>(out_slab->size_bytes())}},
           {ro(to_ln_is), ro(to_ln_io), ro(to_wp), ro(to_bp), ro(to_wg), ro(to_bg),
            ro(to_ln_cs), ro(to_ln_co), ro(to_wo), ro(to_bo), ro(to_wgo), ro(to_bgo),
            ro(ti_ln_is), ro(ti_ln_io), ro(ti_wp), ro(ti_bp), ro(ti_wg), ro(ti_bg),
@@ -1344,8 +1481,8 @@ static ffi::Error PackTmpl64SlabImpl(
   args.out_ln_o = out_ln_o.typed_data();
   args.out_w = out_w.typed_data();
   args.out_b = out_b.typed_data();
-  args.out_slab = out_slab->typed_data();
-  args.out_slab_bytes = out_bytes;
+  args.out_slab = slab_p;
+  args.out_slab_bytes = need;
   args.num_blocks = static_cast<uint32_t>(num_blocks);
   return to_ffi_err(
       afm_core_pack_tmpl64_slab(to_stream_handle(stream), &args),
@@ -1388,19 +1525,25 @@ static ffi::Error Tmpl64FwdCommon(
       (has_pair_mask_2d && !check_dims(pair_mask_2d_u8, {L64, L64})) ||
       (use_dropout && (!check_dims(keep_tmpl_u8, {NT, num_blocks, 4, L64, 64}) || !check_dims(pair_kr_f32, {1}))) ||
       !ffi_buf_span_ok(tmpl_in, 2) || !ffi_buf_span_ok(seq_mask_u8, 1) ||
-      !ffi_buf_span_ok(slab, TC2_CACHE_ALIGN) ||
       (has_pair_mask_2d && !ffi_buf_span_ok(pair_mask_2d_u8, 1)) ||
       (use_dropout && (!ffi_buf_span_ok(keep_tmpl_u8, 1) || !ffi_buf_span_ok(pair_kr_f32, 4))) ||
-      !ffi_buf_span_ok(*tmpl_out, 2) ||
-      !ffi_buf_span_ok(*scratch_ws, TC2_CACHE_ALIGN) ||
-      !ffi_buf_span_ok(*cublas_ws, TC2_CACHE_ALIGN) ||
-      (tape_out && !ffi_buf_span_ok(**tape_out, TC2_CACHE_ALIGN)) ||
-      static_cast<uint64_t>(cublas_ws->size_bytes()) < TC2_CUBLAS_WS_BYTES) {
+      !ffi_buf_span_ok(*tmpl_out, 2)) {
     return ffi::Error::InvalidArgument("tmpl64_fwd: operand shape/span/alignment mismatch");
   }
+  void* tape_p = nullptr;
+  uint64_t tape_b = 0ULL;
+  void* sc_p = nullptr;
+  uint64_t sc_b = 0ULL;
+  void* ws_p = nullptr;
+  uint64_t ws_b = 0ULL;
   const uint64_t need_slab = static_cast<uint64_t>(nb32) * AFM_TMPL64_BLK_BYTES + AFM_TMPL64_TAIL_BYTES;
-  if (static_cast<uint64_t>(slab.size_bytes()) < need_slab) {
-    return ffi::Error::InvalidArgument("tmpl64_fwd: weight slab too small");
+  const void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  if (!ffi_align_const_slab_buf(slab, TC2_CACHE_ALIGN, need_slab, &slab_p, &slab_b) ||
+      !ffi_align_u8_buf(*scratch_ws, TC2_CACHE_ALIGN, 1ULL, &sc_p, &sc_b) ||
+      !ffi_align_u8_buf(*cublas_ws, TC2_CACHE_ALIGN, TC2_CUBLAS_WS_BYTES, &ws_p, &ws_b) ||
+      (tape_out && !ffi_align_u8_buf(**tape_out, TC2_CACHE_ALIGN, 1ULL, &tape_p, &tape_b))) {
+    return ffi::Error::InvalidArgument("tmpl64_fwd: workspace/tape/slab buffer alignment or size violation");
   }
   const auto rng = [](const auto& b) { return MemRange{b.typed_data(), static_cast<uint64_t>(b.size_bytes())}; };
   const MemRange tape_r = tape_out ? rng(**tape_out) : MemRange{nullptr, 0ULL};
@@ -1417,17 +1560,17 @@ static ffi::Error Tmpl64FwdCommon(
   args.tmpl_in = tmpl_in.typed_data();
   args.seq_mask_u8 = seq_mask_u8.typed_data();
   args.pair_mask_2d_u8 = has_pair_mask_2d ? pair_mask_2d_u8.typed_data() : nullptr;
-  args.slab = slab.typed_data();
-  args.slab_bytes = static_cast<uint64_t>(slab.size_bytes());
+  args.slab = slab_p;
+  args.slab_bytes = need_slab;
   args.keep_tmpl_u8 = use_dropout ? keep_tmpl_u8.typed_data() : nullptr;
   args.pair_kr_f32 = use_dropout ? pair_kr_f32.typed_data() : nullptr;
   args.tmpl_out = tmpl_out->typed_data();
-  args.tape_out = tape_out ? (*tape_out)->typed_data() : nullptr;
-  args.tape_bytes = tape_out ? static_cast<uint64_t>((*tape_out)->size_bytes()) : 0ULL;
-  args.scratch_ws = scratch_ws->typed_data();
-  args.scratch_bytes = static_cast<uint64_t>(scratch_ws->size_bytes());
-  args.cublas_ws = cublas_ws->typed_data();
-  args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws->size_bytes());
+  args.tape_out = tape_p;
+  args.tape_bytes = tape_b;
+  args.scratch_ws = sc_p;
+  args.scratch_bytes = sc_b;
+  args.cublas_ws = ws_p;
+  args.cublas_ws_bytes = ws_b;
   args.L = L32;
   args.num_templates = NT32;
   args.num_blocks = nb32;
@@ -1515,17 +1658,25 @@ static ffi::Error Tmpl64BwdImpl(
       (has_pair_mask_2d && !check_dims(pair_mask_2d_u8, {L64, L64})) ||
       (use_dropout && (!check_dims(keep_tmpl_u8, {NT, num_blocks, 4, L64, 64}) || !check_dims(pair_kr_f32, {1}))) ||
       !ffi_buf_span_ok(dout, 2) || !ffi_buf_span_ok(seq_mask_u8, 1) ||
-      !ffi_buf_span_ok(slab, TC2_CACHE_ALIGN) || !ffi_buf_span_ok(tape_in, TC2_CACHE_ALIGN) ||
       (has_pair_mask_2d && !ffi_buf_span_ok(pair_mask_2d_u8, 1)) ||
       (use_dropout && (!ffi_buf_span_ok(keep_tmpl_u8, 1) || !ffi_buf_span_ok(pair_kr_f32, 4))) ||
-      !ffi_buf_span_ok(*din, 2) || !ffi_buf_span_ok(*scratch_ws, TC2_CACHE_ALIGN) ||
-      !ffi_buf_span_ok(*cublas_ws, TC2_CACHE_ALIGN) ||
-      static_cast<uint64_t>(cublas_ws->size_bytes()) < TC2_CUBLAS_WS_BYTES) {
+      !ffi_buf_span_ok(*din, 2)) {
     return ffi::Error::InvalidArgument("tmpl64_bwd: operand shape/span/alignment mismatch");
   }
+  const void* tape_p = nullptr;
+  uint64_t tape_b = 0ULL;
+  void* sc_p = nullptr;
+  uint64_t sc_b = 0ULL;
+  void* ws_p = nullptr;
+  uint64_t ws_b = 0ULL;
   const uint64_t need_slab = static_cast<uint64_t>(nb32) * AFM_TMPL64_BLK_BYTES + AFM_TMPL64_TAIL_BYTES;
-  if (static_cast<uint64_t>(slab.size_bytes()) < need_slab) {
-    return ffi::Error::InvalidArgument("tmpl64_bwd: weight slab too small");
+  const void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  if (!ffi_align_const_slab_buf(slab, TC2_CACHE_ALIGN, need_slab, &slab_p, &slab_b) ||
+      !ffi_align_const_u8_buf(tape_in, TC2_CACHE_ALIGN, 1ULL, &tape_p, &tape_b) ||
+      !ffi_align_u8_buf(*scratch_ws, TC2_CACHE_ALIGN, 1ULL, &sc_p, &sc_b) ||
+      !ffi_align_u8_buf(*cublas_ws, TC2_CACHE_ALIGN, TC2_CUBLAS_WS_BYTES, &ws_p, &ws_b)) {
+    return ffi::Error::InvalidArgument("tmpl64_bwd: workspace/tape/slab buffer alignment or size violation");
   }
   const auto rng = [](const auto& b) { return MemRange{b.typed_data(), static_cast<uint64_t>(b.size_bytes())}; };
   if (!check_disjoint_ranges(
@@ -1541,17 +1692,17 @@ static ffi::Error Tmpl64BwdImpl(
   args.dout = dout.typed_data();
   args.seq_mask_u8 = seq_mask_u8.typed_data();
   args.pair_mask_2d_u8 = has_pair_mask_2d ? pair_mask_2d_u8.typed_data() : nullptr;
-  args.slab = slab.typed_data();
-  args.slab_bytes = static_cast<uint64_t>(slab.size_bytes());
-  args.tape_in = tape_in.typed_data();
-  args.tape_bytes = static_cast<uint64_t>(tape_in.size_bytes());
+  args.slab = slab_p;
+  args.slab_bytes = need_slab;
+  args.tape_in = tape_p;
+  args.tape_bytes = tape_b;
   args.keep_tmpl_u8 = use_dropout ? keep_tmpl_u8.typed_data() : nullptr;
   args.pair_kr_f32 = use_dropout ? pair_kr_f32.typed_data() : nullptr;
   args.din = din->typed_data();
-  args.scratch_ws = scratch_ws->typed_data();
-  args.scratch_bytes = static_cast<uint64_t>(scratch_ws->size_bytes());
-  args.cublas_ws = cublas_ws->typed_data();
-  args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws->size_bytes());
+  args.scratch_ws = sc_p;
+  args.scratch_bytes = sc_b;
+  args.cublas_ws = ws_p;
+  args.cublas_ws_bytes = ws_b;
   args.L = L32;
   args.num_templates = NT32;
   args.num_blocks = nb32;
@@ -1648,9 +1799,10 @@ static ffi::Error PackExtraMsaSlabImpl(
   const uint32_t aid = static_cast<uint32_t>(arch_id);
   const uint32_t nb = static_cast<uint32_t>(num_blocks);
   const uint64_t need = afm_core_weight_slab_bytes(aid, nb);
-  uint64_t out_bytes = 0ULL;
-  if (out_slab->dimensions().size() != 1 || !ffi_buf_span_ok(*out_slab, TC2_CACHE_ALIGN, &out_bytes) ||
-      out_bytes != need) {
+  void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  if (out_slab->dimensions().size() != 1 ||
+      !ffi_align_slab_buf(*out_slab, TC2_CACHE_ALIGN, need, &slab_p, &slab_b)) {
     return ffi::Error::InvalidArgument("pack_extra_msa: out_slab size/alignment mismatch");
   }
   const auto sp = [](const auto& b, uint64_t a = 0) { return ffi_buf_span_ok(b, a); };
@@ -1668,7 +1820,7 @@ static ffi::Error PackExtraMsaSlabImpl(
   }
   const auto ro = [](const auto& b) { return MemRange{b.typed_data(), static_cast<uint64_t>(b.size_bytes())}; };
   if (!check_disjoint_ranges(
-          {{out_slab->typed_data(), need}},
+          {{out_slab->typed_data(), static_cast<uint64_t>(out_slab->size_bytes())}},
           {ro(to_wp), ro(to_bp), ro(to_wg), ro(to_bg), ro(to_wo), ro(to_bo), ro(to_wgo), ro(to_bgo),
            ro(to_gi), ro(to_bi), ro(to_go), ro(to_bo_ln),
            ro(ti_wp), ro(ti_bp), ro(ti_wg), ro(ti_bg), ro(ti_wo), ro(ti_bo), ro(ti_wgo), ro(ti_bgo),
@@ -1707,7 +1859,7 @@ static ffi::Error PackExtraMsaSlabImpl(
   args.opm_ob = opm_ob.typed_data();
   args.dummy_bf16 = dummy_bf16.typed_data();
   args.dummy_f32 = dummy_f32.typed_data();
-  args.out_slab = out_slab->typed_data();
+  args.out_slab = slab_p;
   args.out_slab_bytes = need;
   args.arch_id = aid;
   args.num_blocks = nb;
@@ -1756,29 +1908,40 @@ static ffi::Error ExtraMsaFwdCommon(
       !check_dims(*dev_err_flag_out, {1}) ||
       (use_dropout && (!check_dims(keep_extra_pair_u8, {num_blocks, 4, L64, 128}) || !check_dims(pair_kr_f32, {1}))) ||
       !ffi_buf_span_ok(z_in, 2) || !ffi_buf_span_ok(seq_mask_u8, 1) ||
-      !ffi_buf_span_ok(extra_msa_mask_u8, 1) || !ffi_buf_span_ok(slab, TC2_CACHE_ALIGN) ||
+      !ffi_buf_span_ok(extra_msa_mask_u8, 1) ||
       (use_dropout && (!ffi_buf_span_ok(keep_extra_pair_u8, 1) || !ffi_buf_span_ok(pair_kr_f32, 4))) ||
       !ffi_buf_span_ok(*z_out, 2) || !ffi_buf_span_ok(*dev_err_flag_out, 4) ||
-      (tape_out && !ffi_buf_span_ok(**tape_out, TC2_CACHE_ALIGN)) ||
       (ext_token_out && (!check_dims(**ext_token_out, {1}) || !ffi_buf_span_ok(**ext_token_out, 8))) ||
-      (tape_out && ext_token_out) ||
-      !ffi_buf_span_ok(*scratch_ws, TC2_CACHE_ALIGN) || !ffi_buf_span_ok(*cublas_ws, TC2_CACHE_ALIGN) ||
-      static_cast<uint64_t>(cublas_ws->size_bytes()) < TC2_CUBLAS_WS_BYTES) {
+      (tape_out && ext_token_out)) {
     return ffi::Error::InvalidArgument("extra_msa_fwd: operand shape/span/alignment mismatch");
+  }
+  const uint32_t aid = static_cast<uint32_t>(arch_id);
+  const uint32_t nb = nb32;
+  const uint64_t need_slab = afm_core_weight_slab_bytes(aid, nb);
+  const void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  void* tape_p = nullptr;
+  uint64_t tape_b = 0ULL;
+  void* sc_p = nullptr;
+  uint64_t sc_b = 0ULL;
+  void* ws_p = nullptr;
+  uint64_t ws_b = 0ULL;
+  if (!ffi_align_const_slab_buf(slab, TC2_CACHE_ALIGN, need_slab, &slab_p, &slab_b) ||
+      !ffi_align_u8_buf(*scratch_ws, TC2_CACHE_ALIGN, 1ULL, &sc_p, &sc_b) ||
+      !ffi_align_u8_buf(*cublas_ws, TC2_CACHE_ALIGN, TC2_CUBLAS_WS_BYTES, &ws_p, &ws_b) ||
+      (tape_out && !ffi_align_u8_buf(**tape_out, TC2_CACHE_ALIGN, 1ULL, &tape_p, &tape_b))) {
+    return ffi::Error::InvalidArgument("extra_msa_fwd: workspace/tape/slab buffer alignment or size violation");
   }
   if (ext_token_out && (ext_slot < 0 || static_cast<uint32_t>(ext_slot) >= AFM_EXT_TAPE_MAX_SLOTS)) {
     return ffi::Error::InvalidArgument("extra_msa_fwd: ext_slot out of range");
   }
-  const uint32_t aid = static_cast<uint32_t>(arch_id);
-  const uint32_t nb = nb32;
   const uint32_t eff_preset = save_for_bwd ? static_cast<uint32_t>(preset) : static_cast<uint32_t>(TC2_TAPE_TIER_0_NONE);
   uint64_t need_tape = 0ULL, need_sc = 0ULL;
   const Tc2Status pst = afm_core_extra_msa_plan_sizes_v2(
       aid, L32, nb, eff_preset, static_cast<uint8_t>(opm_first), &need_tape, &need_sc);
   if (pst != TC2_OK) return to_ffi_err(pst, "extra_msa_fwd plan");
-  if (static_cast<uint64_t>(scratch_ws->size_bytes()) < need_sc ||
-      (tape_out && static_cast<uint64_t>((*tape_out)->size_bytes()) < need_tape) ||
-      static_cast<uint64_t>(slab.size_bytes()) < afm_core_weight_slab_bytes(aid, nb)) {
+  if (sc_b < need_sc ||
+      (tape_out && tape_b < need_tape)) {
     return ffi::Error::InvalidArgument("extra_msa_fwd: buffer too small for plan/slab");
   }
   const auto rng = [](const auto& b) { return MemRange{b.typed_data(), static_cast<uint64_t>(b.size_bytes())}; };
@@ -1796,18 +1959,18 @@ static ffi::Error ExtraMsaFwdCommon(
   args.z_in = z_in.typed_data();
   args.seq_mask_u8 = seq_mask_u8.typed_data();
   args.extra_msa_mask_u8 = extra_msa_mask_u8.typed_data();
-  args.slab = slab.typed_data();
-  args.slab_bytes = static_cast<uint64_t>(slab.size_bytes());
+  args.slab = slab_p;
+  args.slab_bytes = need_slab;
   args.keep_extra_pair_u8 = use_dropout ? keep_extra_pair_u8.typed_data() : nullptr;
   args.pair_kr_f32 = use_dropout ? pair_kr_f32.typed_data() : nullptr;
   args.z_out = z_out->typed_data();
   args.dev_err_flag_out = dev_err_flag_out->typed_data();
-  args.tape_out = tape_out ? (*tape_out)->typed_data() : nullptr;
-  args.tape_bytes = tape_out ? static_cast<uint64_t>((*tape_out)->size_bytes()) : 0ULL;
-  args.scratch_ws = scratch_ws->typed_data();
-  args.scratch_bytes = static_cast<uint64_t>(scratch_ws->size_bytes());
-  args.cublas_ws = cublas_ws->typed_data();
-  args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws->size_bytes());
+  args.tape_out = tape_p;
+  args.tape_bytes = tape_b;
+  args.scratch_ws = sc_p;
+  args.scratch_bytes = sc_b;
+  args.cublas_ws = ws_p;
+  args.cublas_ws_bytes = ws_b;
   args.arch_id = aid;
   args.L = L32;
   args.N_extra_msa = Ne32;
@@ -1926,31 +2089,42 @@ static ffi::Error ExtraMsaBwdCommon(
       !check_dims(*dev_err_flag_out, {1}) ||
       (use_dropout && (!check_dims(keep_extra_pair_u8, {num_blocks, 4, L64, 128}) || !check_dims(pair_kr_f32, {1}))) ||
       !ffi_buf_span_ok(dz_out, 2) || !ffi_buf_span_ok(seq_mask_u8, 1) ||
-      !ffi_buf_span_ok(extra_msa_mask_u8, 1) || !ffi_buf_span_ok(slab, TC2_CACHE_ALIGN) ||
-      (tape_in && !ffi_buf_span_ok(*tape_in, TC2_CACHE_ALIGN)) ||
+      !ffi_buf_span_ok(extra_msa_mask_u8, 1) ||
       (ext_token_in && (!check_dims(*ext_token_in, {1}) || !ffi_buf_span_ok(*ext_token_in, 8))) ||
       (!tape_in && !ext_token_in) ||
       (tape_in && ext_token_in) ||
       !ffi_buf_span_ok(dev_err_flag_in, 4) ||
       (use_dropout && (!ffi_buf_span_ok(keep_extra_pair_u8, 1) || !ffi_buf_span_ok(pair_kr_f32, 4))) ||
-      !ffi_buf_span_ok(*dz_in, 2) || !ffi_buf_span_ok(*dev_err_flag_out, 4) ||
-      !ffi_buf_span_ok(*scratch_ws, TC2_CACHE_ALIGN) || !ffi_buf_span_ok(*cublas_ws, TC2_CACHE_ALIGN) ||
-      static_cast<uint64_t>(cublas_ws->size_bytes()) < TC2_CUBLAS_WS_BYTES) {
+      !ffi_buf_span_ok(*dz_in, 2) || !ffi_buf_span_ok(*dev_err_flag_out, 4)) {
     return ffi::Error::InvalidArgument("extra_msa_bwd: operand shape/span/alignment mismatch");
+  }
+  const uint32_t aid = static_cast<uint32_t>(arch_id);
+  const uint32_t nb = nb32;
+  const uint64_t need_slab = afm_core_weight_slab_bytes(aid, nb);
+  const void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  const void* tape_p = nullptr;
+  uint64_t tape_b = 0ULL;
+  void* sc_p = nullptr;
+  uint64_t sc_b = 0ULL;
+  void* ws_p = nullptr;
+  uint64_t ws_b = 0ULL;
+  if (!ffi_align_const_slab_buf(slab, TC2_CACHE_ALIGN, need_slab, &slab_p, &slab_b) ||
+      (tape_in && !ffi_align_const_u8_buf(*tape_in, TC2_CACHE_ALIGN, 1ULL, &tape_p, &tape_b)) ||
+      !ffi_align_u8_buf(*scratch_ws, TC2_CACHE_ALIGN, 1ULL, &sc_p, &sc_b) ||
+      !ffi_align_u8_buf(*cublas_ws, TC2_CACHE_ALIGN, TC2_CUBLAS_WS_BYTES, &ws_p, &ws_b)) {
+    return ffi::Error::InvalidArgument("extra_msa_bwd: workspace/tape/slab buffer alignment or size violation");
   }
   if (ext_token_in && (ext_slot < 0 || static_cast<uint32_t>(ext_slot) >= AFM_EXT_TAPE_MAX_SLOTS)) {
     return ffi::Error::InvalidArgument("extra_msa_bwd: ext_slot out of range");
   }
-  const uint32_t aid = static_cast<uint32_t>(arch_id);
-  const uint32_t nb = nb32;
   uint64_t need_tape = 0ULL, need_sc = 0ULL;
   const Tc2Status pst = afm_core_extra_msa_plan_sizes_v2(
       aid, L32, nb, static_cast<uint32_t>(preset), static_cast<uint8_t>(opm_first),
       &need_tape, &need_sc);
   if (pst != TC2_OK) return to_ffi_err(pst, "extra_msa_bwd plan");
-  if (static_cast<uint64_t>(scratch_ws->size_bytes()) < need_sc ||
-      (tape_in && static_cast<uint64_t>(tape_in->size_bytes()) < need_tape) ||
-      static_cast<uint64_t>(slab.size_bytes()) < afm_core_weight_slab_bytes(aid, nb)) {
+  if (sc_b < need_sc ||
+      (tape_in && tape_b < need_tape)) {
     return ffi::Error::InvalidArgument("extra_msa_bwd: buffer too small for plan/slab");
   }
   const auto rng = [](const auto& b) { return MemRange{b.typed_data(), static_cast<uint64_t>(b.size_bytes())}; };
@@ -1968,19 +2142,19 @@ static ffi::Error ExtraMsaBwdCommon(
   args.dz_out = dz_out.typed_data();
   args.seq_mask_u8 = seq_mask_u8.typed_data();
   args.extra_msa_mask_u8 = extra_msa_mask_u8.typed_data();
-  args.slab = slab.typed_data();
-  args.slab_bytes = static_cast<uint64_t>(slab.size_bytes());
-  args.tape_in = tape_in ? tape_in->typed_data() : nullptr;
-  args.tape_bytes = tape_in ? static_cast<uint64_t>(tape_in->size_bytes()) : 0ULL;
+  args.slab = slab_p;
+  args.slab_bytes = need_slab;
+  args.tape_in = tape_p;
+  args.tape_bytes = tape_b;
   args.dev_err_flag_in = dev_err_flag_in.typed_data();
   args.keep_extra_pair_u8 = use_dropout ? keep_extra_pair_u8.typed_data() : nullptr;
   args.pair_kr_f32 = use_dropout ? pair_kr_f32.typed_data() : nullptr;
   args.dz_in = dz_in->typed_data();
   args.dev_err_flag_out = dev_err_flag_out->typed_data();
-  args.scratch_ws = scratch_ws->typed_data();
-  args.scratch_bytes = static_cast<uint64_t>(scratch_ws->size_bytes());
-  args.cublas_ws = cublas_ws->typed_data();
-  args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws->size_bytes());
+  args.scratch_ws = sc_p;
+  args.scratch_bytes = sc_b;
+  args.cublas_ws = ws_p;
+  args.cublas_ws_bytes = ws_b;
   args.arch_id = aid;
   args.L = L32;
   args.N_extra_msa = Ne32;
@@ -2113,11 +2287,13 @@ static ffi::Error PackSmSlabImpl(
   uint64_t need_slab = 0ULL;
   const Tc2Status qst = afm_core_sm_weight_slab_bytes(&need_slab);
   if (qst != TC2_OK) return to_ffi_err(qst, "pack_sm query_sizes");
-  uint64_t out_bytes = 0ULL;
-  if (out_slab->dimensions().size() != 1 || !ffi_buf_span_ok(*out_slab, TC2_CACHE_ALIGN, &out_bytes) ||
-      out_bytes != need_slab) {
+  void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  if (out_slab->dimensions().size() != 1 ||
+      !ffi_align_slab_buf(*out_slab, TC2_CACHE_ALIGN, need_slab, &slab_p, &slab_b)) {
     return ffi::Error::InvalidArgument("pack_sm: out_slab size/alignment mismatch");
   }
+  const uint64_t out_bytes = static_cast<uint64_t>(out_slab->size_bytes());
   const auto ro = [](const auto& b) { return MemRange{b.typed_data(), static_cast<uint64_t>(b.size_bytes())}; };
   if (!check_disjoint_ranges(
           {{out_slab->typed_data(), out_bytes}},
@@ -2177,8 +2353,8 @@ static ffi::Error PackSmSlabImpl(
   args.sc_r2a_w = sc_r2a_w.typed_data(); args.sc_r2a_b = sc_r2a_b.typed_data();
   args.sc_r2b_w = sc_r2b_w.typed_data(); args.sc_r2b_b = sc_r2b_b.typed_data();
   args.sc_ang_w = sc_ang_w.typed_data(); args.sc_ang_b = sc_ang_b.typed_data();
-  args.out_slab = out_slab->typed_data();
-  args.out_slab_bytes = out_bytes;
+  args.out_slab = slab_p;
+  args.out_slab_bytes = need_slab;
   return to_ffi_err(
       afm_core_pack_sm_slab(to_stream_handle(stream), &args),
       "afm_core_pack_sm_slab");
@@ -2227,15 +2403,28 @@ static ffi::Error SmFwdCommon(
       !ffi_buf_span_ok(single_in, 4) || !ffi_buf_span_ok(pair_in, 4) ||
       !ffi_buf_span_ok(aatype_i32, 4) || !ffi_buf_span_ok(seq_mask_u8, 1) ||
       (has_init_rigid && !ffi_buf_span_ok(init_rigid_in, 4)) ||
-      !ffi_buf_span_ok(slab, TC2_CACHE_ALIGN) ||
       (use_dropout && (!ffi_buf_span_ok(keep_sm_u8, 1) || !ffi_buf_span_ok(sm_kr_f32, 4))) ||
       !ffi_buf_span_ok(*traj_out, 4) || !ffi_buf_span_ok(*atom14_out, 4) ||
       !ffi_buf_span_ok(*atom37_out, 4) || !ffi_buf_span_ok(*angles_out, 4) ||
-      !ffi_buf_span_ok(*act_out, 4) ||
-      (tape_out && !ffi_buf_span_ok(**tape_out, TC2_CACHE_ALIGN)) ||
-      !ffi_buf_span_ok(*scratch_ws, TC2_CACHE_ALIGN) || !ffi_buf_span_ok(*cublas_ws, TC2_CACHE_ALIGN) ||
-      static_cast<uint64_t>(cublas_ws->size_bytes()) < TC2_CUBLAS_WS_BYTES) {
+      !ffi_buf_span_ok(*act_out, 4)) {
     return ffi::Error::InvalidArgument("sm_fwd: operand shape/span/alignment mismatch");
+  }
+  uint64_t need_slab = 0ULL;
+  const Tc2Status qst = afm_core_sm_weight_slab_bytes(&need_slab);
+  if (qst != TC2_OK) return to_ffi_err(qst, "sm_fwd query_sizes");
+  const void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  void* tape_p = nullptr;
+  uint64_t tape_b = 0ULL;
+  void* sc_p = nullptr;
+  uint64_t sc_b = 0ULL;
+  void* ws_p = nullptr;
+  uint64_t ws_b = 0ULL;
+  if (!ffi_align_const_slab_buf(slab, TC2_CACHE_ALIGN, need_slab, &slab_p, &slab_b) ||
+      !ffi_align_u8_buf(*scratch_ws, TC2_CACHE_ALIGN, 1ULL, &sc_p, &sc_b) ||
+      !ffi_align_u8_buf(*cublas_ws, TC2_CACHE_ALIGN, TC2_CUBLAS_WS_BYTES, &ws_p, &ws_b) ||
+      (tape_out && !ffi_align_u8_buf(**tape_out, TC2_CACHE_ALIGN, 1ULL, &tape_p, &tape_b))) {
+    return ffi::Error::InvalidArgument("sm_fwd: workspace/tape/slab buffer alignment or size violation");
   }
   const auto rng = [](const auto& b) { return MemRange{b.typed_data(), static_cast<uint64_t>(b.size_bytes())}; };
   if (!check_disjoint_ranges(
@@ -2255,8 +2444,8 @@ static ffi::Error SmFwdCommon(
   args.aatype_i32 = aatype_i32.typed_data();
   args.seq_mask_u8 = seq_mask_u8.typed_data();
   args.init_rigid_in = has_init_rigid ? init_rigid_in.typed_data() : nullptr;
-  args.slab = slab.typed_data();
-  args.slab_bytes = static_cast<uint64_t>(slab.size_bytes());
+  args.slab = slab_p;
+  args.slab_bytes = need_slab;
   args.keep_sm_u8 = use_dropout ? keep_sm_u8.typed_data() : nullptr;
   args.sm_kr_f32 = use_dropout ? sm_kr_f32.typed_data() : nullptr;
   args.traj_out = traj_out->typed_data();
@@ -2264,12 +2453,12 @@ static ffi::Error SmFwdCommon(
   args.atom37_out = atom37_out->typed_data();
   args.angles_out = angles_out->typed_data();
   args.act_out = act_out->typed_data();
-  args.tape_out = tape_out ? (*tape_out)->typed_data() : nullptr;
-  args.tape_bytes = tape_out ? static_cast<uint64_t>((*tape_out)->size_bytes()) : 0ULL;
-  args.scratch_ws = scratch_ws->typed_data();
-  args.scratch_bytes = static_cast<uint64_t>(scratch_ws->size_bytes());
-  args.cublas_ws = cublas_ws->typed_data();
-  args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws->size_bytes());
+  args.tape_out = tape_p;
+  args.tape_bytes = tape_b;
+  args.scratch_ws = sc_p;
+  args.scratch_bytes = sc_b;
+  args.cublas_ws = ws_p;
+  args.cublas_ws_bytes = ws_b;
   args.L = L32;
   args.num_layers = nl32;
   args.eps = eps;
@@ -2371,15 +2560,29 @@ static ffi::Error SmBwdImpl(
       !ffi_buf_span_ok(single_in, 4) || !ffi_buf_span_ok(pair_in, 4) ||
       !ffi_buf_span_ok(aatype_i32, 4) || !ffi_buf_span_ok(seq_mask_u8, 1) ||
       (has_init_rigid && !ffi_buf_span_ok(init_rigid_in, 4)) ||
-      !ffi_buf_span_ok(slab, TC2_CACHE_ALIGN) || !ffi_buf_span_ok(tape_in, TC2_CACHE_ALIGN) ||
       (use_dropout && (!ffi_buf_span_ok(keep_sm_u8, 1) || !ffi_buf_span_ok(sm_kr_f32, 4))) ||
       !ffi_buf_span_ok(d_traj_in, 4) || !ffi_buf_span_ok(d_atom14_in, 4) ||
       !ffi_buf_span_ok(d_atom37_in, 4) || !ffi_buf_span_ok(d_angles_in, 4) ||
       !ffi_buf_span_ok(d_act_in, 4) ||
-      !ffi_buf_span_ok(*d_single_out, 4) || !ffi_buf_span_ok(*d_pair_out, 4) ||
-      !ffi_buf_span_ok(*scratch_ws, TC2_CACHE_ALIGN) || !ffi_buf_span_ok(*cublas_ws, TC2_CACHE_ALIGN) ||
-      static_cast<uint64_t>(cublas_ws->size_bytes()) < TC2_CUBLAS_WS_BYTES) {
+      !ffi_buf_span_ok(*d_single_out, 4) || !ffi_buf_span_ok(*d_pair_out, 4)) {
     return ffi::Error::InvalidArgument("sm_bwd: operand shape/span/alignment mismatch");
+  }
+  uint64_t need_slab = 0ULL;
+  const Tc2Status qst = afm_core_sm_weight_slab_bytes(&need_slab);
+  if (qst != TC2_OK) return to_ffi_err(qst, "sm_bwd query_sizes");
+  const void* slab_p = nullptr;
+  uint64_t slab_b = 0ULL;
+  const void* tape_p = nullptr;
+  uint64_t tape_b = 0ULL;
+  void* sc_p = nullptr;
+  uint64_t sc_b = 0ULL;
+  void* ws_p = nullptr;
+  uint64_t ws_b = 0ULL;
+  if (!ffi_align_const_slab_buf(slab, TC2_CACHE_ALIGN, need_slab, &slab_p, &slab_b) ||
+      !ffi_align_const_u8_buf(tape_in, TC2_CACHE_ALIGN, 1ULL, &tape_p, &tape_b) ||
+      !ffi_align_u8_buf(*scratch_ws, TC2_CACHE_ALIGN, 1ULL, &sc_p, &sc_b) ||
+      !ffi_align_u8_buf(*cublas_ws, TC2_CACHE_ALIGN, TC2_CUBLAS_WS_BYTES, &ws_p, &ws_b)) {
+    return ffi::Error::InvalidArgument("sm_bwd: workspace/tape/slab buffer alignment or size violation");
   }
   const auto rng = [](const auto& b) { return MemRange{b.typed_data(), static_cast<uint64_t>(b.size_bytes())}; };
   if (!check_disjoint_ranges(
@@ -2398,10 +2601,10 @@ static ffi::Error SmBwdImpl(
   args.aatype_i32 = aatype_i32.typed_data();
   args.seq_mask_u8 = seq_mask_u8.typed_data();
   args.init_rigid_in = has_init_rigid ? init_rigid_in.typed_data() : nullptr;
-  args.slab = slab.typed_data();
-  args.slab_bytes = static_cast<uint64_t>(slab.size_bytes());
-  args.tape_in = tape_in.typed_data();
-  args.tape_bytes = static_cast<uint64_t>(tape_in.size_bytes());
+  args.slab = slab_p;
+  args.slab_bytes = need_slab;
+  args.tape_in = tape_p;
+  args.tape_bytes = tape_b;
   args.keep_sm_u8 = use_dropout ? keep_sm_u8.typed_data() : nullptr;
   args.sm_kr_f32 = use_dropout ? sm_kr_f32.typed_data() : nullptr;
   args.d_traj_in = d_traj_in.typed_data();
@@ -2411,10 +2614,10 @@ static ffi::Error SmBwdImpl(
   args.d_act_in = d_act_in.typed_data();
   args.d_single_out = d_single_out->typed_data();
   args.d_pair_out = d_pair_out->typed_data();
-  args.scratch_ws = scratch_ws->typed_data();
-  args.scratch_bytes = static_cast<uint64_t>(scratch_ws->size_bytes());
-  args.cublas_ws = cublas_ws->typed_data();
-  args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws->size_bytes());
+  args.scratch_ws = sc_p;
+  args.scratch_bytes = sc_b;
+  args.cublas_ws = ws_p;
+  args.cublas_ws_bytes = ws_b;
   args.L = L32;
   args.num_layers = nl32;
   args.eps = eps;

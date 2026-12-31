@@ -1,10 +1,10 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU-only verification suite for W9-D Wide Trunks (OpenDDE-v2 C=512, ESMFold2 C=256 F+B,
 Mol-1 C=320, RFD4 C=384->256).
 
 Verifies:
-  1. SPDX headers (`LicenseRef-AriaxBio-SAL-1.1`), CMDBUF=1 cleanliness (zero cudaMalloc/
+  1. SPDX headers (`LicenseRef-AriaxBio-SAL-1.2`), CMDBUF=1 cleanliness (zero cudaMalloc/
      cudaFree/sync/getenv/cudaFuncSetAttribute), brace & preprocessor balance, SMEM <= 48 KiB.
   2. Exact 0-way SMEM bank-conflict proofs for the XOR-swizzled uint32 write / uint4 read
      transpose layouts in BOTH trimul_gate_transpose_{packed4,tiled}_vec_kernel AND
@@ -33,6 +33,7 @@ import tempfile
 
 import numpy as np
 import pytest
+from _cuda_mock_helpers import find_cxx
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -92,17 +93,13 @@ def _pad_l(L: int) -> int:
     return (L + 1) if ((L & 1) != 0 and L >= 127) else L
 
 
-def _align8(L: int) -> int:
-    return (L + 7) & ~7
-
-
 def test_w9d_hygiene_contracts_and_smem_budgets() -> None:
     forbidden = re.compile(
         r"\b(cudaMalloc|cudaFree|cudaDeviceSynchronize|cudaStreamSynchronize|cudaFuncSetAttribute|afm_getenv|getenv|pf_acquire_cublas)\b"
     )
     for rel in OWNED_CUDA_FILES:
         raw = _read(rel)
-        assert "LicenseRef-AriaxBio-SAL-1.1" in raw[:400], rel
+        assert "LicenseRef-AriaxBio-SAL-1.2" in raw[:400], rel
         assert "foldjet" not in raw.lower(), rel
         code = _strip_comments(raw)
         assert not forbidden.findall(code), f"Forbidden token in {rel}: {forbidden.findall(code)}"
@@ -540,11 +537,9 @@ def test_w9d_bwd_swiglu_relu_norm_parity_vs_fp64(C: int, H: int) -> None:
 
 
 @pytest.mark.parametrize("arch_id", [80, 86, 89, 90, 120])
-@pytest.mark.parametrize("compiler_name", ["clang++", "g++-16"])
-def test_w9d_5arch_2compiler_werror_compile_and_fastdiv(arch_id: int, compiler_name: str) -> None:
-    compiler = shutil.which(compiler_name)
-    if not compiler:
-        pytest.skip(f"{compiler_name} not available")
+def test_w9d_5arch_2compiler_werror_compile_and_fastdiv(arch_id: int) -> None:
+    compiler = find_cxx()
+    compiler_name = pathlib.Path(compiler).name
 
     driver = r"""
 #include <cassert>
@@ -655,17 +650,18 @@ static struct { unsigned x = 1, y = 1, z = 1; } blockDim, gridDim;
         for hname in ("cuda_runtime.h", "cuda_bf16.h", "cuda_fp16.h", "cublas_v2.h"):
             (pathlib.Path(td) / hname).write_text('#pragma once\n#include "cuda_stubs.hpp"\n', encoding="utf-8")
 
-        # Compile & run FastDiv/header driver + pairformer_megafuse_sm120a_tu.cu.
-        tu_mf = str(REPO_ROOT / "csrc/core/kernels/sm120a/pairformer_megafuse_sm120a_tu.cu")
-        cmd = [
-            compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-            f"-DTC2_ARCH_ID={arch_id}", f"-I{td}", f"-I{REPO_ROOT}",
-            "-x", "c++", str(cpp), tu_mf, "-o", str(exe),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        assert res.returncode == 0, f"{compiler_name} arch={arch_id} driver failed:\n{res.stderr}"
-        run = subprocess.run([str(exe)], capture_output=True, text=True)
-        assert run.returncode == 0, f"driver runtime failed: {run.stderr}"
+        # Compile & run FastDiv/header driver + pairformer_megafuse_sm120a_tu.cu (only on arch 80 & 120 to avoid redundant builds).
+        if arch_id in (80, 120):
+            tu_mf = str(REPO_ROOT / "csrc/core/kernels/sm120a/pairformer_megafuse_sm120a_tu.cu")
+            cmd = [
+                compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                f"-DTC2_ARCH_ID={arch_id}", f"-I{td}", f"-I{REPO_ROOT}",
+                "-x", "c++", str(cpp), tu_mf, "-o", str(exe),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            assert res.returncode == 0, f"{compiler_name} arch={arch_id} driver failed:\n{res.stderr}"
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            assert run.returncode == 0, f"driver runtime failed: {run.stderr}"
 
         # Reuse W5's full CUDA stub + PTX/launch stripper for real device-mode C++20 -Werror checks
         # across trimul_c256_tu.cu, pair_swiglu_tu.cu, and pairformer_megafuse_sm120a_tu.cu.

@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Ariax Bio, LLC. All rights reserved. */
-/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 */
 /*
  * Pure-C standalone C-ABI execution header for the generalized, strict-IEEE-FP32
  * geometry, fused Flash-IPA (O(N) HBM, zero N*N*H attention matrix allocation)

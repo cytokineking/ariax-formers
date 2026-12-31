@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Worker W8-D CPU verification suite:
   1. Unlock scond_bcast + MXFP8 FFW + BF16 bias (cond_L / cond_tok_off modulo indexing,
      grouped 2-site conditioning at cond_M=L, distinct per-site LN scales, 8-arg ABI compat).
@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 
 import pytest
+from _cuda_mock_helpers import ENGINE_FP32_LAUNCHER_STUBS_BODY, find_cxx_compilers
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +46,7 @@ CUDA_RUNTIME_SHIM = r"""
 #include <cstddef>
 #include <cstring>
 #include <cmath>
+using std::isfinite;
 #define __global__
 #define __device__
 #define __host__
@@ -101,6 +103,8 @@ inline cudaError_t cudaFuncSetAttribute(const void*, cudaFuncAttribute, int) { r
 template <typename F>
 inline cudaError_t cudaFuncSetAttribute(F, cudaFuncAttribute, int) { return cudaSuccess; }
 inline void __syncthreads() {}
+inline int __syncthreads_or(int p) { return p; }
+inline unsigned int atomicOr(unsigned int* p, unsigned int v) { unsigned int o = *p; *p |= v; return o; }
 inline void __syncwarp(unsigned = 0xffffffffu) {}
 inline unsigned __ballot_sync(unsigned, int) { return 0xffffffffu; }
 template <typename T> inline T __shfl_xor_sync(unsigned, T v, int) { return v; }
@@ -139,6 +143,7 @@ inline unsigned __clz(int x) { return x == 0 ? 32u : static_cast<unsigned>(__bui
 inline unsigned __ffs(int x) { return static_cast<unsigned>(__builtin_ffs(x)); }
 inline float __shfl_down_sync(unsigned, float v, int) { return v; }
 inline uint32_t __shfl_down_sync(unsigned, uint32_t v, int) { return v; }
+inline double __shfl_down_sync(unsigned, double v, int) { return v; }
 inline uint32_t __shfl_up_sync(unsigned, uint32_t v, int) { return v; }
 inline uint32_t __activemask() { return 0xffffffffu; }
 template <typename T> inline T __stcs(T* p, T v) { *p = v; return v; }
@@ -184,9 +189,9 @@ struct cublasContext;
 using cublasHandle_t = cublasContext*;
 enum cublasStatus_t { CUBLAS_STATUS_SUCCESS = 0 };
 enum cublasOperation_t { CUBLAS_OP_N = 0, CUBLAS_OP_T = 1 };
-enum cudaDataType { CUDA_R_16BF = 14 };
-enum cublasComputeType_t { CUBLAS_COMPUTE_32F = 68 };
-enum cublasGemmAlgo_t { CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99 };
+enum cudaDataType { CUDA_R_16BF = 14, CUDA_R_32F = 0 };
+enum cublasComputeType_t { CUBLAS_COMPUTE_32F = 68, CUBLAS_COMPUTE_32F_PEDANTIC = 73 };
+enum cublasGemmAlgo_t { CUBLAS_GEMM_DEFAULT = -1, CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99 };
 inline cublasStatus_t cublasCreate(cublasHandle_t* h) { *h = reinterpret_cast<cublasHandle_t>(0x1); return CUBLAS_STATUS_SUCCESS; }
 inline cublasStatus_t cublasSetStream(cublasHandle_t, cudaStream_t) { return CUBLAS_STATUS_SUCCESS; }
 inline cublasStatus_t cublasSetWorkspace(cublasHandle_t, void*, size_t) { return CUBLAS_STATUS_SUCCESS; }
@@ -215,14 +220,7 @@ def _write_shims(stub_dir: Path) -> None:
 
 
 def _find_compilers() -> list[str]:
-    found: list[str] = []
-    for name in ("clang++", "g++"):
-        p = shutil.which(name)
-        if p:
-            found.append(p)
-    if not found:
-        pytest.skip("No host C++ compiler available")
-    return found
+    return find_cxx_compilers()
 
 
 def _strip_kernel_launches(src: str) -> str:
@@ -258,8 +256,12 @@ def test_license_and_capture_safety() -> None:
     comment_re = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
     for path in OWNED_FILES:
         txt = path.read_text(encoding="utf-8")
-        assert "LicenseRef-AriaxBio-SAL-1.1" in txt, f"Missing SPDX license in {path}"
+        assert "LicenseRef-AriaxBio-SAL-1.2" in txt, f"Missing SPDX license in {path}"
         code_only = comment_re.sub("", txt)
+        if path.name == "diffusion_200step_tu.cu":
+            m_env = re.search(r"inline bool df_tile_cache_env_enabled_once\(\) noexcept \{.*?\n\}", code_only, flags=re.S)
+            assert m_env and "if (capturing) return true;" in code_only
+            code_only = code_only.replace(m_env.group(0), "")
         hits = forbidden.findall(code_only)
         assert not hits, f"Forbidden hot-path call(s) {hits} in {path}"
 
@@ -363,6 +365,7 @@ def test_e4m3fn_all_256_codes_exact_fp16_representability() -> None:
     test_cpp = rf"""
 #include <cassert>
 #include <cmath>
+using std::isfinite;
 #include <cstdint>
 #include <cstring>
 #define __device__
@@ -563,6 +566,9 @@ int32_t pf_opm_fwd_launch(const PfOpmParams&, const void*, const void*, void*, c
 int32_t pf_msa_pwa_fused_v2_launch(const PfMsaPwaParams&, const void*, const void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_atom_window_attn_fwd_v2_launch(const PfAtomWindowAttnParams&, uint8_t, uint8_t, const void*, const void*, const void*, const int*, const int*, const uint8_t*, void*, void*, float*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_cond_trans_fwd_launch(const PfBoltzGenCondTransParams&, const void*, const void*, const void*, void*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+"""
+        + ENGINE_FP32_LAUNCHER_STUBS_BODY
+        + r"""
 void pf_diff_set_cublaslt_tile(int) noexcept { }
 int32_t pf_diff_gemm_nt_bf16_lt(cublasHandle_t, int, cudaStream_t, void*, uint64_t, int, int, int, const void*, int, const void*, int, void*, int, float, float) noexcept { return AFM_PF_OK; }
 int32_t pf_kabsch_align_fwd_launch(const float*, const float*, const float*, float*, uint32_t, uint32_t, cudaStream_t) noexcept { return AFM_PF_OK; }
@@ -898,9 +904,11 @@ int main() {
     assert(pf_compute_layout(if2_d64, &blk, &sz, nullptr) == AFM_PF_OK);
     assert(blk.bwd_supported == 1u && sz.bwd_tape_bytes > 0ULL);
 
-    AfmPfConfig bad_h16 = mk_pf(64u, 256u, 256u, 16u, 32u, AFM_PF_OP_MASK_ALL_VALID);
-    assert(pf_compute_layout(bad_h16, &blk, &sz, nullptr) == AFM_PF_OK);
-    assert(blk.bwd_supported == 0u);
+    AfmPfConfig bad_h17 = mk_pf(64u, 256u, 256u, 17u, 32u, AFM_PF_OP_MASK_ALL_VALID);
+    assert(pf_compute_layout(bad_h17, &blk, &sz, nullptr) == AFM_PF_ERR_INVALID_ARG);
+    AfmPfConfig ok_h16 = mk_pf(64u, 256u, 256u, 16u, 32u, AFM_PF_OP_MASK_ALL_VALID);
+    assert(pf_compute_layout(ok_h16, &blk, &sz, nullptr) == AFM_PF_OK);
+    assert(blk.bwd_supported == 1u);
   }
 
   // --- Mission 4D: Transient single-block TriMul T_cll replay reuse ---
@@ -1067,6 +1075,7 @@ def test_five_arch_two_compiler_werror_syntax(arch: int, tmp_path: Path) -> None
                     "-Wextra",
                     "-Werror",
                     "-Wno-unused-function",
+                    "-Wno-unknown-pragmas",
                     *extra,
                     "-fsyntax-only",
                     "-I",

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU unit tests for Track W16-C1:
   - W8A16 C-ABI (afm_w8_v1.h) LP64 static_asserts & C99/C11/C++20 -Werror checks
   - Precision firewall & host-reference quantize/dequantize/SwiGLU-GEMM parity
@@ -236,7 +236,7 @@ def test_w8_ctypes_struct_layout_and_spdx_headers():
     for p in new_files:
         head = "\n".join(p.read_text(encoding="utf-8").splitlines()[:3])
         assert "Copyright (c) 2026 Ariax Bio, LLC. All rights reserved." in head, p
-        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1" in head, p
+        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2" in head, p
 
     tu_text = (REPO_ROOT / "csrc/core/kernels/common/w8a16_dequant_gemm_tu.cu").read_text(encoding="utf-8")
     assert "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in tu_text
@@ -792,7 +792,9 @@ def test_key_mask_u8_first_call_load_and_tf5_output_hidden_states(monkeypatch):
             out2 = enc(x, attention_mask=attn_mask, output_hidden_states=True, return_dict=True)
         finally:
             fake_collector_var.reset(tok)
-        assert len(col_list) == 3
+        assert len(col_list) == 2
+        torch.testing.assert_close(col_list[0], x + 1.0)
+        torch.testing.assert_close(col_list[1], x + 2.0)
         assert len(out2.hidden_states) == 3
     finally:
         esmc_plugin.unpatch_module(enc)

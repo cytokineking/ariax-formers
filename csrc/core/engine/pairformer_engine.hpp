@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Internal Pairformer / MSAModule / ESMFold2 / DiffusionTransformer engine API
 // and single-source-of-truth 256B-aligned slab, scratch, and tape layout planner.

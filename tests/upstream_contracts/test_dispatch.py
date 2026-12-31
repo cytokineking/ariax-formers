@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Suite 3: Trigger Hygiene and No-Silent-Decline invariants."""
 from __future__ import annotations
 
@@ -24,88 +24,36 @@ from .registry import (
     make_signature_callable,
 )
 
-# Tier-2 / JAX / planned-snapshot triggers explicitly accounted for outside the 6 core snapshots.
+# Triggers not directly listed in any of the 17 harvested snapshot JSONs' trigger_modules.
 # Adding a brand-new trigger string to sitecustomize._STATIC_TRIGGER_NAMES without either
-# (a) adding a harvested snapshot JSON or (b) documenting it here fails CI immediately.
+# (a) adding it to a harvested snapshot JSON or (b) documenting it here fails CI immediately.
+# Also asserted disjoint from snapshot-covered triggers so no redundant entries remain.
 _EXPLICIT_NON_CORE_TRIGGERS: frozenset[str] = frozenset(
     {
-        # JAX AlphaFold2 / ColabFold / ColabDesign / BindCraft2 / AlphaFold3
-        "alphafold.model.modules",
-        "alphafold.model.modules_multimer",
-        "alphafold3.model.network.diffusion_transformer",
-        "alphafold3.model.network.evoformer",
-        "alphafold3.model.network.modules",
-        "bindcraft.af.alphafold.model.modules_multimer",
-        "colabdesign.af.alphafold.model.modules",
-        "colabdesign.af.alphafold.model.modules_multimer",
-        "colabfold.alphafold.models",
-        # BoltzGen & OpenFold3 & HF ESMFold v1
-        "boltzgen.model.layers.miniformer",
-        "boltzgen.model.layers.pairformer",
+        # External / uncloned HF & Biohub ESM modules
+        "esm.layers.transformer_stack",
+        "esm.model.esm2",
+        "esm.models.esm3",
+        "esm.models.esmfold2",
+        "transformers.models.esm.modeling_esm",
+        "transformers.models.esm.modeling_esmfold",
+        # BoltzGen & OpenFold3 secondary submodules not listed in snapshot trigger_modules
         "boltzgen.model.layers.transition",
         "boltzgen.model.layers.triangular",
         "boltzgen.model.loss.diffusion",
         "boltzgen.model.modules.encoders",
-        "boltzgen.model.modules.transformers",
-        "openfold3.core.model.heads.diffusion_transformer",
-        "openfold3.core.model.latent.msa",
-        "openfold3.core.model.latent.msa_module",
-        "openfold3.core.model.latent.pairformer",
-        "openfold3.core.model.layers.diffusion_transformer",
         "openfold3.core.model.layers.msa",
-        "openfold3.core.model.layers.pairformer",
-        "openfold3.core.model.structure.diffusion_transformer",
-        "transformers.models.esm.modeling_esmfold",
-        # Biohub ESM / HF ESM2 / Frame2Seq (separate snapshot backlog)
-        "esm.layers.transformer_stack",
-        "esm.model.esm2",
-        "esm.models.esm3",
-        "esm.models.esmc.layers",
-        "esm.models.esmfold2",
-        "esm.models.esmfold2.layers",
-        "transformers.models.esm.modeling_esm",
-        "frame2seq.models.ipa",
-        # Tier-2 sparse_models triggers pending real repo snapshot harvesting
-        "antifold.models.attention",
-        "promera.models.attention",
-        "proteina.models.attention",
-        "rf3.models.attention",
-        "rfd3.models.attention",
-        # Wave 16-E Layer-2 ecosystem plugin triggers pending real repo snapshots
-        "bioemu2.model.bioemu2",
-        "bioemu2.model.denoiser",
-        "bioemu2.model.dual_stream",
-        "bioemu2.model.msa",
-        "bioemu2.model.pairmixer",
-        "chai_lab.model.chai1",
-        "chai_lab.models.diffusion",
-        "chai_lab.models.esm",
-        "chai_lab.models.trunk",
-        "mol1.model.pairformer",
-        "mol1.model.trunk",
-        "molence.model.mol1",
-        "promera.model.transformers",
-        "promera2.model.atom_attention",
-        "promera2.model.pairformer",
-        "promera2.model.promera2",
-        "promera2.model.transformers",
-        "proteina.models.proteina",
-        "proteina.models.transformer",
-        "proteina_complexa.models.transformer",
-        "rf3.model.RF3",
-        "rf3.model.layers.af3_diffusion_transformer",
-        "rf3.model.layers.diffusion_module",
-        "rf3.model.layers.pairformer_layers",
-        "rf3.model.rf3",
-        "rfd3.model.RFD3",
-        "rfd3.model.layers.af3_diffusion_transformer",
-        "rfd3.model.layers.diffusion_module",
-        "rfd3.model.layers.pairformer_layers",
-        "rfd3.model.rfd3",
-        "rfd3na.model.rfd3na",
-        "rfd4.model.dit",
-        "rfd4.model.trunk",
-        "rfproteina.nn.local_latents_transformer",
+        # Wave 16-E ecosystem plugin secondary module triggers outside snapshot trigger_modules
+        "bioemu2.biomoa.modules.transformer",
+        "mol.model.mol",
+        "promera2.model.model",
+        "proteinfoundation.nn.local_latents_transformer_v2",
+        "rf3.model.RF3_structure",
+        "rfd3.model.RFD3_diffusion_module",
+        "rfd3.model.layers.blocks",
+        "rfd3na.model.RFD3_diffusion_module",
+        "rfd3na.model.layers.blocks",
+        "rfd3na.model.layers.pairformer_layers",
     }
 )
 
@@ -138,9 +86,13 @@ def test_every_static_trigger_has_snapshot_or_explicit_tier2_entry() -> None:
         "Static trigger module(s) lack both a harvested snapshot JSON and an explicit "
         f"Tier-2/JAX allowlist entry: {unaccounted}"
     )
-    # Also ensure allowlist stays tidy (no stale entries removed from sitecustomize).
+    # Also ensure allowlist stays tidy (no stale or snapshot-covered redundant entries).
     stale_allowlist = sorted(_EXPLICIT_NON_CORE_TRIGGERS - static_keys)
     assert not stale_allowlist, f"Stale entries in _EXPLICIT_NON_CORE_TRIGGERS: {stale_allowlist}"
+    redundant_allowlist = sorted(_EXPLICIT_NON_CORE_TRIGGERS & covered)
+    assert not redundant_allowlist, (
+        f"Redundant snapshot-covered entries in _EXPLICIT_NON_CORE_TRIGGERS: {redundant_allowlist}"
+    )
 
 
 def test_no_silent_decline_on_esmfold2_precomputed_bias() -> None:

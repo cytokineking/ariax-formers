@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Wave 16-A differentiable frozen-weight backward kernels & sizing helpers for:
 //   - DiffusionTransformer (C_s vs C_s_cond, B_samples broadcast, shared/per-block/proj Z,

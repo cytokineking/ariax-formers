@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave M2-1 fused Metal post-op + pre-norm PairTransition+Res FFI wrappers.
 
 Provides `custom_vjp` + `custom_vmap` bindings for:

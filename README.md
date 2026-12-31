@@ -2,14 +2,14 @@
 
 # `ariax-formers`
 
-**Drop-in native GPU, Cloud TPU, and Apple Silicon acceleration for PyTorch and JAX biomolecular models — structure prediction, generative design, and differentiable backpropagation (`F+B`), with zero repository forks.**
+**Drop-in acceleration for protein structure prediction, generative binder design, and protein language models — up to 26× faster, up to 22× less GPU memory, and more numerically accurate than stock PyTorch and JAX.**
 
-[![License: AriaxBio-SAL-1.1](https://img.shields.io/badge/License-LicenseRef--AriaxBio--SAL--1.1-blue.svg)](LICENSE)
+Run your existing Evoformer, Pairformer, Diffusion, ESM, and ProteinMPNN pipelines unmodified across NVIDIA GPUs, Google Cloud TPUs, and Apple Silicon Macs — with zero code changes and no model forks.
+
+[![License: AriaxBio-SAL-1.2](https://img.shields.io/badge/License-LicenseRef--AriaxBio--SAL--1.2-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![Frameworks: PyTorch & JAX](https://img.shields.io/badge/frameworks-PyTorch%20%7C%20JAX-orange.svg)](docs/ADVANCED_USAGE.md)
 [![Backends: CUDA | Cloud TPU | Apple Metal](https://img.shields.io/badge/backends-CUDA%20%7C%20Cloud%20TPU%20%7C%20Apple%20Metal-green.svg)](docs/HARDWARE_MATRIX.md)
-
----
 
 ## Quickstart
 
@@ -20,96 +20,82 @@ pip install ariax-formers
 ariax-formers activate
 ```
 
-That's it. Run your existing tools — `boltz predict`, `protenix`, `colabfold_batch`, `esmfold`, `ProteinMPNN`, or your own Python scripts — **completely unmodified**.
+Run your workflows as usual (`boltz predict`, `protenix`, `colabfold_batch`, `esmfold`, `ProteinMPNN`, or custom design scripts). `ariax-formers` accelerates **22 biomolecular model integrations** automatically and fails open cleanly to stock PyTorch or JAX whenever an operation or chip falls outside native coverage.
 
-Need to bypass or turn it off?
+Useful commands:
 
 ```bash
-AFM_DISABLE=1 boltz predict input.yaml   # bypass for a single run
-ariax-formers deactivate                 # remove hook from your environment
+ariax-formers doctor                     # inspect detected GPUs, TPUs, or Apple Silicon
+AFM_DISABLE=1 boltz predict input.yaml   # bypass acceleration for a single run
+ariax-formers deactivate                 # remove the activation hook cleanly
 ```
 
-> Prefer installing or compiling from source (outside PyPI), wrapping a single command (`ariax-accel`), or using custom PyTorch `convert()`? See [Advanced Usage](docs/ADVANCED_USAGE.md#installing-and-compiling-from-source-outside-pypi) and the [Pipeline Integration Guide](docs/PIPELINE_INTEGRATION_GUIDE.md).
-
----
+> Need source builds, single-command wrapping (`ariax-accel`), or explicit `convert()`? See [Advanced Usage](docs/ADVANCED_USAGE.md#installing-and-compiling-from-source-outside-pypi) and the [Pipeline Integration Guide](docs/PIPELINE_INTEGRATION_GUIDE.md).
 
 ## Why `ariax-formers`?
 
-Most biomolecular speedup efforts force a painful trade-off: rewrite your entire stack into a monolithic C++/CUDA executable, maintain fragile forks of every upstream model, or rely on closed optimization results whose headline kernels were never released. `ariax-formers` gives protein designers bare-metal speed directly inside Python:
-
-- **Stay in PyTorch & JAX — no C++ rewrites, no fork lock-in:** Keep your Python binder-design loops, custom biophysical losses, LoRA adapters, and fine-tuned checkpoints. Rather than rewriting pipelines from scratch, a few dozen lines of Python integration can match or outperform standalone C++/CUDA rewrites — for example, adding just `84` lines of Python to `Protein-Hunter` beats a `~6.7 MB` C++/CUDA rewrite across a 90-fold campaign (`174.5 s` vs `182.7 s` `--exact`, sub-2s/cycle) while using `25%` less VRAM ([Protein-Hunter Case Study](docs/CASE_STUDY_PROTEIN-HUNTER.md)).
-- **Full differentiable gradients (`F+B`), not inference-only:** Native memory-efficient backward passes run directly inside PyTorch and JAX autograd to power binder hallucination and gradient-guided design (`BindCraft2`, `ColabDesign`, `Boltz-2`, `Protenix`, `ESMFold2`, `ESM2/ESMC`, `Flash-IPA`, `Sparse Edge-Attn/Reduce`) — unblocking full-length `Boltz-2` `L=384` backprop where stock PyTorch OOMs on 96 GB.
-- **Open, auditable kernels across the whole protein design stack:** One shared engine accelerates Evoformer, Pairformer (`C_z = 64..512`), MSAModule, DiffusionTransformer, AtomWindowAttn, ProteinMPNN/SolubleMPNN/LigandMPNN, Flash-IPA, Sparse kNN/Edge-Attention, and ESMC/ESM2/ESM3 — full inspectable source code with exact `BF16 → FP32` accumulation and IEEE-FP32 3D geometry by default.
-- **One library across NVIDIA CUDA, Cloud TPU, and Apple Silicon:** Certified on Blackwell (`RTX 5090`, `RTX PRO 6000`), Hopper (`H100`/`H200`), Ampere (`A100`), Google Cloud TPU (`v5e`/`v5p`/`v6e`), and Apple Silicon (`M1–M5` JAX Metal + native PyTorch MPS), with automatic fail-open on unsupported hardware.
-
----
+- **Faster folding and gradient-guided design — without leaving Python:** Up to **26× faster** AlphaFold 2 and BindCraft2 design, **7–9× faster** Boltz-2 and OpenFold3 Pairformers, and **5–90× faster** ProteinMPNN — while keeping your custom losses, checkpoints, and Python design loops intact. In our [Protein-Hunter case study](docs/CASE_STUDY_PROTEIN-HUNTER.md), an 84-line Python integration runs **2.4× faster** than identical stock Python and matches a 6.7 MB C++/CUDA rewrite's design loop in **25% less VRAM**.
+- **Fit much bigger complexes in memory:** Up to **22× less VRAM** on differentiable Pairformer backpropagation — letting you backpropagate through 384-residue Boltz-2 complexes where stock PyTorch runs out of memory on a 96 GB GPU, or run 1,024-residue AlphaFold 3 backpropagation on a single 32 GB Cloud TPU.
+- **More accurate than stock PyTorch and JAX:** Keeps 3D structure geometry, softmax, and LayerNorm reductions in full FP32 — cutting numerical error up to **4.2×** closer to an FP32 reference across `ESM2-3B`, `AlphaFold 2` (`TurboCraft2`), Cloud TPU, and Apple Silicon while avoiding stock BF16 gradient spikes.
+- **One drop-in engine across NVIDIA GPUs, Cloud TPUs, and Apple Silicon:** Works out of the box across **22 biomolecular models** (`Boltz-2`, `Protenix`, `OpenFold3`, `AlphaFold 2/3`, `BindCraft2`, `ESMFold`, `ESM2/ESMC/ESM3`, `ProteinMPNN`, and more), with default-on Apple Silicon PyTorch MPS acceleration and automatic fail-open everywhere else.
 
 ## Benchmarks at a Glance
 
-![ariax-formers live speedups across models](docs/assets/speedups_overview.png)
+![ariax-formers live speedups and FP32 fidelity across models](docs/assets/speedups_overview.png)
 
-![Protein-Hunter 90-fold campaign bakeoff](docs/assets/protein_hunter_campaign.png)
+![Protein-Hunter 90-fold campaign and A100 Boltz-2 bakeoff](docs/assets/protein_hunter_campaign.png)
 
-### Headline Results
+All results use default exact precision (`BF16 × BF16 → FP32` with IEEE-FP32 3D geometry). Full tables, accuracy benchmarks, and test configs live in [Benchmarks & Fidelity](docs/BENCHMARKS_AND_FIDELITY.md).
 
-Every measurement below runs on live silicon in default exact precision (`BF16 × BF16 → FP32`, IEEE-FP32 3D geometry). Full tables, memory profiles, and methodology live in [Benchmarks & Fidelity](docs/BENCHMARKS_AND_FIDELITY.md) and the [Protein-Hunter Case Study](docs/CASE_STUDY_PROTEIN-HUNTER.md).
-
-| Model / Task | Hardware | Speedup / Memory | Accuracy |
+| Model / Workflow | Hardware | Speedup & Memory | Accuracy vs. Stock / FP32 |
 | :--- | :--- | :--- | :--- |
-| **`Boltz-2` (`64×C128`, `L=256 / 384`)** | RTX 5090 / A100 | **`6.8–8.5×`** F · unblocks `L=384` `F+B` (`5.2 GiB` vs 96 GB OOM) · **`1.81×` F / `1.34×` `F+B`** vs C++/CUDA on A100 | `0.04–0.11 Å` e2e RMSD · `det = 0.0` |
-| **`Protenix v2.0.0` & `OpenFold3 0.5.1`** | Blackwell (`sm_120a`) | **`3.91×`** Protenix warm fold (`5.17 s`) · **`9.45×`** OpenFold3 `48×C128` (`81.7 ms`) | `cos >= 0.9987` · `0` reverts |
-| **`AF2` / `BindCraft2` / `ColabDesign`** | RTX 5090 (JAX) | **`6.61×`** AF2 e2e · **`19.2–26.4×`** BindCraft2 `F+B` · **`12.2×`** JAX binder loop | `0.41–0.61 Å` Cα RMSD |
-| **`ProteinMPNN` / `SolubleMPNN`** | RTX 5090 / H100 / M5 Max | **`5.6–8.4×`** PyTorch (`29.5 ms`) · **`65–156×`** JAX FFI · **`90.8×`** M5 Max MPS | **`1.0000`** token agreement |
-| **`ESMFold2-Fast`, `HF ESMFold`, `ESMC/ESM3/ESM2`** | Blackwell (`sm_120a`) | **`1.85×`** ESMFold2 (`-11.8 GiB` staged) · **`3.26×`** HF ESMFold · **`3.95×`** ESMC `F+B` | `0.01–0.14 Å` RMSD · `cos >= 0.9997` |
-| **`AtomWindowAttn`, `Diffusion`, `Flash-IPA`, `Sparse kNN`** | 5090 / H100 / A100 | **`23.8×`** AtomWindow `F+B` · **`7.7×`** Diff `F+B` · **`4.0–22.2×`** H100 IPA `F+B` (`17.1×` less VRAM) · **`10.3×`** Edge-Attn | FP32 IPA `rel_l2 <= 2.3e-6` |
-| **AlphaFold 3 48-blk Pairformer & Diffusion** | Cloud TPU `v6e-1` (32 GiB) | **`2.9–4.1×`** `F+B` up to **`L=1024`** (`-19.5 GiB` HBM) · **`0.59–3.30 s`** 200-step Diff | `z / dz cos >= 0.998` |
-| **JAX Metal & Native PyTorch MPS** | Apple `M5 Max` (128 GB) | **`27.1×`** F / **`10.0×`** `F+B` TriAttn (`L=384`) · **`2.6–3.0×`** MPS ESMC / TriMul | `cos >= 0.99999` · FP32 IPA |
-
----
+| **`AlphaFold 2` / `BindCraft2` / `ColabDesign`** | RTX 5090 / PRO 6000 | **Up to 26× faster** design · **6.6×** AF2 folding | `0.4–0.6 Å` RMSD · cuts max gradient spike **8×** (`TurboCraft2`) |
+| **`Boltz-2`** (Pairformer & folding) | RTX PRO 6000 / A100 | **Up to 8.5× faster** · **up to 22× less VRAM** on backprop | `0.04–0.11 Å` RMSD · unblocks 96 GB GPU OOM |
+| **`OpenFold3` & `Protenix v2`** | RTX PRO 6000 | **9.5× faster** OpenFold3 · **3.9× faster** Protenix folding | `> 0.998` cosine similarity |
+| **`ProteinMPNN` / `SolubleMPNN`** | RTX 5090 / H100 / M5 Max | **5–8×** PyTorch · **90×** Mac MPS · **65–156×** JAX | **100%** greedy token agreement |
+| **`ESMFold2`, `HF ESMFold`, `ESMC` / `ESM2`** | RTX PRO 6000 / 5090 | **Up to 4× faster** (`~12 GiB` less staged `ESMFold2` VRAM) | `0.01–0.14 Å` RMSD · **2.5–4.2× lower** `ESM2-3B` gradient error |
+| **`Flash-IPA`, `Diffusion`, `AtomWindow`, `Sparse kNN`** | RTX 5090 / H100 / A100 | **Up to 24× faster** (`17×` less VRAM on `Flash-IPA`) | Exact IEEE-FP32 3D geometry |
+| **`AlphaFold 3`** (Pairformer & Diffusion) | Cloud TPU `v6e-1` (32 GB) | **3–4× faster** backprop · fits `L=1024` in **~21 GiB** | `>= 0.995` cosine similarity · beats XLA accuracy on SwiGLU |
+| **Mac Folding & Sequence Design** | Apple `M5 Max` | **Up to 27× faster** JAX `TriAttn` · **90×** MPS MPNN | **1.4× lower** triangular error than stock JAX Metal |
 
 ## How It Works
 
-`ariax-formers` accelerates unmodified biomolecular code in three lightweight layers — with zero eager framework imports and zero silent behavior changes:
-
-1. **Lazy environment hook (`ariax-formers activate`):** Installs a tiny stdlib `.pth` import hook in your active virtualenv. It never imports PyTorch, JAX, or GPU drivers at startup and stays completely dormant until your process actually imports a supported biomolecular model.
-2. **Safe module-boundary dispatch & automatic fail-open:** Once a supported model is imported, `ariax-formers` intercepts only compute-heavy neural-network modules (Evoformer, Pairformer, MSAModule, DiffusionTransformer, AtomWindowAttn, MPNN, Flash-IPA, Sparse kNN, ESMC/ESM2/ESM3) — never CLI parsing, configs, or outer design loops. Weights are packed once into aligned device slabs and cached across calls; before every forward or `F+B` pass, compatibility checks verify tensor shapes, dtypes, masks, and hardware support, transparently **failing open** to stock PyTorch or JAX for anything outside the native envelope (such as arbitrary 2D hole masks or unsupported chips).
-3. **One shared native engine across frameworks and accelerators:** On NVIDIA GPUs, both PyTorch and JAX call into a single framework-agnostic CUDA core via thin C-ABI bridges (no duplicate cubins, CUDA Graph safe, with VRAM-budgeted autograd tapes for `F+B`). On Google Cloud TPU and Apple Silicon, the exact same activation layer routes to pure-JAX Pallas Mosaic or native Metal / PyTorch MPS kernels.
-
-> Prefer explicit control in your own repository? Skip the hook and call `ariax_formers.torch.convert(model, verify=True)` or direct kernel ops — see the [Pipeline Integration Guide](docs/PIPELINE_INTEGRATION_GUIDE.md) and [Architecture](docs/ARCHITECTURE.md).
-
----
+1. **Zero startup overhead:** `ariax-formers activate` installs a lightweight lazy hook that stays dormant until a supported model is imported — it never eagerly loads PyTorch, JAX, or GPU drivers.
+2. **Safe module-level acceleration:** Supported Evoformer, Pairformer, MSA, Diffusion, PLM, IPA, and MPNN modules route to native kernels with weights packed once on device. Any unsupported shape, mask, or device fails open cleanly to stock PyTorch or JAX.
+3. **One shared engine across frameworks:** PyTorch and JAX share a single native GPU core (CUDA Graph safe, with VRAM-budgeted backpropagation), while Cloud TPU and Apple Silicon route through native Pallas Mosaic and Metal / PyTorch MPS kernels.
 
 ## Hardware Support
 
-Unsupported hardware or model shapes automatically fail open to stock PyTorch or JAX. See [Hardware Matrix](docs/HARDWARE_MATRIX.md) for per-model coverage.
+Unsupported hardware or shapes fail open cleanly to unmodified PyTorch or JAX. See the [Hardware Matrix](docs/HARDWARE_MATRIX.md) for per-model coverage and exact driver versions.
 
-| Hardware | Chips / Architectures | JAX | PyTorch | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| **NVIDIA Blackwell (Workstation)** | `sm_120a` (`RTX 5090`, `RTX PRO 6000`) | Full AF2, AF3, MPNN FFI | Full Pairformer, Diff, Atom, PLMs, MPNN, IPA, Sparse | **Certified** |
-| **NVIDIA Hopper** | `sm_90a` (`H100`, `H200`) | Full AF2 & AF3 trunks | Pairformer (`F`/`F+B`), Diff, ESMC, MPNN, IPA, Sparse | **Certified** |
-| **NVIDIA Ampere (Datacenter)** | `sm_80` (`A100`) | Full AF2 & AF3 trunks | Pairformer (`F`/`F+B`), Diff, Atom, ESMC, MPNN, IPA, Sparse | **Certified** |
-| **NVIDIA Ada / Ampere (Workstation)** | `sm_89` (`L40S`/`4090`), `sm_86` (`3090`/`A6000`) | Full AF2 & AF3 trunks | Pairformer, Diff, MPNN, IPA, Sparse | **JAX Certified · PyTorch Preview** |
-| **NVIDIA Blackwell (Datacenter)** | `sm_100a` (`B200`, `GB200`) | Planned | Planned | **Planned** |
-| **Apple Silicon Metal** | `M1–M5` (`macOS arm64`) | AF2 ops + FP32 IPA (`metaljax`) | Native MPS ops (`MPNN`, `TriMul`, `ESMC`, `IPA`, `TriAttn`) | **Certified on `M5 Max`** |
-| **Google Cloud TPU** | `v5e`, `v5p`, `v6e` (Pallas Mosaic) | AF2 + full AF3 stack (`L <= 1024`) | Graceful fail-open | **Certified** |
-| **CPU / Other GPUs** | `x86_64` / `arm64` | Unmodified JAX | Unmodified PyTorch | **Graceful fail-open** |
+| Platform | Chips | PyTorch & JAX Support | Status |
+| :--- | :--- | :--- | :--- |
+| **NVIDIA Blackwell (Workstation)** | `RTX 5090`, `RTX PRO 6000` (`sm_120a`) | Full PyTorch & JAX folding, design, PLMs, MPNN, IPA | **Certified** |
+| **NVIDIA Hopper** | `H100` (`sm_90a`; `H200` target) | Full PyTorch & JAX trunks, Diffusion, PLMs, MPNN, IPA | **Certified (`H100`)** |
+| **NVIDIA Ampere (Datacenter)** | `A100` (`sm_80`) | Full PyTorch & JAX trunks, Diffusion, PLMs, MPNN, IPA | **Certified** |
+| **NVIDIA Ada / Ampere (Workstation)** | `L40S` / `RTX 4090` (`sm_89`), `3090` / `A6000` (`sm_86`) | Full JAX trunks · PyTorch trunks, MPNN, IPA, Sparse | **JAX Certified · PyTorch Preview** |
+| **NVIDIA Blackwell (Datacenter)** | `B200`, `GB200` (`sm_100a`) | — | **Planned** |
+| **Google Cloud TPU** | `v6e` (`v5e` / `v5p` targets) | Full JAX AF2 & AF3 stack (`L <= 1024`) · scoped XLA PyTorch | **Certified (`v6e-1`)** |
+| **Apple Silicon** | `M1–M5` (`macOS 14+ arm64`) | Default-on PyTorch MPS (17 plugins) · JAX Metal (`metaljax`) | **Measured (`M5 Max`)** |
+| **CPU / Other GPUs** | `x86_64` / `arm64` | Unmodified PyTorch & JAX | **Fail-open** |
 
----
+**Requirements at a glance:** Python `3.10–3.13`, PyTorch `>= 2.6` and/or JAX `>= 0.5.0` · **Linux CUDA** `12.8+` or `13.x` (WSL2 on Windows) · **Cloud TPU** Python `>= 3.11` & `jax[tpu] >= 0.8.0` (no C++ build) · **macOS 14+** Apple Silicon with Xcode Command Line Tools (`ariax-formers doctor` verifies your setup).
 
 ## Documentation
 
 | Document | What's Inside |
 | :--- | :--- |
-| [Advanced Usage](docs/ADVANCED_USAGE.md) | Source builds (outside PyPI), framework extras, `ariax-accel`, Python APIs, precision modes, slab caching, `serve`, TPU/Metal setup & troubleshooting |
-| [Pipeline Integration Guide](docs/PIPELINE_INTEGRATION_GUIDE.md) | 2-tier architecture, `convert()` & direct kernel recipes, why-didn't-it-accelerate guide, and **AI coding agent playbook** |
-| [Kernel API Reference](docs/KERNEL_API_REFERENCE.md) | Signature-verified PyTorch & JAX kernel catalog (`convert()`, Pairformer/MSA/Diffusion/All-Atom, PLMs, MPNN, Flash-IPA, Sparse kNN, `af2`, CUDA Graphs, plugins) |
-| [Benchmarks & Fidelity](docs/BENCHMARKS_AND_FIDELITY.md) | Complete live timings, VRAM profiles, RMSD/gradient accuracy, kernel hygiene, and honest scope limits |
-| [Protein-Hunter Case Study](docs/CASE_STUDY_PROTEIN-HUNTER.md) | `+84` LOC Python vs. `~6.7 MB` C++/CUDA rewrite on RTX 5090 (`10×8`) and A100 80 GB |
-| [Hardware Matrix](docs/HARDWARE_MATRIX.md) | Full chip-by-model support matrix, precision capabilities, and multi-arch binary packaging |
-| [Architecture](docs/ARCHITECTURE.md) | Shared C-ABI v3 CUDA core, DSO split, JAX AF2 direct API & seams, TPU/Metal backends, and CI contracts |
+| [Advanced Usage](docs/ADVANCED_USAGE.md) | Source builds, framework extras, `ariax-accel`, Python APIs, precision modes, caching, and troubleshooting |
+| [Pipeline Integration Guide](docs/PIPELINE_INTEGRATION_GUIDE.md) | Direct kernel & `convert()` recipes, troubleshooting why a script didn't accelerate, and AI agent guide |
+| [Kernel API Reference](docs/KERNEL_API_REFERENCE.md) | Complete PyTorch & JAX kernel signatures, flags, shapes, and runnable snippets |
+| [Benchmarks & Fidelity](docs/BENCHMARKS_AND_FIDELITY.md) | FP32 accuracy results and full benchmark tables across GPUs, Cloud TPUs, and Macs |
+| [Protein-Hunter Case Study](docs/CASE_STUDY_PROTEIN-HUNTER.md) | How 84 lines of Python match a 6.7 MB C++/CUDA rewrite in 25% less VRAM |
+| [Hardware Matrix](docs/HARDWARE_MATRIX.md) | Chip-by-model support matrix, OS/driver requirements, and packaging details |
+| [Architecture](docs/ARCHITECTURE.md) | Shared native CUDA core, C-ABI contracts, Cloud TPU & Apple Metal backends, and contract testing |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes for `v1.1.0` and `v1.0.0` |
 
----
+## Contributing & License
 
-## License
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-`ariax-formers` is licensed under the **Ariax Bio Source-Available License 1.1 (`LicenseRef-AriaxBio-SAL-1.1`)** — see [LICENSE](LICENSE). Academic research, non-commercial use, and internal commercial R&D are free, and Ariax Bio makes no claim on any outputs you generate (sequences, structures, scores, or molecules). Hosted commercial services or third-party product bundling require a separate license (`licensing@ariax.bio`). Third-party notices live in [LICENSES/THIRD_PARTY_NOTICES.md](LICENSES/THIRD_PARTY_NOTICES.md), and AI agent/provider policy lives in [AGENTS.md](AGENTS.md).
+`ariax-formers` is licensed under the **Ariax Bio Source-Available License 1.2 (`LicenseRef-AriaxBio-SAL-1.2`)** — see [LICENSE](LICENSE). Academic, non-commercial, and qualifying internal commercial research are permitted, and Ariax Bio makes no claim on your generated Outputs (sequences, structures, scores, or molecules). Execution Services and restricted Commercial Offerings require separate authorization (`licensing@ariax.bio`). See [LICENSES/THIRD_PARTY_NOTICES.md](LICENSES/THIRD_PARTY_NOTICES.md) for third-party notices, [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md) for AI provider policy, and [docs/AI_POLICY_RATIONALE.md](docs/AI_POLICY_RATIONALE.md) for policy background.

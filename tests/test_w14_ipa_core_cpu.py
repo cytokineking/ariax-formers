@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification suite for Wave 14 Track W14-A parameterized IPA core ABI + engine.
 
 Covers:
@@ -560,7 +560,7 @@ def test_c11_header_and_cuda_stub_compile():
 
 def test_cuda_tu_hygiene_and_smem():
     raw_text = IPA_CU.read_text()
-    assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1" in raw_text
+    assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2" in raw_text
     # Strip // line comments before checking for forbidden runtime/PTX tokens.
     code = "\n".join(line.split("//", 1)[0] for line in raw_text.splitlines())
     for forbidden in ("cudaMalloc", "cudaFree", "atomicAdd", "cublasCreate", "printf(", "mma.sync", "wgmma"):

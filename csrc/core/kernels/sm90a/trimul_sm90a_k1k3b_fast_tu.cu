@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND Apache-2.0
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 // Isolated device TU for Wave 4-2B Hopper sm_90a Fast K1/K3/B1/B7 TriMul.
 // Reuses W4-2 chanres contraction (read-only include) with zero duplication.
 // Conforms to frozen Tc2TriMulFwdArgs / Tc2TriMulBwdArgs ABI (zero cudaMalloc, CMDBUF=1 capture-safe).

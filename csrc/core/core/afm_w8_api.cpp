@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Thin C-ABI v1 export wrapper for opt-in W8A16 engine entrypoints
 // (afm_core_w8_query_v1, afm_core_w8_pack_v1, afm_core_w8_fwd_v1).

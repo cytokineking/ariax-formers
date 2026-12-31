@@ -1198,38 +1198,52 @@ def test_plugins_registry_and_alphafold3_mock_hook(monkeypatch):
     assert cfg["abi_version"] == 1 and cfg["model_kind"] == 1 and cfg["C_z"] == 128 and cfg["C_s"] == 384
     assert len(af3_plugin.AFM_PF_FFI_TARGETS) == 4
 
-    # Mock alphafold3.model.network.evoformer to verify reversible zero-patch hook.
-    fake_mod = types.ModuleType("alphafold3.model.network.evoformer")
+    # Mock alphafold3.model.network.modules.PairFormerIteration (Layer-2 boundary) to verify reversible hook.
+    fake_mod = types.ModuleType("alphafold3.model.network.modules")
+    fake_diff_mod = types.ModuleType("alphafold3.model.network.diffusion_transformer")
 
-    class PairformerStack:
-        def __call__(self, s, z, **kwargs):
-            return ("orig", s, z)
+    class PairFormerIteration:
+        with_single = True
 
-    orig_call = PairformerStack.__call__
-    fake_mod.PairformerStack = PairformerStack
-    monkeypatch.setitem(sys.modules, "alphafold3.model.network.evoformer", fake_mod)
-    monkeypatch.setitem(sys.modules, "alphafold3", types.ModuleType("alphafold3"))
-    monkeypatch.setitem(sys.modules, "alphafold3.model", types.ModuleType("alphafold3.model"))
-    monkeypatch.setitem(sys.modules, "alphafold3.model.network", types.ModuleType("alphafold3.model.network"))
+        def __call__(self, act, pair_mask, single_act=None, seq_mask=None):
+            return ("orig", act, pair_mask, single_act, seq_mask)
+
+    orig_call = PairFormerIteration.__call__
+    fake_mod.PairFormerIteration = PairFormerIteration
+    fake_pkg = types.ModuleType("alphafold3")
+    fake_pkg.__path__ = []  # type: ignore[attr-defined]
+    fake_model = types.ModuleType("alphafold3.model")
+    fake_model.__path__ = []  # type: ignore[attr-defined]
+    fake_network = types.ModuleType("alphafold3.model.network")
+    fake_network.__path__ = []  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "alphafold3", fake_pkg)
+    monkeypatch.setitem(sys.modules, "alphafold3.model", fake_model)
+    monkeypatch.setitem(sys.modules, "alphafold3.model.network", fake_network)
+    monkeypatch.setitem(sys.modules, "alphafold3.model.network.modules", fake_mod)
+    monkeypatch.setitem(sys.modules, "alphafold3.model.network.diffusion_transformer", fake_diff_mod)
 
     res = af3_plugin.patch_alphafold3()
-    assert res.active and "alphafold3.model.network.evoformer.PairformerStack.__call__" in res.patched_symbols
-    inst = PairformerStack()
+    assert res.active and "alphafold3.model.network.modules.PairFormerIteration.__call__" in res.patched_symbols
+    inst = PairFormerIteration()
     # Fails open cleanly when no FFI backend is set.
-    assert inst("s", "z") == ("orig", "s", "z")
+    assert inst("z", "pm", "s") == ("orig", "z", "pm", "s", None)
 
     # Inject mock backend & bfloat16 tensors -> dispatches through FFI hook.
-    af3_plugin.set_af3_ffi_backend(lambda name, _inst, s, z, **_kw: ("ffi", name, s, z))
+    seen_names: list[str] = []
+    af3_plugin.set_af3_ffi_backend(lambda name, _inst, s, z, **_kw: (seen_names.append(name), (s, z))[1])
     try:
         sb = torch.zeros(2, 4, dtype=torch.bfloat16)
         zb = torch.zeros(2, 2, 4, dtype=torch.bfloat16)
-        out = inst(sb, zb)
-        assert out[0] == "ffi" and out[1] == "PairformerStack"
+        pmb = torch.ones(2, 2, dtype=torch.bfloat16)
+        smb = torch.ones(2, dtype=torch.bfloat16)
+        out = inst(zb, pmb, sb, smb)
+        assert seen_names == ["PairformerIteration"]
+        assert isinstance(out, tuple) and torch.equal(out[0], zb) and torch.equal(out[1], sb)
     finally:
         af3_plugin.set_af3_ffi_backend(None)
 
     assert not af3_plugin.unpatch_alphafold3().active
-    assert PairformerStack.__call__ is orig_call
+    assert PairFormerIteration.__call__ is orig_call
 
 
 # ---------------------------------------------------------------------------

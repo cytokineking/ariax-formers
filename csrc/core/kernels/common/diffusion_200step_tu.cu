@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Standalone CUDA kernels for Whole-Denoiser 200-Step Persistent Multi-Sample Diffusion:
 //   1. diff_precompute_block_bias_kernel: fused LN/RMSNorm/Identity(z) @ W_z^T -> [H_s, L, L]

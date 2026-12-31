@@ -1,12 +1,12 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Native SRAM-fused 1-bit-mask PairTransition (C_z=128, H=512, dX-only bwd)
 // for Blackwell (sm_120a), Ada (sm_89), and Ampere (sm_86, sm_80).
 //
 // Weight slab sublayer layout (256-byte aligned, matching tc2_weight_layout.hpp:
 // PairTransSublayerLayout & weight_pack_tu.cu:pack_aux_sublayers raw copy-through
-// in Haiku [in, out] order — distinct from FoldJet [out, in] TriMul/TriAttn views):
+// in Haiku [in, out] order, while TriMul and TriAttn use [out, in]):
 //   +0x00000: ln_scale[128] f32 + ln_offset[128] f32  (1,024 B)
 //   +0x00400: w1[128, 512] bf16 row-major             (131,072 B)
 //   +0x20400: b1[512] f32                             (2,048 B)

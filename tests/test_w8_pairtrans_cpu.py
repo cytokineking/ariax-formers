@@ -1,10 +1,10 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU-only verification suite for Worker W8-B (PairTransition Roofline Reset +
 0 B Spill Fix + Seam 2.5 BM=64 + Long-L v6_f2 Tuning).
 
 Checks:
-  1. SPDX license headers (`LicenseRef-AriaxBio-SAL-1.1`), strict CMDBUF=1 cleanliness
+  1. SPDX license headers (`LicenseRef-AriaxBio-SAL-1.2`), strict CMDBUF=1 cleanliness
      (zero cudaMalloc/cudaFree/sync/new getenv in hot paths), and backward-compatible
      public C++ launcher signatures.
   2. Multi-arch (sm_80/86/89/90a/120a) x 2-compiler (clang++, g++-16) strict
@@ -96,7 +96,7 @@ def test_license_headers_and_cmdbuf_cleanliness() -> None:
     )
     for rel in OWNED_CUDA_FILES:
         text = _read(rel)
-        assert "LicenseRef-AriaxBio-SAL-1.1" in text[:400], f"Missing SPDX license in {rel}"
+        assert "LicenseRef-AriaxBio-SAL-1.2" in text[:400], f"Missing SPDX license in {rel}"
         code = _strip_comments(text)
         for tok in forbidden:
             assert tok not in code, f"Forbidden hot-path call {tok} in {rel}"
@@ -357,7 +357,6 @@ def test_mission4_triattn_v6_f2_bm128_and_k3_note() -> None:
     off_mbar = ((off_b + nb * b_bytes) + 127) & ~127
     assert r * q_bytes <= off_mbar
     assert off_mbar + 128 + 512 == 25216 <= MAX_SMEM_48K
-    assert 2 * 25216 <= 99 * 1024  # 2 CTAs/SM = 512 thr/SM on sm_120a
 
     def swz32(row: int, g: int) -> int:
         return row * 64 + ((g ^ ((row >> 1) & 3)) << 4)

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND Apache-2.0
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 // Isolated device TU for Wave 5 Hopper sm_90a Exact-BF16 TriMul v6.
 // Exports:
 //   tc2_trunk_sm90a_tm_v6_warmup(int dev)

@@ -71,19 +71,40 @@ jobs:
 
           required_metal = (
               "metal_core/afm_metal_core.mm",
+              "metal_core/afm_metal_caps.mm",
               "metal_core/afm_metal_kernels.metal",
+              "metal_core/engine/afm_metal_pairformer.mm",
+              "metal_core/engine/afm_metal_w8.mm",
+              "metal_core/kernels/afm_w8a16_m4.metal",
+              "jax_metal_ffi/afm_jax_metal_ffi.mm",
+              "jax_metal_ffi/afm_jax_metal_ffi.h",
               "torch_mps_ext/afm_torch_mps_bridge.mm",
           )
           required_legal = (
               "LICENSE",
               "AGENTS.md",
+              "CLAUDE.md",
               "LICENSES/THIRD_PARTY_NOTICES.md",
-              "LICENSES/THIRD_PARTY_LICENSE_APACHE2.txt",
               "LICENSES/THIRD_PARTY_LICENSE_FOLDJET_MIT.txt",
+          )
+          forbidden_legal = (
+              "LICENSES/THIRD_PARTY_LICENSE_APACHE2.txt",
               "LICENSES/THIRD_PARTY_NOTICE_ANTHROPIC.txt",
           )
-          forbidden_exts = (".so", ".dylib", ".pyc", ".pyo", ".o")
-          forbidden_prefixes = ("tests/", "results/", ".worktrees/", "dist/", "build/")
+          forbidden_legal_names = {Path(p).name.lower() for p in forbidden_legal}
+          expected_licenses_dir_files = {
+              rel for rel in required_legal if rel.startswith("LICENSES/")
+          }
+
+          def is_forbidden_legal_name(fname: str) -> bool:
+              low = fname.lower()
+              return any(
+                  low == bad or low.startswith(bad + ".")
+                  for bad in forbidden_legal_names
+              )
+
+          forbidden_exts = (".so", ".dylib", ".pyc", ".pyo", ".o", ".bak", ".orig", ".air", ".metallib", ".log", ".ptx", ".cubin", ".fatbin")
+          forbidden_prefixes = ("tests/", "results/", "logs/", ".worktrees/", "dist/", "build/")
 
           whl = wheels[0]
           sdist = sdists[0]
@@ -107,12 +128,21 @@ jobs:
                   for bad_pref in forbidden_prefixes:
                       assert not rel.startswith(bad_pref), f"Forbidden dir in sdist: {m.name}"
                   if m.isfile():
+                      base = Path(rel).name
+                      assert base != ".env" and not base.startswith(".env."), f"Forbidden env file in sdist: {m.name}"
                       for ext in forbidden_exts:
-                          assert not rel.endswith(ext) and ".so." not in rel, f"Forbidden binary in sdist: {m.name}"
+                          assert not rel.endswith(ext) and ".so." not in rel, f"Forbidden binary/scratch file in sdist: {m.name}"
               for rel in required_metal:
                   assert f"csrc/{rel}" in names, f"Missing Metal/MPS source in sdist: csrc/{rel}"
               for rel in required_legal:
                   assert rel in names, f"Missing legal file in sdist: {rel}"
+              for rel in forbidden_legal:
+                  assert rel not in names, f"Forbidden legacy legal file in sdist: {rel}"
+              for name in names:
+                  assert not is_forbidden_legal_name(Path(name).name), f"Forbidden legacy legal file in sdist: {name}"
+                  if name.startswith("LICENSES/") and name != "LICENSES/":
+                      assert name in expected_licenses_dir_files, f"Unexpected file in sdist LICENSES/: {name}"
+              assert "CHANGELOG.md" in names, "Missing CHANGELOG.md in sdist"
 
           # Inspect wheel zip
           dist_info = f"ariax_formers-{version}.dist-info"
@@ -121,22 +151,37 @@ jobs:
               for name in znames:
                   for bad_pref in forbidden_prefixes:
                       assert not name.startswith(bad_pref), f"Forbidden dir in wheel: {name}"
+                  base = Path(name).name
+                  assert base != ".env" and not base.startswith(".env."), f"Forbidden env file in wheel: {name}"
                   for ext in forbidden_exts:
-                      assert not name.endswith(ext) and ".so." not in name, f"Forbidden binary in wheel: {name}"
+                      assert not name.endswith(ext) and ".so." not in name, f"Forbidden binary/scratch file in wheel: {name}"
               for rel in required_metal:
                   assert f"ariax_formers/_csrc/{rel}" in znames, f"Missing Metal/MPS source in wheel: {rel}"
               for rel in required_legal:
                   assert f"{dist_info}/licenses/{rel}" in znames, f"Missing dist-info legal file: {rel}"
                   assert f"ariax_formers/_licenses/{rel}" in znames, f"Missing package legal file: {rel}"
+              for rel in forbidden_legal:
+                  assert f"{dist_info}/licenses/{rel}" not in znames, f"Forbidden legacy dist-info legal file: {rel}"
+                  assert f"ariax_formers/_licenses/{rel}" not in znames, f"Forbidden legacy package legal file: {rel}"
+              for name in znames:
+                  assert not is_forbidden_legal_name(Path(name).name), f"Forbidden legacy legal file in wheel: {name}"
+                  for lic_pref in (f"{dist_info}/licenses/LICENSES/", "ariax_formers/_licenses/LICENSES/"):
+                      if name.startswith(lic_pref) and name != lic_pref:
+                          lic_rel = "LICENSES/" + name[len(lic_pref):]
+                          assert lic_rel in expected_licenses_dir_files, f"Unexpected file in wheel {lic_pref}: {name}"
 
               metadata = zf.read(f"{dist_info}/METADATA").decode("utf-8")
               assert "Metadata-Version: 2.4" in metadata, "Expected Metadata-Version: 2.4"
-              assert "License-Expression: LicenseRef-AriaxBio-SAL-1.1" in metadata
+              assert "License-Expression: LicenseRef-AriaxBio-SAL-1.2" in metadata
               assert "Description-Content-Type: text/markdown" in metadata
               hero_url = f"https://raw.githubusercontent.com/cytokineking/ariax-formers/v{version}/docs/assets/hero.png"
               assert hero_url in metadata, f"Missing rewritten hero image URL: {hero_url}"
+              contrib_url = f"https://github.com/cytokineking/ariax-formers/blob/v{version}/CONTRIBUTING.md"
+              assert contrib_url in metadata, f"Missing rewritten CONTRIBUTING.md URL: {contrib_url}"
               body = metadata.split("\n\n", 1)[1]
-              for bad_rel in ("](docs/", "](LICENSE)", "](AGENTS.md)", "](LICENSES/", "](pyproject.toml)"):
+              changelog_url = f"https://github.com/cytokineking/ariax-formers/blob/v{version}/CHANGELOG.md"
+              assert f"[CHANGELOG.md]({changelog_url})" in body, f"Missing changelog link: {changelog_url}"
+              for bad_rel in ("](docs/", "](LICENSE)", "](AGENTS.md)", "](CLAUDE.md)", "](CONTRIBUTING.md)", "](CHANGELOG.md)", "](LICENSES/", "](pyproject.toml)"):
                   assert bad_rel not in body, f"Unrewritten relative link in PyPI README: {bad_rel}"
               assert not re.search(r"\]\((?:\./)?docs/", body), "Unrewritten docs/ link in PyPI README"
 
@@ -165,24 +210,43 @@ jobs:
                       py = venv / "bin" / "python"
                       cli = venv / "bin" / "ariax-formers"
                       subprocess.run([str(py), "-m", "pip", "install", "--no-cache-dir", str(pkg)], check=True)
-                      # Zero eager heavy imports
+                      # Zero eager heavy imports and installed _csrc resolution outside checkout
+                      clean_env = os.environ.copy()
+                      clean_env.pop("PYTHONPATH", None)
+                      clean_env.pop("AFM_METAL_CORE_DIR", None)
                       subprocess.run(
                           [
                               str(py),
                               "-B",
                               "-c",
                               (
-                                  "import sys, ariax_formers; "
+                                  "import sys; "
+                                  "from pathlib import Path; "
+                                  "import ariax_formers; "
                                   "bad = [m for m in ('torch', 'jax', 'jaxlib', 'numpy') if m in sys.modules]; "
                                   "assert not bad, f'Eager imports: {bad}'; "
-                                  "print('ZERO_EAGER_OK')"
+                                  "from ariax_formers.core.paths import find_csrc_root; "
+                                  "from ariax_formers.metal._metal_af3 import _locate_csrc_dirs; "
+                                  "csrc_root = find_csrc_root(); "
+                                  "assert csrc_root is not None, 'find_csrc_root() returned None'; "
+                                  "pkg_csrc = (Path(ariax_formers.__file__).resolve().parent / '_csrc').resolve(); "
+                                  "assert csrc_root.resolve() == pkg_csrc, f'Unexpected csrc_root: {csrc_root} != {pkg_csrc}'; "
+                                  "dirs = _locate_csrc_dirs(); "
+                                  "assert dirs is not None, '_locate_csrc_dirs() returned None'; "
+                                  "core_dir, ffi_dir = dirs; "
+                                  "assert core_dir.resolve() == pkg_csrc / 'metal_core', f'Unexpected core_dir: {core_dir}'; "
+                                  "assert ffi_dir.resolve() == pkg_csrc / 'jax_metal_ffi', f'Unexpected ffi_dir: {ffi_dir}'; "
+                                  "bad_after = [m for m in ('torch', 'jax', 'jaxlib', 'numpy') if m in sys.modules]; "
+                                  "assert not bad_after, f'Eager imports after _locate_csrc_dirs: {bad_after}'; "
+                                  "print('ZERO_EAGER_AND_CSRC_OK')"
                               ),
                           ],
+                          cwd=td,
+                          env=clean_env,
                           check=True,
                       )
-                      subprocess.run([str(cli), "doctor"], check=True)
-                      subprocess.run([str(cli), "activate"], check=True)
-                      subprocess.run([str(cli), "deactivate"], check=True)
+                      for command in ("doctor", "activate", "deactivate"):
+                          subprocess.run([str(cli), command], cwd=td, env=clean_env, check=True)
                       print(f"CLEAN_PY{py_ver}_{label.upper()}_SMOKE_OK")
           PY
 

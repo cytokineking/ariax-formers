@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Fused 32x128 block-sparse AtomWindowAttention for AF3 Alg. 7/24, Boltz-2,
 // Protenix-v2, ESMFold2, and Protein-Hunter:

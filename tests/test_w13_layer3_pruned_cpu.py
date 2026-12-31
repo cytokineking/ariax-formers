@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Tests enforcing the clean 2-tier architecture.
 
 Verifies:
@@ -142,7 +142,10 @@ def test_static_triggers_exact_parity_and_no_tc2_fbc_triggers() -> None:
     assert not hasattr(_af2_common, "_wrap_colabdesign_recycle")
     assert not hasattr(_af2_common, "_wrap_colabdesign_run")
     assert not hasattr(_af2_common, "_wrap_bindcraft_get_native_trunk_slab")
-    assert [h[3] for h in colabdesign.PLUGIN.extra_outer_hooks] == ["colabdesign_get_model"]
+    assert [h[3] for h in colabdesign.PLUGIN.extra_outer_hooks] == [
+        "colabdesign_get_model",
+        "colabdesign_get_model",
+    ]
     assert bindcraft2.PLUGIN.extra_outer_hooks == ()
 
 

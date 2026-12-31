@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Regression tests for Sprint-1 Core/Engine/Bridge/Build P1 audit fixes.
 
 Covers:
@@ -32,10 +32,11 @@ from ariax_formers.torch import ops as torch_ops
 from ariax_formers.torch.ops import ModelKind, OpFlag, pack_ref_slab
 
 
+from _cuda_mock_helpers import ENGINE_FP32_LAUNCHER_STUBS_BODY, find_cxx
+
+
 def _find_cxx() -> str:
-    cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("g++-16") or shutil.which("c++")
-    assert cxx is not None, "Need a C++20 compiler for host regression tests"
-    return cxx
+    return find_cxx()
 
 
 def _align256(n: int) -> int:
@@ -363,6 +364,9 @@ int32_t pf_atom_window_attn_fwd_v2_launch(const PfAtomWindowAttnParams&, uint8_t
 int32_t pf_boltzgen_mini_trimul_fwd_launch(const PfBoltzGenMiniTriMulParams&, const void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_miniformer_stack_fwd_launch(const PfBoltzGenMiniformerLayerParams*, uint32_t, const void*, const void*, void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_cond_trans_fwd_launch(const PfBoltzGenCondTransParams&, const void*, const void*, const void*, void*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+"""
+        + ENGINE_FP32_LAUNCHER_STUBS_BODY
+        + r"""
 void pf_diff_set_cublaslt_tile(int) noexcept { }
 int32_t pf_diff_gemm_nt_bf16_lt(cublasHandle_t, int, cudaStream_t, void*, uint64_t, int, int, int, const void*, int, const void*, int, void*, int, float, float) noexcept { return AFM_PF_OK; }
 int32_t pf_kabsch_align_fwd_launch(const float*, const float*, const float*, float*, uint32_t, uint32_t, cudaStream_t) noexcept { return AFM_PF_OK; }
@@ -1141,3 +1145,55 @@ def test_p1_10_manifest_discovery_without_nvcc_or_cxx(
     assert loaded is sentinel_mod
     assert torch_build.get_loaded_binary_provenance()["core_digest"] == core_digest
     assert torch_build.get_loaded_binary_provenance()["ext_digest"] == ext_digest
+
+
+def test_diffusion_fwd_scratch_bytes_analytical_vs_native_parity(tmp_path: Path):
+    """Verify JAX analytical Diffusion fwd_scratch_bytes matches native afm_pf_query_sizes."""
+    from ariax_formers.jax import pairformer_ops as pf_ops
+
+    cxx = _find_cxx()
+    core_root = csrc_root() / "core"
+    so_path = tmp_path / "libariax_core_diff_ws.dylib"
+    res = subprocess.run(
+        [
+            cxx, "-std=c++20", "-O2", "-shared", "-fPIC", "-DTC2_HAS_CUDA=0",
+            f"-I{core_root / 'abi'}", f"-I{core_root}",
+            str(core_root / "core" / "afm_pairformer_api.cpp"),
+            str(core_root / "engine" / "pairformer_engine.cpp"),
+            "-o", str(so_path),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+    for B, L, extra in (
+        (1, 384, 0),
+        (5, 200, pf_ops.AFM_PF_OP_COMP_HBM_STORAGE),
+        (5, 400, 0),
+        (5, 400, pf_ops.AFM_PF_OP_COMP_HBM_STORAGE),
+        (5, 600, pf_ops.AFM_PF_OP_COMP_HBM_STORAGE),
+        (1, 1400, pf_ops.AFM_PF_OP_COMP_HBM_STORAGE),
+    ):
+        cfg = {
+            "arch_id": 120,
+            "model_kind": pf_ops.AFM_PF_MODEL_DIFFUSION,
+            "num_blocks": 24,
+            "B_samples": B,
+            "L": L,
+            "C_z": 128,
+            "C_z_mid": 0,
+            "C_s": 768,
+            "H_s": 16,
+            "D_s": 48,
+            "trans_factor": 2,
+            "op_flags": (
+                pf_ops.AFM_PF_OP_TRANS_SWIGLU
+                | pf_ops.AFM_PF_OP_SINGLE_APB
+                | pf_ops.AFM_PF_OP_SINGLE_ADALN
+                | extra
+            ),
+        }
+        native = pf_ops.query_pairformer_sizes(cfg, so_path=so_path, require_native=True)
+        analytic = pf_ops._compute_pairformer_sizes_analytical(cfg)
+        assert analytic["fwd_scratch_bytes"] == native["fwd_scratch_bytes"], (B, L, extra, analytic, native)
+        assert analytic["slab_bytes"] == native["slab_bytes"], (B, L, extra)

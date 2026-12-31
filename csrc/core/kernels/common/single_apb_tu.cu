@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Standalone CUDA kernels for 1D AttentionPairBias (C_s=384/768/1024, D_s=24/32/48/64,
 // exact 1/sqrt(D_s) scaling, Q-only / G+O biases, AF3 Alg. 26 AdaLN, B_samples >= 1

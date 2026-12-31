@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Accelerated Apple Silicon Metal kernels for ``ariax-formers``."""
 from __future__ import annotations
@@ -21,9 +21,34 @@ from ._apple import is_metal_backend, memory_budget_bytes, system_memory_ceiling
 from ._metal_dispatch_policy import (
     get_metal_env,
     is_metal_disabled,
+    CAP_ABI_V2_EXT,
     CAP_FBC10_FLASH_KV_ONLY,
     CAP_FBC12_IPA_PAIR_LN_BIAS,
     CAP_FBC12_TRIATTN_OUT_POST,
+    CAP_M6_MSA_S2_FUSED,
+    CAP_M6_T25_YT_TAPE,
+    CAP_M6_TRIATTN_MW,
+    CAP_M6_TRIMUL_V3_STATIC,
+    CAP_M7_DIRECT_ARENA,
+    CAP_M7_LOWERCACHE,
+    CAP_M7_MONOMER_EPILOGUE,
+    CAP_M7_NREAL_COMPACT,
+    CAP_M7_STRUCT_MODULE,
+    CAP_M7_TEMPLATE_STACK,
+    CAP_M8_POOL_RNG,
+    CAP_M8_PREP_TAPE,
+    CAP_M8_TRIATTN_V2,
+    CAP_M8_TRIMUL_POST_V3,
+    CAP_M9_COMPACT_TPL_BUDGET,
+    CAP_M9_PAIR_TRANS_MPP_V2,
+    CAP_M9_TRIATTN_STRIDED_DKV_SRAM,
+    CAP_M9_UNIVERSAL_GOV,
+    CAP_M10_DESYNC_SLIM_TAPE,
+    CAP_M10_KV_COOP_EXACT_MPP,
+    CAP_M10_POSTOPS_V4_MPP,
+    CAP_M10_TRIATTN_BWD_MPP,
+    CAP_M10_TRIMUL_SLC_MPP,
+    CAP_M11_WAVE,
     CAP_WAVE5_KERNELS_BIT,
     ENV_EVO_POST_OP,
     ENV_FLASH,
@@ -48,6 +73,8 @@ from ._metal_dispatch_policy import (
     caps_has_triattn_out_post,
     caps_has_wave5_kernels,
     current_dispatch_policy,
+    decode_metal_caps,
+    jax_metal_tier_summary,
     load_cached_selftest,
     parse_mode_env,
     record_kernel_dispatch,
@@ -75,12 +102,7 @@ _FLASH_SELFTEST_SHAPES: tuple[tuple[int, int, int], ...] = (
     (4, 132, 2),   # Production V3 forward tile (N > 128, N % 4 == 0) + multi-slab dBslab backward.
 )
 
-# 64-bit capability bits from metaljax_fbc_kernels_abi_v2() (matches m8_hooks.h).
-CAP_M7_LOWERCACHE = 1 << 33       # 0x0200000000 (M7-4 persistent LowerCache)
-CAP_M8_POOL_RNG = 1 << 34         # 0x0400000000 (M8-1 pool + native RNG pack)
-CAP_M8_TRIATTN_V2 = 1 << 35       # 0x0800000000 (M8-2 4H-coop KvOnly + TriAttn-MW v2)
-CAP_M8_TRIMUL_POST_V3 = 1 << 36   # 0x1000000000 (M8-3 TriMul v3-Bwd + Post V3)
-CAP_M8_PREP_TAPE = 1 << 37        # 0x2000000000 (M8-4 TriAttn bwd prep + tape diet)
+# 64-bit capability bits (0..47, Waves M6-M11) are sourced from _metal_dispatch_policy.
 
 _PLUGIN_FBC_CAPS: int | None = None
 _PLUGIN_FBC_CAPS_V2: int | None = None
@@ -3255,7 +3277,7 @@ def _normalize_drop_rate(drop_rate) -> jnp.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Wave 5 EvoPostOp FFI custom-VJP + custom-vmap primitives (fbc7.2 @ 824d86d)
+# Fused post-op FFI custom-VJP + custom-vmap primitives
 # ---------------------------------------------------------------------------
 
 
@@ -3263,7 +3285,7 @@ def make_fused_drop_res_add_op(*, fwd_fn=None, bwd_fn=None):
     _ensure_jax()
     """Build custom_vjp + custom_vmap wrapper for metaljax_fused_drop_res_add_{fwd,bwd}.
 
-    Canonical fbc7.2 @ 824d86d FFI ABI (trailing float32[1] drop_rate, zero kCase/host-sync):
+    Canonical FFI ABI (trailing float32[1] drop_rate, zero kCase/host-sync):
       - fwd(residual, x, bias, rng_key[uint32], drop_rate[f32,1], *, bcast_mode:int, has_bias:int) -> y
       - bwd(dy, rng_key[uint32], drop_rate[f32,1], *, bcast_mode:int, has_bias:int) -> dx
     Python VJP sets d_residual = dy directly, d_bias = None, d_rng_key = None.
@@ -3406,7 +3428,7 @@ def make_fused_gate_drop_res_add_op(*, fwd_fn=None, bwd_fn=None):
     _ensure_jax()
     """Build custom_vjp + custom_vmap wrapper for metaljax_fused_gate_drop_res_add_{fwd,bwd}.
 
-    Canonical fbc7.2 @ 824d86d FFI ABI (trailing float32[1] drop_rate, zero kCase/host-sync):
+    Canonical FFI ABI (trailing float32[1] drop_rate, zero kCase/host-sync):
       - fwd(residual, x, bias, gate, gate_bias, rng_key[uint32], drop_rate[f32,1],
             *, bcast_mode:int, has_bias:int, has_gate_bias:int) -> y
       - bwd(dy, x, bias, gate, gate_bias, rng_key[uint32], drop_rate[f32,1],
@@ -3828,8 +3850,10 @@ def metal_runtime_summary(fast_kernels: bool = True) -> dict:
         return {"backend": "non_metal"}
     ident = metal_plugin_identity()
     caps = metal_plugin_capabilities()
+    caps_v2 = metal_plugin_capabilities_v2()
     fk = bool(fast_kernels) and not _env_disabled("BC2_FAST_KERNELS")
-    policy = current_dispatch_policy(caps=caps, fast_kernels=fk)
+    policy = current_dispatch_policy(caps=caps, caps_v2=caps_v2, fast_kernels=fk)
+    tier_summary = jax_metal_tier_summary(caps, caps_v2)
     nax_ok = fk and nax_flash_attn_available()
     family = policy["selected_flash_family"]
     qkvg_ok = (
@@ -3878,6 +3902,8 @@ def metal_runtime_summary(fast_kernels: bool = True) -> dict:
         "governor_budget_gib": round(budget_bytes / float(1 << 30), 2) if budget_bytes else None,
         "system_ceiling_gib": round(ceiling_bytes / float(1 << 30), 2) if ceiling_bytes else None,
         "dispatch_policy": policy,
+        "decoded_caps": decode_metal_caps(caps, caps_v2),
+        "jax_metal_tier": tier_summary,
         "active_kernels": active_metal_kernels(),
     }
 

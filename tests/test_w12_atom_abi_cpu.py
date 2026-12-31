@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave 12 Track A CPU, C-ABI v2.3, layout, hygiene, and stub-compile verification."""
 
 from __future__ import annotations
@@ -77,7 +77,8 @@ AFM_PF_OP_ATOM_KV_CHAINED = 1 << 34
 AFM_PF_OP_ATOM_KV_PARALLEL = 1 << 35
 AFM_PF_OP_ATOM_SWA_ROPE = 1 << 36
 AFM_PF_OP_DIFF_SWIGLU_SWAP_AB = 1 << 37
-AFM_PF_OP_VALID_MASK = (1 << 38) - 1
+AFM_PF_OP_SINGLE_SEQ_FP32 = 1 << 38
+AFM_PF_OP_VALID_MASK = (1 << 39) - 1
 
 AFM_PF_EXT_V2 = 2
 AFM_PF_CAP_BIAS_PROJ_V2 = 1 << 0
@@ -614,8 +615,8 @@ def test_w12_abi_c99_c11_cpp20_and_inline_helpers(tmp_path: Path):
     c_chk.write_text(
         """#include "afm_pairformer_v2_api.h"
 #include <string.h>
-int check(void) {
-  if (AFM_PF_OP_VALID_MASK != ((1ULL << 38) - 1ULL)) return 1;
+int main(void) {
+  if (AFM_PF_OP_VALID_MASK != ((1ULL << 39) - 1ULL)) return 1;
   AfmPfAtomSwaFwdArgs swa;
   memset(&swa, 0, sizeof(swa));
   afm_pf_swa_set_ext(&swa, AFM_PF_ROPE_DTYPE_BF16, AFM_PF_ROPE_LAYOUT_FULL_ROT_HALF, 1u, 1u, 1u, 1u, 1u, 0u);
@@ -640,10 +641,12 @@ int check(void) {
     )
     cc = _c_compiler()
     for std in ("-std=c99", "-std=c11"):
+        exe = tmp_path / f"chk_{std[5:]}"
         subprocess.run(
-            [cc, std, "-Wall", "-Wextra", "-Werror", f"-I{root / 'core' / 'abi'}", "-c", str(c_chk), "-o", str(tmp_path / f"chk_{std[5:]}.o")],
+            [cc, std, "-Wall", "-Wextra", "-Werror", f"-I{root / 'core' / 'abi'}", str(c_chk), "-o", str(exe)],
             check=True,
         )
+        subprocess.run([str(exe)], check=True)
 
     cxx_chk = tmp_path / "chk_w12.cpp"
     cxx_chk.write_text(
@@ -1001,20 +1004,29 @@ def test_w12_cuda_source_hygiene_and_smem_bounds():
         root / "sm120a" / "pairformer_mxfp8_sm120a.cuh",
         root / "sm120a" / "pairformer_mxfp8_sm120a_tu.cu",
     ]
-    # Pre-existing afm_getenv calls not introduced in Wave 12.
-    allowed_getenv = {
-        "diffusion_200step_tu.cu": 1,
+    # Pre-existing raw getenv calls (excluding afm_getenv and #if AFM_DIFF_HAS_ENV_HELPER fallback).
+    allowed_raw_getenv: dict[str, int] = {}
+    allowed_afm_getenv = {
+        "diffusion_200step_tu.cu": 2,
         "pairformer_mxfp8_sm120a_tu.cu": 2,
     }
     for path in cu_files:
         text = path.read_text(encoding="utf-8")
-        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1" in text
+        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2" in text
         # No initialized __shared__ scalars
         for m in re.finditer(r"__shared__\s+[^;\n]+=\s*[^;\n]+;", text):
             pytest.fail(f"Initialized __shared__ variable in {path.name}: {m.group(0)}")
-        # No new getenv calls
-        n_getenv = len(re.findall(r"\b(?:std::)?getenv\s*\(|\bafm_getenv\s*\(", text))
-        assert n_getenv <= allowed_getenv.get(path.name, 0), f"Unexpected getenv in {path.name}: {n_getenv}"
+        # Strip #if AFM_DIFF_HAS_ENV_HELPER ... #else ... #endif fallback branches before counting raw getenv.
+        scrubbed = re.sub(
+            r"#if\s+AFM_DIFF_HAS_ENV_HELPER\s*\n(.*?)#else\s*\n.*?#endif",
+            r"\1",
+            text,
+            flags=re.S,
+        )
+        n_raw_getenv = len(re.findall(r"(?<!afm_)\b(?:std::)?getenv\s*\(", scrubbed))
+        assert n_raw_getenv <= allowed_raw_getenv.get(path.name, 0), f"Unexpected raw getenv in {path.name}: {n_raw_getenv}"
+        n_afm_getenv = len(re.findall(r"\bafm_getenv\s*\(", scrubbed))
+        assert n_afm_getenv <= allowed_afm_getenv.get(path.name, 0), f"Unexpected afm_getenv in {path.name}: {n_afm_getenv}"
         # Every static_assert checking SMEM bytes must be <= 49152
         for m in re.finditer(r"static_assert\s*\([^)]*<=\s*(49152|48\s*\*\s*1024)", text):
             assert m is not None

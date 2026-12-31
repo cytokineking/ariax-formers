@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Translation unit for Hopper (sm_90a) C=64 TemplatePairStack PairTransition
 // (cherry-picked from verified W10B-COMMON-WGMMA winner). Zero TC2_EXPORTs.

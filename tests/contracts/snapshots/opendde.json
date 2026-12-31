@@ -1731,13 +1731,71 @@
         "return_annotation": "None"
       },
       "module_path": "opendde.model.modules.structural_tokens",
-      "notes": "OpenDDE 2.0.0 ships StructuralTokenExpander (no StructuralTokenRefiner class in this checkout).",
+      "notes": "OpenDDE 2.0.1 ships StructuralTokenExpander (no StructuralTokenRefiner class in this checkout).",
       "plugin": "opendde",
       "qualname": "StructuralTokenExpander",
       "source_file": "opendde/model/modules/structural_tokens.py"
+    },
+    {
+      "attributes": {
+        "entity_kind": "function",
+        "zero_weight_behavior": "identity_rotation"
+      },
+      "bases": [],
+      "child_modules": [],
+      "class_name": "weighted_rigid_align",
+      "contract_key": "opendde.weighted_rigid_align",
+      "disposition": "native_candidate",
+      "expected_op": "weighted_rigid_align",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "x"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "x_target"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_weight"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "stop_gradient"
+          }
+        ],
+        "raw": "(x: torch.Tensor, x_target: torch.Tensor, atom_weight: torch.Tensor, stop_gradient: bool = True) -> tuple[torch.Tensor]",
+        "return_annotation": "tuple[torch.Tensor]"
+      },
+      "init_signature": null,
+      "module_path": "opendde.metrics.rmsd",
+      "notes": "Arg 4 is stop_gradient: bool = True (NOT a tensor mask); returns identity rotation on zero-weight inputs.",
+      "plugin": "opendde",
+      "qualname": "weighted_rigid_align",
+      "source_file": "opendde/metrics/rmsd.py"
     }
   ],
-  "commit": "e202c45",
+  "commit": "41f404af",
   "family": "opendde",
   "package": "opendde",
   "schema_version": 1,
@@ -1747,8 +1805,9 @@
     "opendde.model.modules.transformer",
     "opendde.model.modules.diffusion",
     "opendde.model.opendde",
-    "opendde.model.utils"
+    "opendde.model.utils",
+    "opendde.metrics.rmsd"
   ],
-  "upstream_repo": "opendde",
-  "version": "2.0.0"
+  "upstream_repo": "aurekaresearch/OpenDDE",
+  "version": "2.0.1"
 }

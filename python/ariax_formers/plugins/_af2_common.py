@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Shared zero-patch harness for the AF2 JAX ecosystem.
 
 Implements the seam specification in ``docs/ARCHITECTURE.md`` across
@@ -38,8 +38,6 @@ import threading
 import types
 from typing import Any, Callable, Iterator, Mapping, Sequence
 import weakref
-
-import numpy as np
 
 from ariax_formers.core import backends as afm_backends
 from ariax_formers.core import contract as afm_contract
@@ -336,9 +334,10 @@ def _fail_open(
     reason: str,
     *,
     strict: bool = False,
+    soft: bool = False,
     exc: BaseException | None = None,
 ) -> None:
-    if strict_mode(strict):
+    if not soft and strict_mode(strict):
         if exc is not None:
             raise exc
         raise RuntimeError(f"ariax-formers[{plugin_name}] strict failure: {reason}")
@@ -428,6 +427,21 @@ def _is_tensor_like(x: Any) -> bool:
     return x is not None and hasattr(x, "shape") and hasattr(x, "dtype") and hasattr(x, "ndim")
 
 
+_FP16_HALF_DTYPES: frozenset[str] = frozenset({"float16", "fp16", "f16"})
+
+
+def _is_half_dtype_float16(global_config: Any) -> bool:
+    """Return True when ``global_config.half_dtype`` explicitly selects FP16."""
+    if global_config is None:
+        return False
+    val = _cfg_get(global_config, "half_dtype", None)
+    if val is None:
+        return False
+    name = getattr(val, "name", None)
+    text = str(val if name is None else name).strip().lower()
+    return text in _FP16_HALF_DTYPES
+
+
 def _is_bfloat16(x: Any) -> bool:
     if not _is_tensor_like(x):
         return False
@@ -446,6 +460,8 @@ def _is_concrete_all_zero(arr: Any) -> bool:
     if _is_jax_tracer(arr):
         return False
     try:
+        import numpy as np
+
         np_arr = np.asarray(arr)
         return not bool(np.any(np_arr != 0))
     except Exception:
@@ -462,14 +478,20 @@ def _resolve_dropout_flags(is_training: Any, global_config: Any) -> tuple[Any, b
         return False, True
     if _is_jax_tracer(is_training):
         return is_training, False
-    if isinstance(is_training, (bool, np.bool_, int, np.integer)):
+    if isinstance(is_training, (bool, int)):
         active = bool(is_training)
         return active, not active
-    if _is_tensor_like(is_training) and int(getattr(is_training, "ndim", -1)) == 0:
-        try:
+    try:
+        import numpy as np
+
+        if isinstance(is_training, (np.bool_, np.integer)):
+            active = bool(is_training)
+            return active, not active
+        if _is_tensor_like(is_training) and int(getattr(is_training, "ndim", -1)) == 0:
             active = bool(np.asarray(is_training).item())
             return active, not active
-        except Exception:
+    except Exception:
+        if _is_tensor_like(is_training) and int(getattr(is_training, "ndim", -1)) == 0:
             return is_training, False
     return False, True
 
@@ -485,14 +507,20 @@ def _resolve_sm_dropout_flags(is_training: Any, global_config: Any) -> tuple[Any
         return False, True
     if _is_jax_tracer(is_training):
         return is_training, False
-    if isinstance(is_training, (bool, np.bool_, int, np.integer)):
+    if isinstance(is_training, (bool, int)):
         active = bool(is_training)
         return active, not active
-    if _is_tensor_like(is_training) and int(getattr(is_training, "ndim", -1)) == 0:
-        try:
+    try:
+        import numpy as np
+
+        if isinstance(is_training, (np.bool_, np.integer)):
+            active = bool(is_training)
+            return active, not active
+        if _is_tensor_like(is_training) and int(getattr(is_training, "ndim", -1)) == 0:
             active = bool(np.asarray(is_training).item())
             return active, not active
-        except Exception:
+    except Exception:
+        if _is_tensor_like(is_training) and int(getattr(is_training, "ndim", -1)) == 0:
             return is_training, False
     return False, True
 
@@ -1081,6 +1109,17 @@ def _register_bool_proof_pytree() -> None:
 def _wrap_extra_empty_for_jit(token: Any) -> Any:
     if isinstance(token, bool):
         return _BoolProof(token)
+    if token is None:
+        return None
+    ensure_pytree = getattr(token, "_ensure_pytree_registered", None)
+    if callable(ensure_pytree):
+        ensure_pytree()
+        return token
+    if type(token).__name__ == "_MetalExtraMaskProvenEmpty":
+        from ariax_formers.metal import backend as _mb
+
+        if _mb.get_metal_af2_backend().is_extra_mask_proven_empty(token):
+            return _BoolProof(True)
     return token
 
 
@@ -1175,6 +1214,34 @@ def _is_jvp_tracer(x: Any) -> bool:
                 return True
     except Exception:
         pass
+    cls = type(x)
+    mod_name = getattr(cls, "__module__", "") or ""
+    cls_name = getattr(cls, "__name__", "") or ""
+    return (mod_name == "jax" or mod_name.startswith("jax.")) and (
+        "JVPTracer" in cls_name or "LinearizeTracer" in cls_name
+    )
+
+
+def _tree_has_ad_tracer(tree: Any) -> bool:
+    if tree is None:
+        return False
+    if isinstance(tree, Mapping):
+        return any(_tree_has_ad_tracer(v) for v in tree.values())
+    if isinstance(tree, (list, tuple)):
+        return any(_tree_has_ad_tracer(v) for v in tree)
+    return _is_jvp_tracer(tree)
+
+
+def _scope_params_have_ad_tracer(frame: Any, scope_prefix: str) -> bool:
+    params = getattr(frame, "params", None) if frame is not None else None
+    if not isinstance(params, Mapping) or not params:
+        return False
+    pref = scope_prefix.rstrip("/")
+    for k, v in params.items():
+        ks = str(k)
+        if ks == pref or ks.startswith(pref + "/"):
+            if _tree_has_ad_tracer(v):
+                return True
     return False
 
 
@@ -1305,6 +1372,7 @@ class _TraceMeta:
     in_stopped_recycle: bool = False
     prepacked_dropouts: Any = None
     suppress_deep_msa_t0: bool = False
+    slabs_proven_frozen: bool = False
 
 
 def _meta_stack() -> list[_TraceMeta]:
@@ -1377,6 +1445,10 @@ def _is_deep_msa_t0_suppressed() -> bool:
     return any(m.suppress_deep_msa_t0 for m in _meta_stack())
 
 
+def _current_slabs_proven_frozen() -> bool:
+    return any(m.slabs_proven_frozen for m in _meta_stack())
+
+
 def _in_stopped_recycle() -> bool:
     return any(m.in_stopped_recycle for m in _meta_stack())
 
@@ -1399,6 +1471,8 @@ def _in_native_evo_scope() -> bool:
 
 def _default_is_sm_config_eligible(sm_config: Any, global_config: Any, single_in: Any, pair_in: Any) -> bool:
     if _cfg_bool(global_config, "use_cueq", False):
+        return False
+    if _is_half_dtype_float16(global_config):
         return False
     if sm_config is None:
         return False
@@ -1743,6 +1817,8 @@ class Af2NativeBackend:
             return None
         if _cfg_bool(global_config, "use_cueq", False):
             return None
+        if _is_half_dtype_float16(global_config):
+            return None
         if not (_cfg_bool(global_config, "bfloat16", False) or force_bf16_enabled()):
             return None
         ops = self._trunk_ops()
@@ -1867,6 +1943,8 @@ class Af2NativeBackend:
         if pair_step_slabs is None or not self.is_native_enabled() or not _backend_coarse(self):
             return None
         if _cfg_bool(global_config, "use_cueq", False):
+            return None
+        if _is_half_dtype_float16(global_config):
             return None
         if not (_cfg_bool(global_config, "bfloat16", False) or force_bf16_enabled()):
             return None
@@ -2209,7 +2287,7 @@ def _is_expected_coarse_skip(reason: str, backend: Any) -> bool:
     """
     if reason in ("running_init", "no_haiku_frame", "params_not_frozen"):
         return True
-    if reason == "no_coarse_trunk_backend" and afm_backends.backend_supports_fine_ops(backend):
+    if reason in ("no_coarse_trunk_backend", "aux_disabled", "sm_disabled") and afm_backends.backend_supports_fine_ops(backend):
         return True
     return False
 
@@ -2219,6 +2297,7 @@ def _check_base_eligibility(
     global_config: Any,
     backend: Any,
     stage: str,
+    plugin_name: str = "af2",
 ) -> tuple[bool, str, Any | None]:
     if _is_haiku_running_init():
         return False, "running_init", None
@@ -2257,6 +2336,9 @@ def _check_base_eligibility(
         return False, f"{stage}_enable_check_error", frame
     if _cfg_bool(global_config, "use_cueq", False):
         return False, "use_cueq_enabled", frame
+    if _is_half_dtype_float16(global_config):
+        afm_contract.record_decline(plugin_name, stage, "half_dtype_float16")
+        return False, "half_dtype_float16", frame
     if not (_cfg_bool(global_config, "bfloat16", False) or force_bf16_enabled()):
         return False, "not_bfloat16", frame
     return True, "ok", frame
@@ -2522,6 +2604,19 @@ def get_or_pack_model_slabs(
     """Tier-1 host-cached packing for concrete ``params`` (bypasses cache on tracers)."""
     if not isinstance(params, Mapping) or not params:
         return None
+    eff_gc = (
+        global_config
+        if global_config is not None
+        else (
+            _cfg_get(_cfg_get(config, "model", None), "global_config", None)
+            if _cfg_get(config, "model", None) is not None
+            else _cfg_get(config, "global_config", None)
+        )
+    )
+    if _is_half_dtype_float16(eff_gc):
+        afm_contract.record_decline(plugin_name, "preload", "half_dtype_float16")
+        _log_once(plugin_name, "preload:half_dtype_float16")
+        return None
     eff_backend = default_af2_backend() if backend is None else backend
     if not _backend_coarse(eff_backend):
         return None
@@ -2573,6 +2668,19 @@ def get_or_pack_pair_step_slabs(
 ) -> Any | None:
     """Host-cached Stage-1 per-block pair slabs stacked ``[num_blocks, blk_bytes]``."""
     if not stage1_pair_only_enabled():
+        return None
+    eff_gc = (
+        global_config
+        if global_config is not None
+        else (
+            _cfg_get(_cfg_get(config, "model", None), "global_config", None)
+            if _cfg_get(config, "model", None) is not None
+            else _cfg_get(config, "global_config", None)
+        )
+    )
+    if _is_half_dtype_float16(eff_gc):
+        afm_contract.record_decline(plugin_name, "pair_steps_preload", "half_dtype_float16")
+        _log_once(plugin_name, "pair_steps_preload:half_dtype_float16")
         return None
     if not isinstance(params, Mapping) or not _has_scope_prefix(params, _EVO_SCOPE):
         return None
@@ -2738,6 +2846,10 @@ def _inject_tier1_batch_keys(
     if not ok_prec or not _safe_is_native_enabled(eff_backend):
         return batch
     if _cfg_bool(global_config, "use_cueq", False):
+        return batch
+    if _is_half_dtype_float16(global_config):
+        afm_contract.record_decline(plugin_name, "tier1_inject", "half_dtype_float16")
+        _log_once(plugin_name, "tier1_inject:half_dtype_float16")
         return batch
     if global_config is not None and not (_cfg_bool(global_config, "bfloat16", False) or force_bf16_enabled()):
         return batch
@@ -2988,7 +3100,9 @@ def _wrap_alphafold_call(
                 scope_key = (fid, _current_trace_token())
             elif not _in_outer_alphafold_scope():
                 # Tier-2 hoisted fallback: strictly outside hk.while_loop / hk.fori_loop.
-                ok, reason, frame = _check_base_eligibility(global_config=gc, backend=backend, stage="evo")
+                ok, reason, frame = _check_base_eligibility(
+                    global_config=gc, backend=backend, stage="evo", plugin_name=plugin_name
+                )
                 if ok and frame is not None:
                     params = getattr(frame, "params", None)
                     if isinstance(params, Mapping) and params:
@@ -3024,7 +3138,7 @@ def _wrap_alphafold_call(
                                 )
                                 pair_steps = None
                     else:
-                        _fail_open(plugin_name, "tier2_missing_frame_params", strict=False)
+                        _fail_open(plugin_name, "tier2_missing_frame_params", strict=False, soft=True)
                 else:
                     if not _is_expected_coarse_skip(reason, backend):
                         _fail_open(plugin_name, f"tier2_skip:{reason}", strict=False)
@@ -3168,7 +3282,7 @@ def _maybe_build_prepacked_dropouts(
         return None, safe_key
     gc = getattr(self_iter, "global_config", None)
     cfg = getattr(self_iter, "config", None)
-    if gc is None or cfg is None or _cfg_bool(gc, "use_cueq", False):
+    if gc is None or cfg is None or _cfg_bool(gc, "use_cueq", False) or _is_half_dtype_float16(gc):
         return None, safe_key
     if not (_cfg_bool(gc, "bfloat16", False) or force_bf16_enabled()):
         return None, safe_key
@@ -3310,7 +3424,9 @@ def _wrap_alphafold_iteration_call(
             extra_empty = tier1_extra_empty
             scope_key = (None, _current_trace_token())
             if slabs is None:
-                ok, reason, frame = _check_base_eligibility(global_config=gc, backend=backend, stage="evo")
+                ok, reason, frame = _check_base_eligibility(
+                    global_config=gc, backend=backend, stage="evo", plugin_name=plugin_name
+                )
                 if ok and frame is not None and isinstance(getattr(frame, "params", None), Mapping) and frame.params:
                     scope_key = (getattr(frame, "frame_id", None), _current_trace_token())
                     slabs = _pack_slabs_uncached(
@@ -3445,7 +3561,9 @@ def _wrap_template_embedding_call(
             gc = getattr(self, "global_config", None)
             tmpl_cfg = getattr(self, "config", None)
             backend = default_af2_backend()
-            ok, reason, frame = _check_base_eligibility(global_config=gc, backend=backend, stage="tmpl")
+            ok, reason, frame = _check_base_eligibility(
+                global_config=gc, backend=backend, stage="tmpl", plugin_name=plugin_name
+            )
             if not ok:
                 if not _is_expected_coarse_skip(reason, backend):
                     _fail_open(plugin_name, f"tmpl:{reason}", strict=strict)
@@ -3462,7 +3580,10 @@ def _wrap_template_embedding_call(
 
             slabs = current_trace_slabs()
             if slabs is None or slabs.tmpl is None:
-                _fail_open(plugin_name, "tmpl:missing_slab", strict=False)
+                _fail_open(plugin_name, "tmpl:missing_slab", strict=False, soft=True)
+                return orig_fn(self, *args, **kwargs)
+            if _tree_has_ad_tracer(slabs.tmpl) or _scope_params_have_ad_tracer(frame, _TMPL_SCOPE):
+                _fail_open(plugin_name, "tmpl:weights_traced_non_frozen", strict=False, soft=True)
                 return orig_fn(self, *args, **kwargs)
 
             cfg_ok, cfg_reason = _check_tmpl_config(tmpl_cfg)
@@ -3574,7 +3695,7 @@ def _wrap_template_embedding_call(
                         ):
                             if not _restore_haiku_frame_state(capture_snap):
                                 raise _HaikuFrameDirtyError("TemplateEmbedding capture mutated unfrozen Haiku params")
-                            _fail_open(plugin_name, "tmpl:multi_template_precomputed_pair", strict=False)
+                            _fail_open(plugin_name, "tmpl:multi_template_precomputed_pair", strict=False, soft=True)
                             return orig_fn(self, *args, **kwargs)
                         q_proj = _extract_single_act(
                             jax.tree_util.tree_map(lambda x: x[0], filtered_tb),
@@ -3645,6 +3766,7 @@ def _wrap_template_embedding_call(
                     optional_kwargs={
                         "prepacked_keep_tmpl": prepacked_keep_tmpl,
                         "prepacked_pair_kr": prepacked_pair_kr,
+                        "weights_proven_frozen": _current_slabs_proven_frozen(),
                     },
                     template_config=tmpl_cfg,
                     global_config=gc,
@@ -3659,7 +3781,7 @@ def _wrap_template_embedding_call(
                 return orig_fn(self, *args, **kwargs)
             if out is None:
                 _restore_rng_state(rng_snap)
-                _fail_open(plugin_name, "tmpl:backend_declined", strict=False)
+                _fail_open(plugin_name, "tmpl:backend_declined", strict=False, soft=True)
                 return orig_fn(self, *args, **kwargs)
             _emit_af2_banner(plugin_name, backend, "template_stack")
 
@@ -3716,14 +3838,19 @@ def _wrap_template_pair_stack_call(
             gc = getattr(self, "global_config", None)
             tps_cfg = getattr(self, "config", None)
             backend = default_af2_backend()
-            ok, reason, frame = _check_base_eligibility(global_config=gc, backend=backend, stage="tmpl")
+            ok, reason, frame = _check_base_eligibility(
+                global_config=gc, backend=backend, stage="tmpl", plugin_name=plugin_name
+            )
             if not ok or frame is None:
                 if not _is_expected_coarse_skip(reason, backend):
                     _fail_open(plugin_name, f"tmpl_mono:{reason}", strict=strict)
                 return orig_fn(self, *args, **kwargs)
             slabs = current_trace_slabs()
             if slabs is None or slabs.tmpl is None:
-                _fail_open(plugin_name, "tmpl_mono:missing_slab", strict=False)
+                _fail_open(plugin_name, "tmpl_mono:missing_slab", strict=False, soft=True)
+                return orig_fn(self, *args, **kwargs)
+            if _tree_has_ad_tracer(slabs.tmpl) or _scope_params_have_ad_tracer(frame, _TMPL_SCOPE):
+                _fail_open(plugin_name, "tmpl_mono:weights_traced_non_frozen", strict=False, soft=True)
                 return orig_fn(self, *args, **kwargs)
             cfg_ok, cfg_reason = _check_tmpl_config(tps_cfg)
             if not cfg_ok:
@@ -3738,7 +3865,7 @@ def _wrap_template_pair_stack_call(
                 return orig_fn(self, *args, **kwargs)
             tmpl_fn = getattr(backend, "try_run_native_template_stack", None)
             if not callable(tmpl_fn) or not _sig_accepts(tmpl_fn, "ta_first", "has_tail"):
-                _fail_open(plugin_name, "tmpl_mono:backend_no_ta_first", strict=False)
+                _fail_open(plugin_name, "tmpl_mono:backend_no_ta_first", strict=False, soft=True)
                 return orig_fn(self, *args, **kwargs)
 
             use_dropout_val, skip_all_dropout = _resolve_dropout_flags(use_dropout, gc)
@@ -3797,7 +3924,7 @@ def _wrap_template_pair_stack_call(
                 return orig_fn(self, *args, **kwargs)
             if out is None:
                 _restore_rng_state(rng_snap)
-                _fail_open(plugin_name, "tmpl_mono:backend_declined", strict=False)
+                _fail_open(plugin_name, "tmpl_mono:backend_declined", strict=False, soft=True)
                 return orig_fn(self, *args, **kwargs)
             _emit_af2_banner(plugin_name, backend, "template_stack")
 
@@ -3904,7 +4031,9 @@ def _wrap_layer_stack(
                 eff_strict = embed_ctx.strict or strict
                 stage = "extra" if is_extra else "evo"
 
-                ok, reason, frame = _check_base_eligibility(global_config=gc, backend=backend, stage=stage)
+                ok, reason, frame = _check_base_eligibility(
+                    global_config=gc, backend=backend, stage=stage, plugin_name=eff_plugin
+                )
                 if not ok or frame is None:
                     if not _is_expected_coarse_skip(reason, backend):
                         _fail_open(eff_plugin, f"{stage}:{reason}", strict=eff_strict)
@@ -4002,7 +4131,7 @@ def _wrap_layer_stack(
                     except _Stage1PairDeclined:
                         if not _restore_haiku_frame_state(s1_snap):
                             raise _HaikuFrameDirtyError(f"{tag}:stage1_pair_declined after mutating Haiku params")
-                        _fail_open(eff_plugin, f"{tag}:stage1_pair_declined", strict=False)
+                        _fail_open(eff_plugin, f"{tag}:stage1_pair_declined", strict=False, soft=True)
                         return None
                     except Exception as exc:
                         if not _restore_haiku_frame_state(s1_snap):
@@ -4047,7 +4176,7 @@ def _wrap_layer_stack(
                     extra_cm_sentinel = int(getattr(msa_in, "ndim", 0)) >= 1 and int(msa_in.shape[-1]) == 1
                     if not em_ok:
                         if gc_empty_extra or extra_cm_sentinel:
-                            _fail_open(eff_plugin, "extra:empty_extra_msa_sentinel", strict=False)
+                            _fail_open(eff_plugin, "extra:empty_extra_msa_sentinel", strict=False, soft=True)
                             return orig_iterate(fn)(*stack_args, **stack_kwargs)
                         if (
                             stage1_pair_only_enabled()
@@ -4082,14 +4211,17 @@ def _wrap_layer_stack(
                                         n_extra=int(msa_mask.shape[-2]) if int(msa_mask.ndim) >= 2 else 0,
                                     )
                                     return s15_out
-                        _fail_open(eff_plugin, "extra:mask_not_proven_empty", strict=False)
+                        _fail_open(eff_plugin, "extra:mask_not_proven_empty", strict=False, soft=True)
                         return orig_iterate(fn)(*stack_args, **stack_kwargs)
 
                     if not ext_cfg_ok:
                         _fail_open(eff_plugin, f"extra:{ext_reason}", strict=eff_strict)
                         return orig_iterate(fn)(*stack_args, **stack_kwargs)
                     if slabs is None or slabs.extra is None:
-                        _fail_open(eff_plugin, "extra:missing_slab", strict=False)
+                        _fail_open(eff_plugin, "extra:missing_slab", strict=False, soft=True)
+                        return orig_iterate(fn)(*stack_args, **stack_kwargs)
+                    if _tree_has_ad_tracer(slabs.extra) or _scope_params_have_ad_tracer(frame, _EXTRA_SCOPE):
+                        _fail_open(eff_plugin, "extra:weights_traced_non_frozen", strict=False, soft=True)
                         return orig_iterate(fn)(*stack_args, **stack_kwargs)
 
                     norm_extra_mask = _normalize_empty_extra_mask(msa_mask, l_dim)
@@ -4121,6 +4253,7 @@ def _wrap_layer_stack(
                                 "prepacked_keep_extra_pair": extra_kp,
                                 "prepacked_pair_kr": extra_pkr,
                                 "model_family": model_family if model_family != "multimer" else None,
+                                "weights_proven_frozen": _current_slabs_proven_frozen(),
                             },
                             evoformer_config=evo_cfg,
                             global_config=gc,
@@ -4137,7 +4270,7 @@ def _wrap_layer_stack(
                         return orig_iterate(fn)(*stack_args, **stack_kwargs)
                     if extra_res is None:
                         _restore_rng_state(rng_snap)
-                        _fail_open(eff_plugin, "extra:backend_declined", strict=False)
+                        _fail_open(eff_plugin, "extra:backend_declined", strict=False, soft=True)
                         return orig_iterate(fn)(*stack_args, **stack_kwargs)
 
                     z_after_extra, carry_out = extra_res
@@ -4218,7 +4351,7 @@ def _wrap_layer_stack(
                             _fail_open(eff_plugin, f"evo:stage1_pack:{type(exc).__name__}:{exc}", strict=eff_strict, exc=exc)
                             pair_steps = None
                     if pair_steps is None or int(getattr(pair_steps, "shape", (0,))[0]) != num_blocks:
-                        _fail_open(eff_plugin, f"evo:n_msa={n_msa}_missing_pair_step_slabs", strict=False)
+                        _fail_open(eff_plugin, f"evo:n_msa={n_msa}_missing_pair_step_slabs", strict=False, soft=True)
                         return None
 
                     return _run_stage1_scan(
@@ -4260,7 +4393,10 @@ def _wrap_layer_stack(
                         s1_res = _try_stage1_main()
                         if s1_res is not None:
                             return s1_res
-                    _fail_open(eff_plugin, "evo:missing_slab", strict=False)
+                    _fail_open(eff_plugin, "evo:missing_slab", strict=False, soft=True)
+                    return orig_iterate(fn)(*stack_args, **stack_kwargs)
+                if _tree_has_ad_tracer(slabs.evo) or _scope_params_have_ad_tracer(frame, _EVO_SCOPE):
+                    _fail_open(eff_plugin, "evo:weights_traced_non_frozen", strict=False, soft=True)
                     return orig_iterate(fn)(*stack_args, **stack_kwargs)
 
                 cfg_ok, cfg_reason = _check_evo_config(evo_cfg, num_blocks=num_blocks)
@@ -4323,6 +4459,7 @@ def _wrap_layer_stack(
                                         "prepacked_pair_kr": main_pkr,
                                         "model_family": model_family if model_family != "multimer" else None,
                                         "allow_deep_msa_t0": True,
+                                        "weights_proven_frozen": _current_slabs_proven_frozen(),
                                     },
                                     evoformer_config=evo_cfg,
                                     global_config=gc,
@@ -4375,6 +4512,7 @@ def _wrap_layer_stack(
                                     "prepacked_pair_kr": main_pkr,
                                     "model_family": model_family if model_family != "multimer" else None,
                                     "allow_deep_msa_t0": None,
+                                    "weights_proven_frozen": _current_slabs_proven_frozen(),
                                 },
                                 evoformer_config=evo_cfg,
                                 global_config=gc,
@@ -4400,7 +4538,7 @@ def _wrap_layer_stack(
                         s1_res = _try_stage1_main()
                         if s1_res is not None:
                             return s1_res
-                    _fail_open(eff_plugin, "evo:main_backend_declined", strict=False)
+                    _fail_open(eff_plugin, "evo:main_backend_declined", strict=False, soft=True)
                     return orig_iterate(fn)(*stack_args, **stack_kwargs)
 
                 m_out, z_out = evo_res
@@ -4512,7 +4650,9 @@ def _wrap_embeddings_and_evoformer_call(
             backend = default_af2_backend()
 
             # Pure eligibility check BEFORE any RNG mutation!
-            ok, reason, frame = _check_base_eligibility(global_config=gc, backend=backend, stage="evo")
+            ok, reason, frame = _check_base_eligibility(
+                global_config=gc, backend=backend, stage="evo", plugin_name=plugin_name
+            )
             if not ok:
                 if not _is_expected_coarse_skip(reason, backend):
                     _fail_open(plugin_name, f"evo:{reason}", strict=strict)
@@ -4544,7 +4684,7 @@ def _wrap_embeddings_and_evoformer_call(
                     _fail_open(plugin_name, f"evo:n_msa={n_msa}_stage1_disabled", strict=strict)
                     return orig_fn(self, *args, **kwargs)
                 if pair_steps is None:
-                    _fail_open(plugin_name, f"evo:n_msa={n_msa}_missing_pair_step_slabs", strict=False)
+                    _fail_open(plugin_name, f"evo:n_msa={n_msa}_missing_pair_step_slabs", strict=False, soft=True)
                     return orig_fn(self, *args, **kwargs)
 
                 # Explicit JAX scan path when caller exposes a per-block MSA+PairTransition hook.
@@ -4582,7 +4722,7 @@ def _wrap_embeddings_and_evoformer_call(
                         )
                         return (m_out, z_out)
                     except _Stage1PairDeclined:
-                        _fail_open(plugin_name, "evo:stage1_pair_declined", strict=False)
+                        _fail_open(plugin_name, "evo:stage1_pair_declined", strict=False, soft=True)
                     except Exception as exc:
                         _fail_open(
                             plugin_name,
@@ -4618,7 +4758,10 @@ def _wrap_embeddings_and_evoformer_call(
                 _fail_open(plugin_name, f"evo:msa_dtype={msa_act.dtype}", strict=strict)
                 return orig_fn(self, *args, **kwargs)
             if slabs is None or slabs.evo is None:
-                _fail_open(plugin_name, "evo:missing_slab", strict=False)
+                _fail_open(plugin_name, "evo:missing_slab", strict=False, soft=True)
+                return orig_fn(self, *args, **kwargs)
+            if _tree_has_ad_tracer(slabs.evo) or _scope_params_have_ad_tracer(frame, _EVO_SCOPE):
+                _fail_open(plugin_name, "evo:weights_traced_non_frozen", strict=False, soft=True)
                 return orig_fn(self, *args, **kwargs)
 
             cfg_ok, cfg_reason = _check_evo_config(evo_cfg, num_blocks=num_blocks)
@@ -4651,6 +4794,9 @@ def _wrap_embeddings_and_evoformer_call(
                     if not (em_ok and ext_cfg_ok and slabs.extra is not None and callable(extra_fn)):
                         _fail_open(plugin_name, "evo:extra_msa_ineligible", strict=strict)
                         return orig_fn(self, *args, **kwargs)
+                    if _tree_has_ad_tracer(slabs.extra) or _scope_params_have_ad_tracer(frame, _EXTRA_SCOPE):
+                        _fail_open(plugin_name, "extra:weights_traced_non_frozen", strict=False, soft=True)
+                        return orig_fn(self, *args, **kwargs)
 
                     norm_extra_mask = _normalize_empty_extra_mask(extra_msa_mask, l_dim)
                     extra_subkey = _clone_safekey_if_unused(cur_safe_key)
@@ -4659,7 +4805,10 @@ def _wrap_embeddings_and_evoformer_call(
                         cur_pair,
                         seq_mask,
                         norm_extra_mask,
-                        optional_kwargs={"model_family": model_family if model_family != "multimer" else None},
+                        optional_kwargs={
+                            "model_family": model_family if model_family != "multimer" else None,
+                            "weights_proven_frozen": _current_slabs_proven_frozen(),
+                        },
                         evoformer_config=evo_cfg,
                         global_config=gc,
                         num_blocks=num_extra_blocks,
@@ -4671,7 +4820,7 @@ def _wrap_embeddings_and_evoformer_call(
                     )
                     if extra_res is None:
                         _restore_rng_state(rng_snap)
-                        _fail_open(plugin_name, "evo:extra_backend_declined", strict=False)
+                        _fail_open(plugin_name, "evo:extra_backend_declined", strict=False, soft=True)
                         return orig_fn(self, *args, **kwargs)
                     z_after_extra, carry_out = extra_res
                     _emit_af2_banner(plugin_name, backend, "extra_msa")
@@ -4778,7 +4927,10 @@ def _wrap_embeddings_and_evoformer_call(
                             cur_pair,
                             seq_mask,
                             msa_mask,
-                            optional_kwargs={"allow_deep_msa_t0": None},
+                            optional_kwargs={
+                                "allow_deep_msa_t0": None,
+                                "weights_proven_frozen": _current_slabs_proven_frozen(),
+                            },
                             evoformer_config=evo_cfg,
                             global_config=gc,
                             num_blocks=num_blocks,
@@ -4802,7 +4954,7 @@ def _wrap_embeddings_and_evoformer_call(
                         _log_once(plugin_name, f"evo:stage1_pair_only_n_msa={n_msa}")
                         with _trace_meta_scope(s1_meta):
                             return orig_fn(self, *args, **kwargs)
-                    _fail_open(plugin_name, "evo:main_backend_declined", strict=False)
+                    _fail_open(plugin_name, "evo:main_backend_declined", strict=False, soft=True)
                     return orig_fn(self, *args, **kwargs)
 
                 # Commit exact Haiku RNG advancement ONLY after native execution succeeds.
@@ -5096,7 +5248,9 @@ def _wrap_structure_module_call(
             backend = default_af2_backend()
 
             # Pure eligibility check BEFORE any RNG mutation!
-            ok, reason, frame = _check_base_eligibility(global_config=gc, backend=backend, stage="sm")
+            ok, reason, frame = _check_base_eligibility(
+                global_config=gc, backend=backend, stage="sm", plugin_name=plugin_name
+            )
             if not ok:
                 if not _is_expected_coarse_skip(reason, backend):
                     _fail_open(plugin_name, f"sm:{reason}", strict=strict)
@@ -5119,7 +5273,7 @@ def _wrap_structure_module_call(
 
             slabs = current_trace_slabs()
             if slabs is None or slabs.sm is None:
-                _fail_open(plugin_name, "sm:missing_slab", strict=False)
+                _fail_open(plugin_name, "sm:missing_slab", strict=False, soft=True)
                 return orig_fn(self, *args, **kwargs)
 
             use_dropout_val, skip_all_dropout = _resolve_sm_dropout_flags(is_training, gc)
@@ -5178,7 +5332,7 @@ def _wrap_structure_module_call(
                     _restore_haiku_frame_state(hk_snap)
                     if safe_key is not None:
                         safe_key._used = orig_sk_used
-                    _fail_open(plugin_name, "sm:backend_declined", strict=False)
+                    _fail_open(plugin_name, "sm:backend_declined", strict=False, soft=True)
                     return orig_fn(self, *args, **kwargs)
 
                 # Reconstruct & validate full upstream StructureModule dict BEFORE committing safe_key._used!
@@ -5206,7 +5360,7 @@ def _wrap_structure_module_call(
                             _restore_haiku_frame_state(hk_snap)
                             if safe_key is not None:
                                 safe_key._used = orig_sk_used
-                            _fail_open(plugin_name, "sm:monomer_missing_atom_masks", strict=False)
+                            _fail_open(plugin_name, "sm:monomer_missing_atom_masks", strict=False, soft=True)
                             return orig_fn(self, *args, **kwargs)
                         final_out = {
                             "representations": {"structure_module": act_out},
@@ -5476,6 +5630,8 @@ def _ensure_run_model_apply_wrapped(self: Any, *, plugin_name: str, strict: bool
         extra_empty: Any,
         rest_args: tuple[Any, ...],
         rest_kwargs: dict[str, Any],
+        *,
+        slabs_proven_frozen: bool = False,
     ) -> tuple[bool, Any]:
         cfg = getattr(self, "config", None)
         model_cfg = _cfg_get(cfg, "model", None)
@@ -5513,6 +5669,7 @@ def _ensure_run_model_apply_wrapped(self: Any, *, plugin_name: str, strict: bool
             extra_mask_proven_empty=extra_empty,
             in_run_model_predict=False,
             in_stopped_recycle=True,
+            slabs_proven_frozen=slabs_proven_frozen,
         )
         for r in range(num_recycle):
             rec_feat = {**feat_sg, "prev": prev_sg}
@@ -5530,6 +5687,7 @@ def _ensure_run_model_apply_wrapped(self: Any, *, plugin_name: str, strict: bool
             extra_mask_proven_empty=extra_empty,
             in_run_model_predict=False,
             in_stopped_recycle=False,
+            slabs_proven_frozen=slabs_proven_frozen,
         )
         final_feat = {**feat_arg, "prev": prev_sg}
         with _trace_meta_scope(final_meta):
@@ -5538,52 +5696,47 @@ def _ensure_run_model_apply_wrapped(self: Any, *, plugin_name: str, strict: bool
                     return True, raw_apply_fn(params, keys[-1], final_feat)
             return True, raw_apply_fn(params, keys[-1], final_feat)
 
-    def _apply_with_scope(
-        params: Any,
-        slabs: Any,
-        pair_steps: Any,
-        extra_empty: Any,
-        *rest_args: Any,
-        **rest_kwargs: Any,
-    ) -> Any:
-        handled, out = _maybe_unroll_stopped_recycles(
-            params, slabs, pair_steps, extra_empty, rest_args, rest_kwargs
-        )
-        if handled:
-            return out
-        meta = _TraceMeta(
-            in_alphafold=True,
-            pair_steps=pair_steps,
-            extra_mask_proven_empty=extra_empty,
-            in_run_model_predict=False,
-        )
-        scope_key = (None, _current_trace_token())
-        with _trace_meta_scope(meta):
-            if slabs is not None:
-                with trace_slab_scope(scope_key, slabs):
-                    return raw_apply(params, *rest_args, **rest_kwargs)
-            return raw_apply(params, *rest_args, **rest_kwargs)
+    def _make_apply_with_scope(*, is_pred: bool, slabs_proven_frozen: bool) -> Callable[..., Any]:
+        def _fn(
+            params: Any,
+            slabs: Any,
+            pair_steps: Any,
+            extra_empty: Any,
+            *rest_args: Any,
+            **rest_kwargs: Any,
+        ) -> Any:
+            if not is_pred:
+                handled, out = _maybe_unroll_stopped_recycles(
+                    params,
+                    slabs,
+                    pair_steps,
+                    extra_empty,
+                    rest_args,
+                    rest_kwargs,
+                    slabs_proven_frozen=slabs_proven_frozen,
+                )
+                if handled:
+                    return out
+            meta = _TraceMeta(
+                in_alphafold=True,
+                pair_steps=pair_steps,
+                extra_mask_proven_empty=extra_empty,
+                in_run_model_predict=is_pred,
+                slabs_proven_frozen=slabs_proven_frozen,
+            )
+            scope_key = (None, _current_trace_token())
+            with _trace_meta_scope(meta):
+                if slabs is not None:
+                    with trace_slab_scope(scope_key, slabs):
+                        return raw_apply(params, *rest_args, **rest_kwargs)
+                return raw_apply(params, *rest_args, **rest_kwargs)
 
-    def _apply_with_scope_pred(
-        params: Any,
-        slabs: Any,
-        pair_steps: Any,
-        extra_empty: Any,
-        *rest_args: Any,
-        **rest_kwargs: Any,
-    ) -> Any:
-        meta = _TraceMeta(
-            in_alphafold=True,
-            pair_steps=pair_steps,
-            extra_mask_proven_empty=extra_empty,
-            in_run_model_predict=True,
-        )
-        scope_key = (None, _current_trace_token())
-        with _trace_meta_scope(meta):
-            if slabs is not None:
-                with trace_slab_scope(scope_key, slabs):
-                    return raw_apply(params, *rest_args, **rest_kwargs)
-            return raw_apply(params, *rest_args, **rest_kwargs)
+        return _fn
+
+    _apply_with_scope = _make_apply_with_scope(is_pred=False, slabs_proven_frozen=False)
+    _apply_with_scope_pred = _make_apply_with_scope(is_pred=True, slabs_proven_frozen=False)
+    _apply_with_scope_frozen = _make_apply_with_scope(is_pred=False, slabs_proven_frozen=True)
+    _apply_with_scope_pred_frozen = _make_apply_with_scope(is_pred=True, slabs_proven_frozen=True)
 
     jitted_holder: list[Any] = [None, None]
 
@@ -5592,7 +5745,9 @@ def _ensure_run_model_apply_wrapped(self: Any, *, plugin_name: str, strict: bool
 
         idx = 1 if is_pred else 0
         if jitted_holder[idx] is None:
-            jitted_holder[idx] = jax.jit(_apply_with_scope_pred if is_pred else _apply_with_scope)
+            jitted_holder[idx] = jax.jit(
+                _apply_with_scope_pred_frozen if is_pred else _apply_with_scope_frozen
+            )
         return jitted_holder[idx]
 
     @functools.wraps(orig_apply)
@@ -5620,8 +5775,13 @@ def _ensure_run_model_apply_wrapped(self: Any, *, plugin_name: str, strict: bool
             gc = _cfg_get(model_cfg, "global_config", None) if model_cfg is not None else _cfg_get(cfg, "global_config", None)
             try:
                 backend = default_af2_backend()
+                half_fp16 = _is_half_dtype_float16(gc)
+                if half_fp16:
+                    afm_contract.record_decline(plugin_name, "apply", "half_dtype_float16")
+                    _log_once(plugin_name, "apply:half_dtype_float16")
                 coarse_ok = (
-                    _backend_coarse(backend)
+                    not half_fp16
+                    and _backend_coarse(backend)
                     and afm_backends.backend_supports_precision(backend)[0]
                     and _safe_is_native_enabled(backend)
                     and not _cfg_bool(gc, "use_cueq", False)
@@ -5681,7 +5841,7 @@ def _ensure_run_model_apply_wrapped(self: Any, *, plugin_name: str, strict: bool
                             for k, v in rest_kwargs.items()
                         )
                         if has_static_kw:
-                            _fail_open(plugin_name, "apply:static_kwargs_present", strict=False)
+                            _fail_open(plugin_name, "apply:static_kwargs_present", strict=False, soft=True)
                             return orig_apply(*apply_args, **apply_kwargs)
                         # NEVER mutate feat! Pass slabs/pair_steps/extra_empty as separate traced PyTree args.
                         if _tree_has_tracer(params_arg):
@@ -5724,6 +5884,7 @@ def wrap_jitted_apply(
 
     def _run_scoped(
         suppress_deep_t0: bool,
+        slabs_proven_frozen: bool,
         params: Any,
         slabs: Any,
         pair_steps: Any,
@@ -5736,6 +5897,7 @@ def wrap_jitted_apply(
             pair_steps=pair_steps,
             extra_mask_proven_empty=extra_empty,
             suppress_deep_msa_t0=suppress_deep_t0,
+            slabs_proven_frozen=slabs_proven_frozen,
         )
         scope_key = (None, _current_trace_token())
         with _trace_meta_scope(meta):
@@ -5745,19 +5907,29 @@ def wrap_jitted_apply(
             return raw_apply(params, *rest_args, **rest_kwargs)
 
     def _scoped_infer(params: Any, slabs: Any, pair_steps: Any, extra_empty: Any, *rest_args: Any, **rest_kwargs: Any) -> Any:
-        return _run_scoped(False, params, slabs, pair_steps, extra_empty, *rest_args, **rest_kwargs)
+        return _run_scoped(False, False, params, slabs, pair_steps, extra_empty, *rest_args, **rest_kwargs)
 
     def _scoped_diff(params: Any, slabs: Any, pair_steps: Any, extra_empty: Any, *rest_args: Any, **rest_kwargs: Any) -> Any:
-        return _run_scoped(True, params, slabs, pair_steps, extra_empty, *rest_args, **rest_kwargs)
+        return _run_scoped(True, False, params, slabs, pair_steps, extra_empty, *rest_args, **rest_kwargs)
+
+    def _scoped_infer_frozen(params: Any, slabs: Any, pair_steps: Any, extra_empty: Any, *rest_args: Any, **rest_kwargs: Any) -> Any:
+        return _run_scoped(False, True, params, slabs, pair_steps, extra_empty, *rest_args, **rest_kwargs)
+
+    def _scoped_diff_frozen(params: Any, slabs: Any, pair_steps: Any, extra_empty: Any, *rest_args: Any, **rest_kwargs: Any) -> Any:
+        return _run_scoped(True, True, params, slabs, pair_steps, extra_empty, *rest_args, **rest_kwargs)
 
     # Separate inference and differentiable JIT cache entries so a warmed
     # inference compile never leaks forward-only nosave deep-MSA FFI into AD.
-    jitted_infer = jax.jit(_scoped_infer)
-    jitted_diff = jax.jit(_scoped_diff)
+    jitted_infer = jax.jit(_scoped_infer_frozen)
+    jitted_diff = jax.jit(_scoped_diff_frozen)
 
     @functools.wraps(apply_fn)
     def _wrapped(params: Any, *rest_args: Any, **rest_kwargs: Any) -> Any:
         if current_trace_slabs() is not None or not isinstance(params, Mapping) or not params:
+            return apply_fn(params, *rest_args, **rest_kwargs)
+        if _is_half_dtype_float16(eff_gc):
+            afm_contract.record_decline(plugin_name, "jitted_apply", "half_dtype_float16")
+            _log_once(plugin_name, "jitted_apply:half_dtype_float16")
             return apply_fn(params, *rest_args, **rest_kwargs)
         backend = default_af2_backend()
         if not (
@@ -5820,7 +5992,7 @@ def _wrap_run_model_init(
                 if slabs is not None:
                     self._afm_init_slabs = slabs
         except Exception as exc:
-            _fail_open(plugin_name, f"rm_init_prepack:{type(exc).__name__}:{exc}", strict=False, exc=exc)
+            _fail_open(plugin_name, f"rm_init_prepack:{type(exc).__name__}:{exc}", strict=False, soft=True, exc=exc)
         return out
 
     return _wrapped
@@ -5846,6 +6018,10 @@ def _wrap_run_model_predict(
             cfg = getattr(self, "config", None)
             model_cfg = _cfg_get(cfg, "model", None)
             gc = _cfg_get(model_cfg, "global_config", None) if model_cfg is not None else _cfg_get(cfg, "global_config", None)
+            if _is_half_dtype_float16(gc):
+                afm_contract.record_decline(plugin_name, "predict", "half_dtype_float16")
+                _log_once(plugin_name, "predict:half_dtype_float16")
+                return orig_fn(self, *args, **kwargs)
             backend = default_af2_backend()
             if _backend_coarse(backend):
                 feat_obj = _find_feat_arg_readonly((self, *args), kwargs)
@@ -5879,7 +6055,25 @@ def _wrap_load_models_and_params(
         try:
             if isinstance(result, (list, tuple)):
                 for item in result:
-                    if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], Mapping):
+                    if not isinstance(item, tuple):
+                        continue
+                    if len(item) >= 3 and isinstance(item[2], Mapping):
+                        runner = item[1]
+                        cfg = getattr(runner, "config", None)
+                        model_cfg = _cfg_get(cfg, "model", None)
+                        gc = (
+                            _cfg_get(model_cfg, "global_config", None)
+                            if model_cfg is not None
+                            else _cfg_get(cfg, "global_config", None)
+                        )
+                        get_or_pack_model_slabs(
+                            item[2],
+                            config=cfg,
+                            global_config=gc,
+                            strict=False,
+                            plugin_name=plugin_name,
+                        )
+                    elif len(item) >= 2 and isinstance(item[1], Mapping):
                         get_or_pack_model_slabs(
                             item[1],
                             strict=False,
@@ -5945,9 +6139,14 @@ def _wrap_colabdesign_get_model(
         model_cfg = _cfg_get(cfg, "model", None)
         gc = _cfg_get(model_cfg, "global_config", None) if model_cfg is not None else _cfg_get(cfg, "global_config", None)
         backend = default_af2_backend()
+        yield_host, _ = afm_backends.host_native_accel_detected(
+            plugin_name, afm_backends.backend_name(backend)
+        )
+        if yield_host:
+            return orig_fn(self, *args, **kwargs)
         lengths = getattr(self, "_lengths", ()) or ()
         total_len = int(sum(lengths)) if lengths else 0
-        if _backend_coarse(backend) and gc is not None:
+        if _backend_coarse(backend) and gc is not None and not _is_half_dtype_float16(gc):
             do_sb, new_sb = _resolve_promoted_subbatch_size(
                 gc, plugin_name=plugin_name, total_len=total_len, is_training=False
             )
@@ -5967,13 +6166,19 @@ def _wrap_colabdesign_get_model(
             return res
         orig_fn_jit = res.get("fn")
         orig_grad_jit = res.get("grad_fn")
+        orig_prev_jit = res.get("prev_fn")
         model_raw = getattr(orig_fn_jit, "__wrapped__", None) if callable(orig_fn_jit) else None
+        prev_raw = getattr(orig_prev_jit, "__wrapped__", None) if callable(orig_prev_jit) else None
         if not callable(model_raw):
             return res
 
         import jax  # type: ignore
 
-        def _make_scoped(inner_fn: Callable[..., Any]) -> Callable[..., Any]:
+        def _make_scoped(
+            inner_fn: Callable[..., Any],
+            *,
+            in_stopped_recycle: bool = False,
+        ) -> Callable[..., Any]:
             def _scoped(
                 params: Any,
                 model_params: Any,
@@ -5987,7 +6192,8 @@ def _wrap_colabdesign_get_model(
                     in_alphafold=True,
                     pair_steps=pair_steps,
                     extra_mask_proven_empty=extra_empty,
-                    in_stopped_recycle=False,
+                    in_stopped_recycle=in_stopped_recycle,
+                    slabs_proven_frozen=True,
                 )
                 scope_key = (None, _current_trace_token())
                 with _trace_meta_scope(meta):
@@ -5998,10 +6204,15 @@ def _wrap_colabdesign_get_model(
 
             return _scoped
 
-        scoped_full = _make_scoped(model_raw)
-        jit_holder: dict[str, Any] = {"fn": None, "grad_fn": None}
+        scoped_full = _make_scoped(model_raw, in_stopped_recycle=False)
+        scoped_prev = _make_scoped(prev_raw, in_stopped_recycle=True) if callable(prev_raw) else None
+        jit_holder: dict[str, Any] = {"fn": None, "grad_fn": None, "prev_fn": None}
 
         def _host_prepare(model_params: Any, inputs: Any) -> tuple[bool, Any, Any, Any]:
+            if _is_half_dtype_float16(gc):
+                afm_contract.record_decline(plugin_name, "colabdesign_host_prepare", "half_dtype_float16")
+                _log_once(plugin_name, "colabdesign_host_prepare:half_dtype_float16")
+                return False, None, None, None
             eff_backend = default_af2_backend()
             if not (
                 _backend_coarse(eff_backend)
@@ -6075,6 +6286,21 @@ def _wrap_colabdesign_get_model(
                     return orig_grad_jit(params, model_params, inputs, key)
 
             res["grad_fn"] = _host_grad_fn
+        if callable(orig_prev_jit) and callable(scoped_prev):
+            @functools.wraps(orig_prev_jit)
+            def _host_prev_fn(params: Any, model_params: Any, inputs: Any, key: Any) -> Any:
+                try:
+                    ok, slabs, pair_steps, extra_empty = _host_prepare(model_params, inputs)
+                    if not ok:
+                        return orig_prev_jit(params, model_params, inputs, key)
+                    if jit_holder["prev_fn"] is None:
+                        jit_holder["prev_fn"] = jax.jit(scoped_prev)
+                    return jit_holder["prev_fn"](params, model_params, inputs, key, slabs, pair_steps, extra_empty)
+                except Exception as exc:
+                    _fail_open(plugin_name, f"cd_host_prev_fn:{type(exc).__name__}:{exc}", strict=strict, exc=exc)
+                    return orig_prev_jit(params, model_params, inputs, key)
+
+            res["prev_fn"] = _host_prev_fn
         return res
 
     return _wrapped
@@ -6359,23 +6585,42 @@ class Af2PatchPlugin(UpstreamPlugin):
         return None
 
     def _apply_seams(self, *, strict: bool, allow_bindcraft: bool = False) -> None:
+        self._apply_seams_for(
+            outer_model_module=self.outer_model_module,
+            extra_outer_hooks=self.extra_outer_hooks,
+            module_names=self.module_names,
+            folding_module_names=self.folding_module_names,
+            strict=strict,
+            allow_bindcraft=allow_bindcraft,
+        )
+
+    def _apply_seams_for(
+        self,
+        *,
+        outer_model_module: str = "",
+        extra_outer_hooks: tuple[tuple[str, str, str, str], ...] = (),
+        module_names: tuple[str, ...] = (),
+        folding_module_names: tuple[str, ...] = (),
+        strict: bool,
+        allow_bindcraft: bool = False,
+    ) -> None:
         # Outer AOT RunModel seam.
-        if self.outer_model_module:
-            rm_mod = safe_import_module(self.outer_model_module, allow_bindcraft=allow_bindcraft)
+        if outer_model_module:
+            rm_mod = safe_import_module(outer_model_module, allow_bindcraft=allow_bindcraft)
             rm_cls = getattr(rm_mod, "RunModel", None) if rm_mod is not None else None
             if rm_cls is not None:
                 self._patch_method(
                     rm_cls,
                     "__init__",
                     _wrap_run_model_init,
-                    symbol=f"{self.outer_model_module}.RunModel.__init__",
+                    symbol=f"{outer_model_module}.RunModel.__init__",
                     strict=strict,
                 )
                 self._patch_method(
                     rm_cls,
                     "predict",
                     _wrap_run_model_predict,
-                    symbol=f"{self.outer_model_module}.RunModel.predict",
+                    symbol=f"{outer_model_module}.RunModel.predict",
                     strict=strict,
                 )
 
@@ -6383,8 +6628,10 @@ class Af2PatchPlugin(UpstreamPlugin):
         wrapper_map = {
             "load_models_and_params": _wrap_load_models_and_params,
             "colabdesign_get_model": _wrap_colabdesign_get_model,
+            "run_model_init": _wrap_run_model_init,
+            "run_model_predict": _wrap_run_model_predict,
         }
-        for mod_name, cls_name, attr_name, kind in self.extra_outer_hooks:
+        for mod_name, cls_name, attr_name, kind in extra_outer_hooks:
             mod = safe_import_module(mod_name, allow_bindcraft=allow_bindcraft)
             if mod is None:
                 continue
@@ -6403,7 +6650,7 @@ class Af2PatchPlugin(UpstreamPlugin):
             ("EmbeddingsAndEvoformer", _wrap_embeddings_and_evoformer_call),
             ("EvoformerIteration", _wrap_evoformer_iteration_call),
         )
-        for mod_name in self.module_names:
+        for mod_name in module_names:
             mod = safe_import_module(mod_name, allow_bindcraft=allow_bindcraft)
             if mod is None:
                 continue
@@ -6441,7 +6688,7 @@ class Af2PatchPlugin(UpstreamPlugin):
                 )
 
         # StructureModule & fine IPA seams (folding_multimer / folding).
-        for mod_name in self.folding_module_names:
+        for mod_name in folding_module_names:
             mod = safe_import_module(mod_name, allow_bindcraft=allow_bindcraft)
             if mod is None:
                 continue
@@ -6468,21 +6715,24 @@ class Af2PatchPlugin(UpstreamPlugin):
 
     def patch(self, *, strict: bool = False, allow_bindcraft: bool = False) -> PatchResult:
         with self._lock:
-            if self._active:
-                return PatchResult(
-                    self.name,
-                    active=True,
-                    reason="already_patched",
-                    patched_symbols=tuple(self._patched_symbols),
-                )
+            already_active = self._active
             early = self._precheck_available(strict=strict)
             if early is not None:
+                if already_active:
+                    return PatchResult(
+                        self.name,
+                        active=True,
+                        reason="already_patched",
+                        patched_symbols=tuple(self._patched_symbols),
+                    )
                 return early
 
+            prev_count = len(self._patched_symbols)
             try:
                 self._apply_seams(strict=strict, allow_bindcraft=allow_bindcraft)
             except Exception:
-                self.unpatch()
+                if not already_active:
+                    self.unpatch()
                 raise
             if not self._patched_symbols:
                 msg = "no_target_symbols_found"
@@ -6490,10 +6740,11 @@ class Af2PatchPlugin(UpstreamPlugin):
                     raise RuntimeError(f"ariax-formers[{self.name}] unavailable: {msg}")
                 return PatchResult(self.name, active=False, reason=msg)
             self._active = True
+            newly_patched = len(self._patched_symbols) > prev_count
             return PatchResult(
                 self.name,
                 active=True,
-                reason="patched",
+                reason="patched" if (not already_active or newly_patched) else "already_patched",
                 patched_symbols=tuple(self._patched_symbols),
             )
 

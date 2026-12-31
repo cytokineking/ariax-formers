@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Fused in-register W8A16 dequantize-and-GEMM CUDA kernels (INT8 group-128 &
 // FP8 E4M3FN group-32) targeting mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32

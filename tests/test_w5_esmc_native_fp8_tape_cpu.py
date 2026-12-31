@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU unit & static invariant tests for W5-ESMC (Design Spec P0.4):
   1. T1_RESIDENT & TAPE_AUTO tape sizing, validation, and gradient parity vs T0 & autograd.
   2. Native row-wise E4M3 (weights + dynamic per-row acts, folded bwd scale) and block-32

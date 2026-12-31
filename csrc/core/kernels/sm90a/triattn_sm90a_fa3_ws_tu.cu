@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // W14-1: Hidden-visibility TU for the accelerated Hopper sm_90a TriAttn B2 pipeline.
 // Auto-discovered on sm_90a only by build.py:647; zero new exported C symbols (exp=96),

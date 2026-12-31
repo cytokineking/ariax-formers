@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Ariax Bio, LLC. All rights reserved. */
-/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 */
 /*
  * Framework-agnostic C99 ABI for the native Apple Silicon Metal backend
  * (`libariax_formers_core_metal.dylib`).
@@ -44,6 +44,12 @@ extern "C" {
 #endif
 
 #define AFM_METAL_VERSION 1u
+#ifndef AFM_METAL_ABI_VERSION
+#define AFM_METAL_ABI_VERSION AFM_METAL_VERSION
+#endif
+#ifndef AFM_METAL_API
+#define AFM_METAL_API AFM_METAL_EXPORT
+#endif
 
 typedef enum AfmMetalStatusV1 {
   AFM_METAL_OK = 0,
@@ -99,7 +105,10 @@ AFM_METAL_STATIC_ASSERT(sizeof(AfmMetalMemoryInfoV1) == 48u,
 #define AFM_METAL_PSWIGLU_FLAG_HAS_LN        (1u << 0)
 #define AFM_METAL_PSWIGLU_FLAG_HAS_BIAS_DOWN (1u << 1)
 #define AFM_METAL_PSWIGLU_FLAG_HAS_RESIDUAL  (1u << 2)
-#define AFM_METAL_PSWIGLU_FLAG_VALID_MASK    0x07u
+#define AFM_METAL_PSWIGLU_FLAG_HAS_LN_BIAS   (1u << 3)
+#define AFM_METAL_PSWIGLU_FLAG_VALID_MASK    0x0Fu
+#define AFM_METAL_PSWIGLU_MAX_C              4096u
+#define AFM_METAL_PSWIGLU_MAX_H              16384u
 
 typedef struct AfmMetalPairSwigluDescV1 {
   uint32_t struct_bytes;
@@ -112,13 +121,14 @@ typedef struct AfmMetalPairSwigluDescV1 {
   float eps;
   AfmMetalSpanV1 x;        /* [M, C] */
   AfmMetalSpanV1 ln_gamma; /* [C] FP32 (optional) */
-  AfmMetalSpanV1 ln_beta;  /* [C] FP32 (optional) */
+  AfmMetalSpanV1 ln_beta;  /* [C] FP32 (optional; used with HAS_LN_BIAS or non-NULL with HAS_LN) */
   AfmMetalSpanV1 w_gate;   /* [H, C] */
   AfmMetalSpanV1 w_value;  /* [H, C] */
   AfmMetalSpanV1 w_down;   /* [C, H] */
   AfmMetalSpanV1 b_down;   /* [C] FP32 (optional) */
   AfmMetalSpanV1 residual; /* [M, C] (optional) */
   AfmMetalSpanV1 out;      /* [M, C] */
+  AfmMetalSpanV1 scratch;  /* Optional caller workspace (x_norm for M4; x_norm + hidden + bias_cast for SG). */
 } AfmMetalPairSwigluDescV1;
 
 /* ------------------------------------------------------------------------- */
@@ -242,8 +252,8 @@ typedef struct AfmMetalEsmcAttnDescV1 {
   AfmMetalSpanV1 v;             /* [B, L, H, D] */
   AfmMetalSpanV1 q_norm_gamma;  /* [D] (HEAD_*) or [H*D] (FULL_DIM_LN) FP32 */
   AfmMetalSpanV1 k_norm_gamma;  /* [D] (HEAD_*) or [H*D] (FULL_DIM_LN) FP32 */
-  AfmMetalSpanV1 q_norm_beta;   /* Optional [D] (HEAD_LN) FP32 */
-  AfmMetalSpanV1 k_norm_beta;   /* Optional [D] (HEAD_LN) FP32 */
+  AfmMetalSpanV1 q_norm_beta;   /* Optional [D] (HEAD_LN) or [H*D] (FULL_DIM_LN) FP32 */
+  AfmMetalSpanV1 k_norm_beta;   /* Optional [D] (HEAD_LN) or [H*D] (FULL_DIM_LN) FP32 */
   AfmMetalSpanV1 mask_or_seqid; /* U8 [B, L] or I32 [B, L] */
   AfmMetalSpanV1 q_stats;       /* Optional [B, L, 2] FP32 scratch (FULL_DIM_LN) */
   AfmMetalSpanV1 k_stats;       /* Optional [B, L, 2] FP32 scratch (FULL_DIM_LN) */
@@ -363,11 +373,191 @@ typedef struct AfmMetalFlashIpaDescV1 {
 } AfmMetalFlashIpaDescV1;
 
 /* ------------------------------------------------------------------------- */
+/* 7. General Fused GEMM (+ Optional LN/Bias/Act/Gate/Residual)              */
+/*    (`afm_metal_gemm_v1`)                                                  */
+/* ------------------------------------------------------------------------- */
+#define AFM_METAL_GEMM_FLAG_HAS_BIAS     (1u << 0)
+#define AFM_METAL_GEMM_FLAG_HAS_RESIDUAL (1u << 1)
+#define AFM_METAL_GEMM_FLAG_HAS_GATE     (1u << 2)
+#define AFM_METAL_GEMM_FLAG_GATE_SILU    (1u << 3)
+#define AFM_METAL_GEMM_FLAG_ACT_RELU     (1u << 4)
+#define AFM_METAL_GEMM_FLAG_ACT_SILU     (1u << 5)
+#define AFM_METAL_GEMM_FLAG_HAS_LN       (1u << 6)
+#define AFM_METAL_GEMM_FLAG_HAS_LN_BIAS  (1u << 7)
+#define AFM_METAL_GEMM_FLAG_VALID_MASK   0xFFu
+
+typedef struct AfmMetalGemmDescV1 {
+  uint32_t struct_bytes;
+  uint32_t version;
+  uint32_t dtype;    /* FP32, FP16, or BF16 (ln_gamma/ln_beta always FP32; bias matches dtype). */
+  uint32_t flags;    /* AFM_METAL_GEMM_FLAG_* */
+  uint32_t M;        /* Rows of X / Out. */
+  uint32_t N;        /* Cols of Out (rows of W). */
+  uint32_t K;        /* Inner dim (cols of X and W). */
+  float eps;         /* LayerNorm eps (when HAS_LN); 0 => 1e-5f. */
+  float alpha;       /* Residual/output scale; 0 => 1.0f. */
+  uint32_t reserved;
+  AfmMetalSpanV1 x;        /* [M, K] dtype */
+  AfmMetalSpanV1 w;        /* [N, K] dtype */
+  AfmMetalSpanV1 bias;     /* [N] dtype (optional) */
+  AfmMetalSpanV1 residual; /* [M, N] dtype (optional; may alias out) */
+  AfmMetalSpanV1 gate;     /* [M, N] dtype (optional) */
+  AfmMetalSpanV1 ln_gamma; /* [K] FP32 (optional; required if HAS_LN) */
+  AfmMetalSpanV1 ln_beta;  /* [K] FP32 (optional; required if HAS_LN_BIAS) */
+  AfmMetalSpanV1 out;      /* [M, N] dtype */
+  AfmMetalSpanV1 scratch;  /* Optional caller workspace ([M, K] dtype when HAS_LN). */
+} AfmMetalGemmDescV1;
+
+/* ------------------------------------------------------------------------- */
+/* 8. Fused LN + ReLU Pair/Single Transition (`afm_metal_pair_relu_v1`)      */
+/* ------------------------------------------------------------------------- */
+#define AFM_METAL_PRELU_FLAG_HAS_LN       (1u << 0)
+#define AFM_METAL_PRELU_FLAG_HAS_LN_BIAS  (1u << 1)
+#define AFM_METAL_PRELU_FLAG_HAS_B1       (1u << 2)
+#define AFM_METAL_PRELU_FLAG_HAS_B2       (1u << 3)
+#define AFM_METAL_PRELU_FLAG_HAS_RESIDUAL (1u << 4)
+#define AFM_METAL_PRELU_FLAG_VALID_MASK   0x1Fu
+
+typedef struct AfmMetalPairReluDescV1 {
+  uint32_t struct_bytes;
+  uint32_t version;
+  uint32_t dtype;    /* FP32, FP16, or BF16 (ln_gamma/ln_beta always FP32; b1/b2 match dtype). */
+  uint32_t flags;    /* AFM_METAL_PRELU_FLAG_* */
+  uint32_t M;        /* Total rows (e.g. B * L * L). */
+  uint32_t C;        /* Model width. */
+  uint32_t H;        /* Hidden ReLU width. */
+  float eps;         /* LayerNorm eps (when HAS_LN); 0 => 1e-5f. */
+  AfmMetalSpanV1 x;        /* [M, C] dtype */
+  AfmMetalSpanV1 ln_gamma; /* [C] FP32 (optional) */
+  AfmMetalSpanV1 ln_beta;  /* [C] FP32 (optional) */
+  AfmMetalSpanV1 w1;       /* [H, C] dtype */
+  AfmMetalSpanV1 b1;       /* [H] dtype (optional) */
+  AfmMetalSpanV1 w2;       /* [C, H] dtype */
+  AfmMetalSpanV1 b2;       /* [C] dtype (optional) */
+  AfmMetalSpanV1 residual; /* [M, C] dtype (optional; may alias out) */
+  AfmMetalSpanV1 out;      /* [M, C] dtype */
+  AfmMetalSpanV1 scratch;  /* Optional caller workspace ([M, C]*has_ln + [M, H] aligned). */
+} AfmMetalPairReluDescV1;
+
+/* ------------------------------------------------------------------------- */
+/* 9. Flash Single-Track AttentionPairBias (`afm_metal_single_apb_fwd_v1`)   */
+/* ------------------------------------------------------------------------- */
+#define AFM_METAL_SAPB_FLAG_HAS_BIAS     (1u << 0)
+#define AFM_METAL_SAPB_FLAG_HAS_SEQ_MASK (1u << 1)
+#define AFM_METAL_SAPB_FLAG_HAS_GATE     (1u << 2)
+#define AFM_METAL_SAPB_FLAG_BIAS_BHLH    (1u << 3)
+#define AFM_METAL_SAPB_FLAG_WRITE_LSE    (1u << 4)
+#define AFM_METAL_SAPB_FLAG_VALID_MASK   0x1Fu
+
+typedef struct AfmMetalSingleApbDescV1 {
+  uint32_t struct_bytes;
+  uint32_t version;
+  uint32_t dtype;    /* FP32, FP16, or BF16 (seq_mask/lse always FP32). */
+  uint32_t flags;    /* AFM_METAL_SAPB_FLAG_* */
+  uint32_t B;
+  uint32_t L;
+  uint32_t H;        /* Supported: 1..32. */
+  uint32_t D;        /* Supported: 1..128. */
+  float scale;       /* 0.0f => 1.0f / sqrt(D). */
+  uint32_t reserved;
+  AfmMetalSpanV1 q;         /* [B, L, H, D] dtype */
+  AfmMetalSpanV1 k;         /* [B, L, H, D] dtype */
+  AfmMetalSpanV1 v;         /* [B, L, H, D] dtype */
+  AfmMetalSpanV1 pair_bias; /* [B, H, L, L] if BIAS_BHLH else [B, L, L, H] dtype (optional) */
+  AfmMetalSpanV1 seq_mask;  /* [B, L] FP32 (optional; > 0 valid) */
+  AfmMetalSpanV1 gate;      /* [B, L, H, D] dtype (optional sigmoid gate) */
+  AfmMetalSpanV1 out;       /* [B, L, H, D] dtype */
+  AfmMetalSpanV1 lse;       /* [B, L, H] FP32 (optional) */
+} AfmMetalSingleApbDescV1;
+
+/* ------------------------------------------------------------------------- */
+/* 10. Full 3-Stage Quarter-Blocked TriMul (`afm_metal_trimul_full_v1`)      */
+/* ------------------------------------------------------------------------- */
+#define AFM_METAL_TRIMUL_FULL_FLAG_INCOMING        (1u << 0)
+#define AFM_METAL_TRIMUL_FULL_FLAG_HAS_MASK        (1u << 1)
+#define AFM_METAL_TRIMUL_FULL_FLAG_HAS_IN_LN       (1u << 2)
+#define AFM_METAL_TRIMUL_FULL_FLAG_HAS_IN_LN_BIAS  (1u << 3)
+#define AFM_METAL_TRIMUL_FULL_FLAG_HAS_OUT_LN      (1u << 4)
+#define AFM_METAL_TRIMUL_FULL_FLAG_HAS_OUT_LN_BIAS (1u << 5)
+#define AFM_METAL_TRIMUL_FULL_FLAG_HAS_RESIDUAL    (1u << 6)
+#define AFM_METAL_TRIMUL_FULL_FLAG_VALID_MASK      0x7Fu
+
+typedef struct AfmMetalTriMulFullDescV1 {
+  uint32_t struct_bytes;
+  uint32_t version;
+  uint32_t dtype;    /* FP32, FP16, or BF16 (LayerNorm and mask always FP32). */
+  uint32_t flags;    /* AFM_METAL_TRIMUL_FULL_FLAG_* */
+  uint32_t B;
+  uint32_t L;
+  uint32_t C;        /* Input/output pair channels. */
+  uint32_t Cm;       /* Contraction channels. */
+  uint32_t c_chunk;  /* 0 => auto (quarter-blocked when L >= 256 && Cm >= 64, else Cm). */
+  float eps_in;      /* 0 => 1e-5f. */
+  float eps_out;     /* 0 => 1e-5f. */
+  uint32_t reserved;
+  AfmMetalSpanV1 z;        /* [B, L, L, C] dtype */
+  AfmMetalSpanV1 mask;     /* [B, L, L] FP32 (optional) */
+  AfmMetalSpanV1 ln_in_g;  /* [C] FP32 (optional if !HAS_IN_LN) */
+  AfmMetalSpanV1 ln_in_b;  /* [C] FP32 (optional if !HAS_IN_LN_BIAS) */
+  AfmMetalSpanV1 w_a;      /* [Cm, C] dtype */
+  AfmMetalSpanV1 w_ga;     /* [Cm, C] dtype */
+  AfmMetalSpanV1 w_b;      /* [Cm, C] dtype */
+  AfmMetalSpanV1 w_gb;     /* [Cm, C] dtype */
+  AfmMetalSpanV1 ln_out_g; /* [Cm] FP32 (optional if !HAS_OUT_LN) */
+  AfmMetalSpanV1 ln_out_b; /* [Cm] FP32 (optional if !HAS_OUT_LN_BIAS) */
+  AfmMetalSpanV1 w_out;    /* [C, Cm] dtype */
+  AfmMetalSpanV1 w_g;      /* [C, C] dtype */
+  AfmMetalSpanV1 residual; /* [B, L, L, C] dtype (optional; may alias z or out) */
+  AfmMetalSpanV1 out;      /* [B, L, L, C] dtype */
+  AfmMetalSpanV1 scratch;  /* Optional caller workspace for x_norm, A/B planes, Y, Y_ln. */
+} AfmMetalTriMulFullDescV1;
+
+/* ------------------------------------------------------------------------- */
+/* 11. Exact Two-Pass LayerNorm (`afm_metal_layernorm_v1`)                   */
+/* ------------------------------------------------------------------------- */
+#define AFM_METAL_LN_FLAG_HAS_BIAS (1u << 0)
+
+typedef struct AfmMetalLayerNormDescV1 {
+    uint32_t abi_version;   /* AFM_METAL_ABI_VERSION */
+    uint32_t struct_size;   /* sizeof(AfmMetalLayerNormDescV1) */
+    uint32_t M;             /* number of rows */
+    uint32_t C;             /* row width */
+    uint32_t dtype;         /* AfmMetalDtypeV1 (FP32 / FP16 / BF16) */
+    uint32_t flags;         /* AFM_METAL_LN_FLAG_HAS_BIAS */
+    float    eps;
+    uint32_t reserved;
+    AfmMetalSpanV1 x;       /* [M, C] dtype */
+    AfmMetalSpanV1 gamma;   /* [C] FP32 */
+    AfmMetalSpanV1 beta;    /* [C] FP32 (optional when HAS_BIAS unset) */
+    AfmMetalSpanV1 out;     /* [M, C] dtype (may alias x) */
+} AfmMetalLayerNormDescV1;
+
+AFM_METAL_STATIC_ASSERT(sizeof(AfmMetalLayerNormDescV1) == 128u,
+                        "AfmMetalLayerNormDescV1 must be exactly 128 bytes");
+
+/* ------------------------------------------------------------------------- */
 /* Exported C-ABI Entry Points                                               */
 /* ------------------------------------------------------------------------- */
 AFM_METAL_EXPORT uint32_t afm_metal_api_version(void);
 AFM_METAL_EXPORT const char *afm_metal_last_error_v1(void);
 AFM_METAL_EXPORT const char *afm_metal_shader_mode_v1(void);
+AFM_METAL_EXPORT uint32_t afm_metal_query_modular_status_v1(void);
+
+#define AFM_METAL_MOD_STATUS_GEMM_SG   (1u << 0)
+#define AFM_METAL_MOD_STATUS_ATTN_SG   (1u << 1)
+#define AFM_METAL_MOD_STATUS_TRIMUL_SG (1u << 2)
+#define AFM_METAL_MOD_STATUS_GEMM_M4   (1u << 3)
+#define AFM_METAL_MOD_STATUS_ATTN_M4   (1u << 4)
+#define AFM_METAL_MOD_STATUS_TRIMUL_M4 (1u << 5)
+
+AFM_METAL_EXPORT uint64_t afm_metal_pair_swiglu_scratch_bytes_v1(
+    const AfmMetalPairSwigluDescV1 *desc);
+
+AFM_METAL_EXPORT uint64_t afm_metal_pair_relu_scratch_bytes_v1(
+    const AfmMetalPairReluDescV1 *desc);
+
+AFM_METAL_EXPORT uint64_t afm_metal_trimul_full_scratch_bytes_v1(
+    const AfmMetalTriMulFullDescV1 *desc);
 
 AFM_METAL_EXPORT AfmMetalStatusV1 afm_metal_init_v1(
     void *device_obj,
@@ -411,6 +601,26 @@ AFM_METAL_EXPORT AfmMetalStatusV1 afm_metal_mpnn_step_v1(
 AFM_METAL_EXPORT AfmMetalStatusV1 afm_metal_flash_ipa_fwd_v1(
     void *encoder_obj,
     const AfmMetalFlashIpaDescV1 *desc);
+
+AFM_METAL_EXPORT AfmMetalStatusV1 afm_metal_gemm_v1(
+    void *encoder_obj,
+    const AfmMetalGemmDescV1 *desc);
+
+AFM_METAL_EXPORT AfmMetalStatusV1 afm_metal_pair_relu_v1(
+    void *encoder_obj,
+    const AfmMetalPairReluDescV1 *desc);
+
+AFM_METAL_EXPORT AfmMetalStatusV1 afm_metal_single_apb_fwd_v1(
+    void *encoder_obj,
+    const AfmMetalSingleApbDescV1 *desc);
+
+AFM_METAL_EXPORT AfmMetalStatusV1 afm_metal_trimul_full_v1(
+    void *encoder_obj,
+    const AfmMetalTriMulFullDescV1 *desc);
+
+AFM_METAL_API AfmMetalStatusV1 afm_metal_layernorm_v1(
+    void* mtl_command_encoder,
+    const AfmMetalLayerNormDescV1* desc);
 
 #ifdef __cplusplus
 } /* extern "C" */

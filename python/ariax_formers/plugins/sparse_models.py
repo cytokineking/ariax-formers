@@ -1,9 +1,9 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Clean Layer-2 neural-network module adapter for sparse-edge & kNN models.
 
 Accelerates sparse kNN graph construction, attention, and message reduction
-strictly at the ``nn.Module`` boundary (zero Layer-3 pipeline hijacks):
+strictly at the ``nn.Module`` boundary (without Layer-3 pipeline patches):
   - **LigandMPNN** full-atom context graph (``ProteinFeaturesLigand`` cross-kNN
     & ``_dist``, ``EncLayer``, ``DecLayer``).
   - **Sparse kNN Attention** blocks (RF3/RFD3 sparse atom attention, ProMera-2,
@@ -61,11 +61,12 @@ _TARGET_CLASSES: tuple[tuple[str, str, str], ...] = (
     ("LigandMPNN.model_utils", "DecLayer", "ligandmpnn_dec"),
     ("protein_mpnn_utils", "EncLayer", "ligandmpnn_enc"),
     ("protein_mpnn_utils", "DecLayer", "ligandmpnn_dec"),
-    ("rf3.models.attention", "SparseKNNAttention", "sparse_knn_attn"),
-    ("rfd3.models.attention", "SparseKNNAttention", "sparse_knn_attn"),
-    ("promera.models.attention", "SparseKNNAttention", "sparse_knn_attn"),
-    ("proteina.models.attention", "SparseKNNAttention", "sparse_knn_attn"),
-    ("antifold.models.attention", "EdgeAttention", "sparse_knn_attn"),
+    ("pxdbench.tools.protmpnn.protein_mpnn_utils", "EncLayer", "ligandmpnn_enc"),
+    ("pxdbench.tools.protmpnn.protein_mpnn_utils", "DecLayer", "ligandmpnn_dec"),
+    ("rfantibody.proteinmpnn.model.protein_mpnn_utils", "EncLayer", "ligandmpnn_enc"),
+    ("rfantibody.proteinmpnn.model.protein_mpnn_utils", "DecLayer", "ligandmpnn_dec"),
+    ("protpardelle.integrations.protein_mpnn", "EncLayer", "ligandmpnn_enc"),
+    ("protpardelle.integrations.protein_mpnn", "DecLayer", "ligandmpnn_dec"),
 )
 
 _ENC_REQUIRED = ("W1", "W2", "W3", "W11", "W12", "W13", "norm1", "norm2", "norm3", "dense", "act", "scale")
@@ -380,6 +381,8 @@ def _prepare_mpnn_layer(
     kwargs: dict[str, Any],
 ) -> dict[str, Any] | None:
     if not native_trunk_enabled() or _explicit_api_opted_out(mod):
+        return None
+    if hasattr(mod, "time_block") or hasattr(mod, "time_block1") or hasattr(mod, "time_block2"):
         return None
     allowed = frozenset({"h_V", "h_E", "E_idx", "mask_V", "mask_attend"})
     if not set(kwargs.keys()).issubset(allowed):
@@ -846,16 +849,10 @@ class SparseModelsPlugin(UpstreamPlugin):
 
     name = "sparse_models"
     layer = 2
-    # LigandMPNN.model_utils and protein_mpnn_utils auto-trigger ownership stays
-    # exclusively with the fused `mpnn` Layer-2 plugin; explicit patch_sparse_models()
-    # still scans all entries in _TARGET_CLASSES.
-    trigger_modules = tuple(
-        dict.fromkeys(
-            m
-            for m, _, _ in _TARGET_CLASSES
-            if m not in ("LigandMPNN.model_utils", "protein_mpnn_utils")
-        )
-    )
+    # MPNN modules keep auto-trigger ownership exclusively with the fused `mpnn`
+    # Layer-2 plugin; explicit patch_sparse_models() still scans all entries in
+    # _TARGET_CLASSES.
+    trigger_modules = ()
 
     def patch(self, *, strict: bool = False, allow_import: bool = False) -> PatchResult:
         if not native_trunk_enabled():

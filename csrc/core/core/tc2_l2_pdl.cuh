@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Reusable, CUDA-Graph-capture-safe C++17/C++20 helper for:
 //   1. GH100/Ampere+ PERSISTING L2 cache pinning (cudaLimitPersistingL2CacheSize +
@@ -998,7 +998,13 @@ __device__ __forceinline__ void tma_store_3d_evict_first(
 
 __device__ __forceinline__ void cp_async_16_evict_first(
     uint32_t smem_dst, const void* gmem_src) noexcept {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+  // Workaround for NVIDIA bug #6132797: ptxas on SM90A can drop createpolicy.fractional.L2::evict_first
+  // before hinted non-bulk cp.async, leaving an uninitialized cache descriptor.
+  asm volatile(
+      "cp.async.cg.shared.global [%0], [%1], 16;\n"
+      :: "r"(smem_dst), "l"(gmem_src) : "memory");
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   const uint64_t pol = l2_policy_evict_first_b64();
   asm volatile(
       "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"

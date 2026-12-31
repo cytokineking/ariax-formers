@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Translation unit for Hopper (sm_90a) Stream-B MSA Transition kernels (W14-7):
 //   2-WG MT fwd/bwd with adaptive H_SPLIT={4,8}.

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Internal sm_90a TU for W14-3 (`w14_f1_qkv_p` + 264-CTA persistent `sWo`-pinned `F2F3`).
 // All cross-TU entry points use hidden visibility so libtc2_trunk_sm90a_ffi keeps exp=96.

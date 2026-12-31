@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 #pragma once
 
 #include <atomic>
@@ -145,7 +145,7 @@ const Tc2ArchOps* tc2_get_arch_ops_sm120a() noexcept;
 const Tc2ArchOps* tc2_get_arch_ops_sm90a() noexcept;
 const Tc2ArchOps* tc2_get_arch_ops_sm80(uint32_t arch_id) noexcept;
 
-// Internal CUDA helpers implemented in kernels/common/weight_pack_tu.cu and adapters/*_tu.cu.
+// Internal CUDA helpers implemented in kernels/common/weight_pack_tu.cu and kernels/*_tu.cu.
 Tc2Status tc2_trunk_pack_block_sm120(const Tc2PackBlockArgs* args);
 Tc2Status tc2_trunk_pack_block_sm90(const Tc2PackBlockArgs* args);
 Tc2Status tc2_trunk_write_slab_header_async(
@@ -182,29 +182,20 @@ Tc2Status msa_trans_fwd_native(const Tc2MsaTransFwdArgs* args);
 Tc2Status msa_trans_bwd_native(const Tc2MsaTransBwdArgs* args);
 
 #if TC2_ARCH_ID == 90 || TC2_ARCH_ID == 100
-Tc2Status tc2_sm90a_trimul_fwd(const Tc2TriMulFwdArgs* args);
-Tc2Status tc2_sm90a_trimul_bwd(const Tc2TriMulBwdArgs* args);
-Tc2Status tc2_sm90a_triattn_fwd(const Tc2TriAttnFwdArgs* args);
-Tc2Status tc2_sm90a_triattn_bwd(const Tc2TriAttnBwdArgs* args);
-Tc2Status tc2_sm90a_trimul_dispatch_fwd(const Tc2TriMulFwdArgs* args);
-Tc2Status tc2_sm90a_trimul_dispatch_bwd(const Tc2TriMulBwdArgs* args);
+Tc2Status tc2_sm90a_trimul_persist_fwd(const Tc2TriMulFwdArgs* args);
+Tc2Status tc2_sm90a_trimul_persist_bwd(const Tc2TriMulBwdArgs* args);
 Tc2Status tc2_sm90a_triattn_dispatch_fwd(const Tc2TriAttnFwdArgs* args);
 Tc2Status tc2_sm90a_triattn_dispatch_bwd(const Tc2TriAttnBwdArgs* args);
 Tc2Status pair_trans_sm90a_fwd(const Tc2PairTransFwdArgs* args);
 Tc2Status pair_trans_sm90a_bwd(const Tc2PairTransBwdArgs* args);
-Tc2Status tc2_sm90a_warmup_all();
+Tc2Status tc2_sm90a_warmup_all(int dev = -1);
 Tc2Status tc2_w5_warmup_arch_device(int dev, Tc2StreamHandle stream) noexcept;
 #else
-Tc2Status tc2_sm120a_trimul_fwd(const Tc2TriMulFwdArgs* args);
-Tc2Status tc2_sm120a_trimul_bwd(const Tc2TriMulBwdArgs* args);
-Tc2Status tc2_sm120a_triattn_fwd(const Tc2TriAttnFwdArgs* args);
-Tc2Status tc2_sm120a_triattn_bwd(const Tc2TriAttnBwdArgs* args);
 Tc2Status tc2_sm120a_triattn_opt_dispatch_fwd(const Tc2TriAttnFwdArgs* args);
 Tc2Status tc2_sm120a_triattn_opt_dispatch_bwd(const Tc2TriAttnBwdArgs* args);
 Tc2Status pair_trans_sm120a_fwd(const Tc2PairTransFwdArgs* args);
 Tc2Status pair_trans_sm120a_bwd(const Tc2PairTransBwdArgs* args);
-Tc2Status tc2_sm120a_trimul_warmup();
-Tc2Status tc2_sm120a_triattn_warmup();
+Tc2Status tc2_sm120a_triattn_warmup(int dev = -1);
 Tc2Status tc2_w5_warmup_arch_device(int dev, Tc2StreamHandle stream) noexcept;
 Tc2Status tc2_w5_warmup_blas_device(void* cublas_ws, uint64_t bytes, Tc2StreamHandle stream) noexcept;
 #endif
@@ -214,22 +205,11 @@ Tc2Status tc2_w5_warmup_blas_device(void* cublas_ws, uint64_t bytes, Tc2StreamHa
 #if defined(TC2_HAS_CUDA)
 namespace tc2::sm90a_short {
 #if defined(__CUDACC__)
-cudaError_t warmup_trimul_small(cudaStream_t stream);
 cudaError_t warmup_triattn_short(cudaStream_t stream);
 #endif
-Tc2Status tc2_sm90a_trimul_small_fwd(const Tc2TriMulFwdArgs* args);
-Tc2Status tc2_sm90a_trimul_small_bwd(const Tc2TriMulBwdArgs* args);
 Tc2Status tc2_sm90a_triattn_short_fwd(const Tc2TriAttnFwdArgs* args);
 Tc2Status tc2_sm90a_triattn_short_bwd(const Tc2TriAttnBwdArgs* args);
 }  // namespace tc2::sm90a_short
-
-namespace tc2::sm90a_fused_tm {
-#if defined(__CUDACC__)
-cudaError_t warmup_trimul_fused(cudaStream_t stream);
-#endif
-Tc2Status tc2_sm90a_trimul_fused_fwd(const Tc2TriMulFwdArgs* args);
-Tc2Status tc2_sm90a_trimul_fused_bwd(const Tc2TriMulBwdArgs* args);
-}  // namespace tc2::sm90a_fused_tm
 
 namespace tc2::sm90a_fused_ta {
 #if defined(__CUDACC__)
@@ -247,16 +227,7 @@ Tc2Status tc2_trunk_pt_warmup_sm120a(int dev);
 int tc2_sm120a_triattn_opt_warmup(void* stream);
 Tc2Status tc2_sm120a_triattn_opt_fwd(const Tc2TriAttnFwdArgs* args);
 Tc2Status tc2_sm120a_triattn_opt_bwd(const Tc2TriAttnBwdArgs* args);
-int tc2_sm120a_trimul_opt_warmup(void* stream);
-int tc2_sm120a_trimul_opt_warmup_blas(void* cublas_ws, size_t cublas_ws_bytes, void* stream);
-Tc2Status tc2_sm120a_trimul_opt_fwd(const Tc2TriMulFwdArgs* args);
-Tc2Status tc2_sm120a_trimul_opt_bwd(const Tc2TriMulBwdArgs* args);
 #endif
 }  // extern "C"
 
-#if !(TC2_ARCH_ID == 90 || TC2_ARCH_ID == 100)
-namespace tc2::trunk {
-Tc2Status tc2_sm120a_trimul_warmup_blas(void* cublas_ws, uint64_t bytes, Tc2StreamHandle stream);
-}  // namespace tc2::trunk
-#endif
 #endif

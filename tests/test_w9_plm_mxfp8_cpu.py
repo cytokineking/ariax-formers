@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification for W9-E PLM (ESM2-3B / ESMC-600M) Native cuBLASLt MXFP8 dgrad
 and Production BF16 F+B epilogue vectorization/fusion:
   1. 128x4 UE8M0 SfAtom scale-swizzle offset bijection & size helper (C++20 probe).
@@ -539,7 +539,7 @@ def test_zero_vram_default_opt_in_contract_and_hygiene() -> None:
 
     # License headers.
     for path in (ESMC_CUH, ESMC_CU, ESMC_ENGINE_HPP, ESMC_ENGINE_CPP, Path(__file__)):
-        assert "LicenseRef-AriaxBio-SAL-1.1" in path.read_text(encoding="utf-8"), path
+        assert "LicenseRef-AriaxBio-SAL-1.2" in path.read_text(encoding="utf-8"), path
 
     # Zero eager torch import on `import ariax_formers`.
     probe = subprocess.run(

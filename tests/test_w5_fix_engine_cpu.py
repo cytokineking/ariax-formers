@@ -1,9 +1,9 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU regression tests for Wave 5 pre-GPU engine/ABI/JAX fixes (W5-FIX-ENGINE).
 
 Covers:
-  - P0-02: SingleAPB forward/backward passes nullptr for saved O/LSE until ungated O is emitted.
+  - P0-02: SingleAPB saves ungated O and LSE for backward when the tape budget permits.
   - P0-03: Diffusion C768 removes redundant second pf_gated_residual_launch.
   - P1-01: Seam 1 and wide PairTransition honor Seam 2.5 mask & bwd-saving exclusions.
   - P1-02: COMP_HBM_STORAGE TriMul is ineligible for backward (forward/backward consistency).
@@ -129,17 +129,11 @@ extern "C" cublasStatus_t cublasGemmEx(
     )
 
 
+from _cuda_mock_helpers import ENGINE_FP32_LAUNCHER_STUBS_BODY, find_cxx_compilers
+
+
 def _compilers() -> list[str]:
-    found: list[str] = []
-    for name in ("clang++", "g++-16"):
-        path = shutil.which(name)
-        if path:
-            found.append(path)
-    if not found:
-        fallback = shutil.which("c++")
-        assert fallback is not None, "No C++20 compiler found on PATH"
-        found.append(fallback)
-    return found
+    return find_cxx_compilers()
 
 
 def _build_host_pf_so(tmp_path: Path) -> Path:
@@ -340,7 +334,7 @@ int32_t pf_trimul_fwd_ctr_only_launch(const PfTriMulParams& p, const void*, void
   const uint64_t z_b = (L2 * p.C_z * 2ULL + 255ULL) & ~255ULL;
   const uint64_t m_b = (L2 * p.C_mid * 2ULL + 255ULL) & ~255ULL;
   if (scratch_bytes < 2ULL * z_b + 2ULL * m_b) return AFM_PF_ERR_OOM;
-  if (out_np) *out_np = p.L;
+  if (out_np) *out_np = (p.L + 7u) & ~7u;
   return AFM_PF_OK;
 }
 int32_t pf_trimul_fwd_from_ab_launch(const PfTriMulParams& p, const void*, const void*, const void*, uint32_t np, void*, void*, uint64_t scratch_bytes, void*, uint64_t, int, cudaStream_t) noexcept {
@@ -442,6 +436,9 @@ int32_t pf_atom_window_attn_fwd_v2_launch(const PfAtomWindowAttnParams&, uint8_t
 int32_t pf_boltzgen_mini_trimul_fwd_launch(const PfBoltzGenMiniTriMulParams&, const void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_miniformer_stack_fwd_launch(const PfBoltzGenMiniformerLayerParams*, uint32_t, const void*, const void*, void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_cond_trans_fwd_launch(const PfBoltzGenCondTransParams&, const void*, const void*, const void*, void*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+"""
+        + ENGINE_FP32_LAUNCHER_STUBS_BODY
+        + r"""
 void pf_diff_set_cublaslt_tile(int) noexcept { }
 int32_t pf_diff_gemm_nt_bf16_lt(cublasHandle_t, int, cudaStream_t, void*, uint64_t, int, int, int, const void*, int, const void*, int, void*, int, float, float) noexcept { return AFM_PF_OK; }
 int32_t pf_kabsch_align_fwd_launch(const float*, const float*, const float*, float*, uint32_t, uint32_t, cudaStream_t) noexcept { return AFM_PF_OK; }
@@ -451,7 +448,10 @@ int32_t pf_diff_add_q_bias_inplace_launch(void*, const float*, uint64_t, uint32_
 int32_t pf_diff_unpack_llbh_to_bhll_launch(const void*, void*, uint32_t, uint32_t, uint32_t, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_diff_fold_extra_and_mask_bf16_launch(void*, uint32_t, uint32_t, uint32_t, const void*, uint8_t, const uint8_t*, const uint8_t*, float, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_diff_precompute_all_biases_launch(const PfDiffPrecomputeBiasParams&, const void*, const PfDiffBiasBlockWeights*, void*, cudaStream_t) noexcept { return AFM_PF_OK; }
-int32_t pf_diff_adaln_cond_direct_asym_launch(uint64_t, uint32_t, uint32_t, float, uint8_t, const void*, const float*, const void*, const void*, const void*, void*, void*, void*, void*, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+int32_t pf_diff_adaln_cond_direct_asym_launch(uint64_t, uint32_t, uint32_t, float, uint8_t, const void*, const float*, const void*, const void*, const void*, void*, void*, void*, void*, void*, uint64_t, int, cudaStream_t) noexcept {
+  ++g_diff_cond_win;
+  return AFM_PF_OK;
+}
 int32_t pf_diff_adaln_cond_direct_2site_asym_launch(uint64_t, uint32_t, uint32_t, float, float, uint8_t, const void*, const float*, const void*, const void*, const void*, const float*, const void*, const void*, const void*, void*, void*, void*, void*, void*, void*, void*, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_diff_adaln_norm_modulate_v3_launch(const void*, const void*, const float*, const void*, uint64_t, void*, uint64_t, uint32_t, uint8_t, float, uint64_t, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_diff_adaln_double_gate_cublas_v2_launch(const PfDiffAdalnSwigluParams&, const void*, const void*, const float*, const void*, uint64_t, const void*, const void*, const void*, const float*, const float*, const float*, uint8_t, void*, void*, void*, void*, uint64_t, void*, uint64_t, int, uint64_t, cudaStream_t) noexcept { return AFM_PF_OK; }
@@ -505,7 +505,7 @@ static AfmPfConfig mk_pf(uint32_t arch, uint32_t kind) {
 }
 
 int main() {
-  // 1) P0-02: SingleAPB forward & backward MUST pass nullptr saved O/LSE even under T1_OLSE budget.
+  // 1) P0-02: Both SingleAPB launches receive the saved O and LSE buffers under T1_OLSE.
   {
     reset_counters();
     AfmPfConfig c = mk_pf(120, AFM_PF_MODEL_AF3);
@@ -525,7 +525,7 @@ int main() {
     fa.cublas_ws = fp(0x400); fa.cublas_ws_bytes = AFM_PF_CUBLAS_WS_BYTES;
     fa.tape_out = fp(0x500); fa.tape_bytes = sz.bwd_tape_bytes; fa.save_for_bwd = 1;
     assert(afm_pf_pairformer_fwd(&fa, nullptr) == AFM_PF_OK);
-    assert(g_apb_fwd == 1 && g_apb_fwd_saw_nonnull_o == 0 && g_apb_fwd_saw_nonnull_lse == 0);
+    assert(g_apb_fwd == 1 && g_apb_fwd_saw_nonnull_o == 1 && g_apb_fwd_saw_nonnull_lse == 1);
 
     AfmPfPairformerBwdArgs ba{};
     ba.struct_bytes = sizeof(ba); ba.cfg = c;
@@ -536,7 +536,7 @@ int main() {
     ba.scratch = fp(0x100); ba.scratch_bytes = sz.bwd_scratch_bytes;
     ba.cublas_ws = fp(0x400); ba.cublas_ws_bytes = AFM_PF_CUBLAS_WS_BYTES;
     assert(afm_pf_pairformer_bwd(&ba, nullptr) == AFM_PF_OK);
-    assert(g_apb_bwd == 1 && g_apb_bwd_saw_nonnull_o == 0 && g_apb_bwd_saw_nonnull_lse == 0);
+    assert(g_apb_bwd == 1 && g_apb_bwd_saw_nonnull_o == 1 && g_apb_bwd_saw_nonnull_lse == 1);
   }
 
   // 2) P0-03: Diffusion C768 unfused (sm_90a L=512, 2 blocks) MUST NOT double-apply pf_gated_residual_launch.
@@ -717,7 +717,8 @@ int main() {
     fa.scratch = fp(0x100); fa.scratch_bytes = sz.fwd_scratch_bytes;
     fa.cublas_ws = fp(0x400); fa.cublas_ws_bytes = AFM_PF_CUBLAS_WS_BYTES;
     assert(afm_pf_pairformer_fwd(&fa, nullptr) == AFM_PF_OK);
-    assert(g_seam1 == 0 && g_tm_fwd == 2);
+    // Wave 13+: C_z=256 supports non-mod-8 L via np_out = align8(L) = 136.
+    assert(g_seam1 == 1 && g_tm_fwd == 0);
 
     // L=512, C_z=C_mid=256 with exact queried scratch must NOT OOM (falls back cleanly from Seam 1).
     reset_counters();

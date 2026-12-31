@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Multi-arch (sm_80/86/89/90a/120a) CUDA kernels + pure-C++20 host reference
 // (when AFM_ECO_HAS_CUDA == 0) for Wave 16-E ecosystem unlock primitives:

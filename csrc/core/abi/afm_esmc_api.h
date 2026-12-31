@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Ariax Bio, LLC. All rights reserved. */
-/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 */
 /*
  * Pure-C standalone C-ABI execution header for ESMC-300M / ESMC-600M / ESMC-6B
  * (and arbitrary d_model % 64 == 0, head_dim == 64) fused Transformer engines.

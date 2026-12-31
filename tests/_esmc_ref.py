@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Test-only pure-PyTorch ESMC math & autograd reference oracle.
 
 Extracted from the deleted Layer-3 ``esmfold2_pipeline.py`` plugin so ESMC

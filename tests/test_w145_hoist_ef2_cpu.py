@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification suite for Track W14.5-A fixes:
   1. PairBiasHoistCache InferenceTensor keying, weakref GC eviction, detached
      eviction bucket fix, miss_reasons/source_layout counters.

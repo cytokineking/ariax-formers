@@ -32,6 +32,7 @@ import shutil
 import subprocess
 
 import pytest
+from _cuda_mock_helpers import ensure_mock_cuda_runtime_extras, find_cxx_compilers
 import torch
 import torch.nn.functional as F
 
@@ -41,7 +42,7 @@ SM120_DIR = CORE_DIR / "kernels" / "sm120a"
 COMMON_DIR = CORE_DIR / "kernels" / "common"
 ENGINE_DIR = CORE_DIR / "engine"
 ABI_DIR = CORE_DIR / "abi"
-FOLDJET_DIR = CORE_DIR / "third_party" / "foldjet"
+CORE_CORE_DIR = CORE_DIR / "core"
 
 MXFP_CUH = SM120_DIR / "pairformer_mxfp8_sm120a.cuh"
 MXFP_TU = SM120_DIR / "pairformer_mxfp8_sm120a_tu.cu"
@@ -57,12 +58,7 @@ def _strip_cpp_comments(text: str) -> str:
 
 
 def _compilers() -> list[str]:
-    found: list[str] = []
-    for cand in (shutil.which("clang++"), "/opt/homebrew/bin/g++-16"):
-        if cand and Path(cand).exists():
-            found.append(cand)
-    assert len(found) == 2, f"Expected both clang++ and g++-16, found: {found}"
-    return found
+    return find_cxx_compilers()
 
 
 def _write_cuda_stubs(stub_dir: Path) -> None:
@@ -188,15 +184,9 @@ inline cublasStatus_t cublasGemmStridedBatchedEx(
     )
 
 
-def _extract_section(text: str, start_marker: str, end_marker: str) -> str:
-    s = text.index(start_marker)
-    e = text.index(end_marker, s)
-    return text[s:e]
-
-
 def test_w5_static_invariants_and_hygiene_rules():
     forbidden = re.compile(
-        r"\b(cudaMalloc|cudaFree|cudaDeviceSynchronize|cudaFuncSetAttribute|afm_getenv|getenv)\b"
+        r"\b(cudaMalloc|cudaFree|cudaDeviceSynchronize|cudaFuncSetAttribute|getenv)\s*\("
     )
     for path in (MXFP_CUH, MXFP_TU):
         code = _strip_cpp_comments(path.read_text(encoding="utf-8"))
@@ -399,7 +389,7 @@ struct ScratchBump {
                 f"-I{SM120_DIR}",
                 f"-I{COMMON_DIR}",
                 f"-I{ENGINE_DIR}",
-                f"-I{FOLDJET_DIR}",
+                f"-I{CORE_CORE_DIR}",
                 f"-I{stub_inc}",
             ]
             # 1) pairformer_mxfp8_sm120a_tu.cu
@@ -432,7 +422,12 @@ def test_w5_host_harness_gating_alignment_smem_and_ue8m0(tmp_path: Path):
 #include <cstdint>
 typedef int cudaError_t;
 typedef void* cudaStream_t;
-enum { cudaSuccess = 0, cudaDevAttrMultiProcessorCount = 16, cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76 };
+typedef int cudaStreamCaptureStatus;
+enum { cudaSuccess = 0, cudaStreamCaptureStatusNone = 0, cudaDevAttrMultiProcessorCount = 16, cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76 };
+inline cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus* s) {
+  if (s) *s = cudaStreamCaptureStatusNone;
+  return cudaSuccess;
+}
 struct dim3 { unsigned x, y, z; dim3(unsigned a=1,unsigned b=1,unsigned c=1):x(a),y(b),z(c){} };
 struct uint2 { uint32_t x, y; };
 struct uint4 { uint32_t x, y, z, w; };

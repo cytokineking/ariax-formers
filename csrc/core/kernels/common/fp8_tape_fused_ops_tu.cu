@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Universal All-5-Arch (sm_80/86/89/90a/120a) Fused MXFP8 UE8M0 Activation Tape TU.
 // Auto-discovered by bindcraft/cuda_trunk/build.py (kernels/common/*_tu.cu).

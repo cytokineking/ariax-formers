@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU unit tests for Wave-4: AF3 JAX FFI ops, AutoTuner, MultiBinder batcher,
 L=2048..4096 Big-Mode planner, sm_100a tcgen05 probe header, and wheel builder.
 """
@@ -184,12 +184,6 @@ def _np_ln(x: np.ndarray, scale: np.ndarray | None, offset: np.ndarray | None, e
 
 def _np_sigmoid(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-x))
-
-
-def _np_softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
-    xm = x - np.max(x, axis=axis, keepdims=True)
-    e = np.exp(xm)
-    return e / np.sum(e, axis=axis, keepdims=True)
 
 
 # ---------------------------------------------------------------------------

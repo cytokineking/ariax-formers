@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND Apache-2.0
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 AND MIT
 // Wave 4-2B Hopper sm_90a Fast K1 / K3 / B1 / B7 Kernels (pure BF16, 0 B spills).
 //
 // Targets the measured non-contraction bottleneck of Hopper TriMul with
@@ -24,7 +24,7 @@
 //
 // Strict Hopper PTX hygiene: fence_proxy_async() before every TMA overwrite/store,
 // std::atomic<int> SM-count cache, zero cudaMalloc, 100% CMDBUF=1 capture-safe.
-// Self-contained namespace tc2::sm90a_k1k3b (zero collisions with chanres/fused/foldjet).
+// Self-contained namespace tc2::sm90a_k1k3b (zero collisions with sibling SM90A TriMul headers).
 #pragma once
 
 #include <cuda.h>
@@ -38,7 +38,12 @@
 #include <cstdio>
 #include <mutex>
 
+#include "trimul_sm90a_math.cuh"
+
 namespace tc2::sm90a_k1k3b {
+
+using ::tc2::sm90a_trimul::quad_sum;
+using ::tc2::sm90a_trimul::sigmoid_f32;
 
 using bf = __nv_bfloat16;
 constexpr int C = 128;
@@ -149,7 +154,7 @@ __device__ __forceinline__ uint32_t sa(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 __device__ __forceinline__ uint32_t swz128(uint32_t row, uint32_t col_bytes) {
-  return row * 128u + (((col_bytes >> 4) ^ (row & 7u)) << 4) + (col_bytes & 15u);
+  return ((row << 7) + col_bytes) ^ ((row & 7u) << 4);
 }
 __device__ __forceinline__ void bar_init(uint64_t* b, uint32_t count) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(sa(b)), "r"(count) : "memory");
@@ -270,6 +275,78 @@ __device__ __forceinline__ void stsm_x4_t(uint32_t saddr, uint32_t r0, uint32_t 
   asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
                :: "r"(saddr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
 }
+
+// Hopper PTX ldmatrix.m8n8.x4.trans lane geometry for 128B-swizzled [K][64 BF16] tiles.
+struct WgmmaFragMap {
+  int tile_q;    // 8x8 matrix id within x4 (0..3)
+  int row_in_8;  // row within 8x8 matrix (0..7)
+  int col_bf16;  // BF16 column offset inside warp's 16-column strip of 64 tokens
+
+  __device__ __forceinline__ static WgmmaFragMap init(int warp_id, int lane_id) {
+    return {lane_id >> 3, lane_id & 7, (warp_id << 4) | (lane_id & 8)};
+  }
+  __device__ __forceinline__ uint32_t row_for(int base_row) const {
+    return static_cast<uint32_t>(base_row + row_in_8 + ((tile_q & 2) << 2));
+  }
+  __device__ __forceinline__ uint32_t col_bytes() const {
+    return static_cast<uint32_t>(col_bf16 << 1);
+  }
+  __device__ __forceinline__ uint32_t tile_off(int base_row) const {
+    return swz128(row_for(base_row), col_bytes());
+  }
+};
+
+// Hopper PTX stmatrix.m8n8.x4.trans [32 ch][64 tok] BF16 128B-swizzled staging layout.
+// Producer: warp w covers 16 token cols x 32 ch (two 16-ch halves, 2048 B apart).
+// Consumer: warp w drains 8 ch (two 4-ch waves) or 16 ch (four 4-ch waves) x 8 uint4 chunks.
+struct StmStageMap32x64 {
+  uint32_t wr_lo;
+  uint32_t wr_hi;
+  int rd_chan0;
+  int rd_seg;
+  uint32_t rd_lo;
+  uint32_t rd_hi;
+
+  __device__ __forceinline__ static uint32_t swz_row_seg(int ch, int seg8) {
+    return swz128(static_cast<uint32_t>(ch), static_cast<uint32_t>(seg8 << 4));
+  }
+  __device__ __forceinline__ static uint32_t wr_offset(int warp_id, int lane_id) {
+    const int sub = lane_id >> 3;
+    const int ch_in_16 = ((sub & 2) << 2) | (lane_id & 7);
+    const int seg_in_8 = (warp_id << 1) | (sub & 1);
+    return swz_row_seg(ch_in_16, seg_in_8);
+  }
+  __device__ __forceinline__ static StmStageMap32x64 init(int warp_id, int lane_id) {
+    const uint32_t w0 = wr_offset(warp_id, lane_id);
+    const int c0 = (warp_id << 3) | (lane_id >> 3);
+    const int sg = lane_id & 7;
+    return {w0, w0 | 2048u, c0, sg, swz_row_seg(c0, sg), swz_row_seg(c0 + 4, sg)};
+  }
+  __device__ __forceinline__ static int gated_chan(int blk32, int quad, int thr4) {
+    return (blk32 << 5) | (quad << 3) | (thr4 << 1);
+  }
+  __device__ __forceinline__ static uint32_t slot_ring2_u32(uint32_t ring_base, int blk) {
+    return ring_base + (static_cast<uint32_t>(blk & 1) << 12);
+  }
+  __device__ __forceinline__ static uint32_t slot_linear_u32(uint32_t buf_base, int blk) {
+    return buf_base + (static_cast<uint32_t>(blk) << 12);
+  }
+  __device__ __forceinline__ void emit_half(
+      uint32_t base_u, int half_idx, uint32_t a, uint32_t b, uint32_t c, uint32_t d) const {
+    stsm_x4_t(base_u + wr_lo + (static_cast<uint32_t>(half_idx) << 11), a, b, c, d);
+  }
+  __device__ __forceinline__ void emit_block(
+      uint32_t slot_u, const uint32_t (&quad_pk)[4][2]) const {
+    stsm_x4_t(slot_u + wr_lo, quad_pk[0][0], quad_pk[0][1], quad_pk[1][0], quad_pk[1][1]);
+    stsm_x4_t(slot_u + wr_hi, quad_pk[2][0], quad_pk[2][1], quad_pk[3][0], quad_pk[3][1]);
+  }
+  __device__ __forceinline__ uint4 fetch_lo(const uint8_t* slot_ptr) const {
+    return *reinterpret_cast<const uint4*>(slot_ptr + rd_lo);
+  }
+  __device__ __forceinline__ uint4 fetch_hi(const uint8_t* slot_ptr) const {
+    return *reinterpret_cast<const uint4*>(slot_ptr + rd_hi);
+  }
+};
 __device__ __forceinline__ uint32_t pack2(float a, float b) {
   uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(b), "f"(a)); return r;
 }
@@ -279,18 +356,11 @@ __device__ __forceinline__ float2 bf2f(uint32_t u) {
 __device__ __forceinline__ float bf16_rn(float x) {
   return __bfloat162float(__float2bfloat16_rn(x));
 }
-__device__ __forceinline__ float sigmoid_t(float x) {
-  float t; asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x)); return fmaf(0.5f, t, 0.5f);
-}
 __device__ __forceinline__ uint16_t load_keep_u8x2(const uint8_t* p) {
   return static_cast<uint16_t>(__ldg(p)) | (static_cast<uint16_t>(__ldg(p + 1)) << 8);
 }
 __device__ __forceinline__ float apply_drop_f32(float x_bf_val, uint8_t keep, float inv_kr) {
   return keep ? bf16_rn(x_bf_val * inv_kr) : 0.f;
-}
-__device__ __forceinline__ float quad_sum(float v) {
-  v += __shfl_xor_sync(0xffffffffu, v, 1);
-  return v + __shfl_xor_sync(0xffffffffu, v, 2);
 }
 
 struct FastDiv {
@@ -489,12 +559,7 @@ __global__ void __launch_bounds__(k1f90::NTHR, 2) tm_kf90_k1_2cta_fast(
   reg_alloc<224>();
   const int wiw = warp, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wiw + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
-  const int idx = lane >> 3, rr = lane & 7, chq = 8 * (idx >> 1) + rr;
-  const uint32_t sts_off0 = static_cast<uint32_t>(chq) * 128u + static_cast<uint32_t>(((2 * wiw + (idx & 1)) ^ (chq & 7)) * 16);
-  const uint32_t sts_off1 = sts_off0 + 16u * 128u;
-  const int st_ch0 = 8 * wiw + (lane >> 3), st_g = lane & 7;
-  const uint32_t ld_off0 = static_cast<uint32_t>(st_ch0) * 128u + static_cast<uint32_t>((st_g ^ (st_ch0 & 7)) * 16);
-  const uint32_t ld_off1 = static_cast<uint32_t>(st_ch0 + 4) * 128u + static_cast<uint32_t>((st_g ^ ((st_ch0 + 4) & 7)) * 16);
+  const StmStageMap32x64 smap = StmStageMap32x64::init(wiw, lane);
 
   int ws = 0, wph = 0, zseq = 0;
   for (int tile = blockIdx.x; tile < nchunks; tile += gridDim.x) {
@@ -536,7 +601,7 @@ __global__ void __launch_bounds__(k1f90::NTHR, 2) tm_kf90_k1_2cta_fast(
     }
     ++zseq;
 
-    const int tok_st = t0 + 8 * st_g;
+    const int tok_st = t0 + (smap.rd_seg << 3);
     const bool valid_st = (tok_st < T);
     const long t_st_pad = valid_st ? tok_to_pad_fd(tok_st, L, Ls, fdL) : 0;
     for (int b = 0; b < NBLK; ++b) {
@@ -556,26 +621,25 @@ __global__ void __launch_bounds__(k1f90::NTHR, 2) tm_kf90_k1_2cta_fast(
       if (lane == 0) arrive(we(ws));
       if (++ws == NSLOT) { ws = 0; wph ^= 1; }
 
-      uint32_t pk[4][2];
+      uint32_t staged[4][2];
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
-        const int ch = 32 * b + 8 * q + 2 * t4;
+        const int ch = StmStageMap32x64::gated_chan(b, q, t4);
         const float2 gv = bg_bias ? __ldg(reinterpret_cast<const float2*>(bg_bias + ch)) : make_float2(0.f, 0.f);
         const float2 pv = bp_bias ? __ldg(reinterpret_cast<const float2*>(bp_bias + ch)) : make_float2(0.f, 0.f);
-        pk[q][0] = pack2(okA ? (sigmoid_t(bf16_rn(acc[4 * q + 0] + gv.x)) * bf16_rn(acc[4 * (q + 4) + 0] + pv.x)) : 0.f,
-                         okA ? (sigmoid_t(bf16_rn(acc[4 * q + 1] + gv.y)) * bf16_rn(acc[4 * (q + 4) + 1] + pv.y)) : 0.f);
-        pk[q][1] = pack2(okB ? (sigmoid_t(bf16_rn(acc[4 * q + 2] + gv.x)) * bf16_rn(acc[4 * (q + 4) + 2] + pv.x)) : 0.f,
-                         okB ? (sigmoid_t(bf16_rn(acc[4 * q + 3] + gv.y)) * bf16_rn(acc[4 * (q + 4) + 3] + pv.y)) : 0.f);
+        staged[q][0] = pack2(okA ? (sigmoid_f32(bf16_rn(acc[4 * q + 0] + gv.x)) * bf16_rn(acc[4 * (q + 4) + 0] + pv.x)) : 0.f,
+                             okA ? (sigmoid_f32(bf16_rn(acc[4 * q + 1] + gv.y)) * bf16_rn(acc[4 * (q + 4) + 1] + pv.y)) : 0.f);
+        staged[q][1] = pack2(okB ? (sigmoid_f32(bf16_rn(acc[4 * q + 2] + gv.x)) * bf16_rn(acc[4 * (q + 4) + 2] + pv.x)) : 0.f,
+                             okB ? (sigmoid_f32(bf16_rn(acc[4 * q + 3] + gv.y)) * bf16_rn(acc[4 * (q + 4) + 3] + pv.y)) : 0.f);
       }
-      const uint32_t sbuf = sStg + static_cast<uint32_t>((b & 1) * 4096);
-      stsm_x4_t(sbuf + sts_off0, pk[0][0], pk[0][1], pk[1][0], pk[1][1]);
-      stsm_x4_t(sbuf + sts_off1, pk[2][0], pk[2][1], pk[3][0], pk[3][1]);
+      const uint32_t slot_u = StmStageMap32x64::slot_ring2_u32(sStg, b);
+      const uint8_t* slot_p = smb + (slot_u - sZ);
+      smap.emit_block(slot_u, staged);
       named_sync(1, 128);
       if (valid_st) {
-        *reinterpret_cast<uint4*>(planes + static_cast<long>(32 * b + st_ch0) * Ts + t_st_pad) =
-            *reinterpret_cast<const uint4*>(smb + (sbuf - sZ) + ld_off0);
-        *reinterpret_cast<uint4*>(planes + static_cast<long>(32 * b + st_ch0 + 4) * Ts + t_st_pad) =
-            *reinterpret_cast<const uint4*>(smb + (sbuf - sZ) + ld_off1);
+        const int c0 = (b << 5) + smap.rd_chan0;
+        *reinterpret_cast<uint4*>(planes + static_cast<long>(c0) * Ts + t_st_pad) = smap.fetch_lo(slot_p);
+        *reinterpret_cast<uint4*>(planes + static_cast<long>(c0 + 4) * Ts + t_st_pad) = smap.fetch_hi(slot_p);
       }
     }
   }
@@ -684,7 +748,8 @@ __global__ void __launch_bounds__(k3f90::NTHR, 2) tm_kf90_k3_2cta_fast(
   reg_alloc<224>();
   const int wiw = warp, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wiw + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
-  const int mat = lane >> 3, r8 = lane & 7, tokc = 16 * wiw + ((mat & 1) ? 8 : 0);
+  const WgmmaFragMap fm = WgmmaFragMap::init(wiw, lane);
+  const int mat = fm.tile_q, r8 = fm.row_in_8, tokc = fm.col_bf16;
   const float kr = HAS_DROP ? __fdiv_rn(1.f, __ldg(kr_ptr)) : 1.f;
   const int all_dead = EMIT_BIAS ? (*sAllDead) : 0;
   uint8_t* tri_sm = smb + (sTri - sWo);
@@ -715,7 +780,7 @@ __global__ void __launch_bounds__(k3f90::NTHR, 2) tm_kf90_k3_2cta_fast(
     uint32_t fx[8][4], fz[8][4];
 #pragma unroll
     for (int kb = 0; kb < 8; ++kb) {
-      const int krow = 16 * kb + r8 + ((mat & 2) ? 8 : 0);
+      const int krow = 16 * kb + (r8 | ((mat & 2) << 2));
       ldsm_x4_t(sTri + swz128(krow, tokc * 2), fx[kb]);
       ldsm_x4(sZ + (kb >> 2) * (BT * 128) + swz128(lrow, (2 * (kb & 3) + lcol8) * 16), fz[kb]);
     }
@@ -742,7 +807,8 @@ __global__ void __launch_bounds__(k3f90::NTHR, 2) tm_kf90_k3_2cta_fast(
         mma_rs_n64<0>(accG, fz[kb], desc_k128(sWg + w_nh + (kb >> 2) * (C * 128) + (kb & 3) * 32), kb ? 1u : 0u);
       wg_commit();
       wg_wait<0>();
-      fence_regs(accP); fence_regs(accG);
+      fence_regs(accP);
+      fence_regs(accG);
 
       uint32_t out4[4][4];
 #pragma unroll
@@ -755,8 +821,8 @@ __global__ void __launch_bounds__(k3f90::NTHR, 2) tm_kf90_k3_2cta_fast(
 #pragma unroll
         for (int hf = 0; hf < 2; ++hf) {
           if (!(hf ? okB : okA)) { out4[i >> 1][2 * (i & 1) + hf] = 0u; continue; }
-          float o0 = bf16_rn(bf16_rn(accP[4 * i + 2 * hf] + bov.x) * sigmoid_t(bf16_rn(accG[4 * i + 2 * hf] + bgv.x)));
-          float o1 = bf16_rn(bf16_rn(accP[4 * i + 2 * hf + 1] + bov.y) * sigmoid_t(bf16_rn(accG[4 * i + 2 * hf + 1] + bgv.y)));
+          float o0 = bf16_rn(bf16_rn(accP[4 * i + 2 * hf] + bov.x) * sigmoid_f32(bf16_rn(accG[4 * i + 2 * hf] + bgv.x)));
+          float o1 = bf16_rn(bf16_rn(accP[4 * i + 2 * hf + 1] + bov.y) * sigmoid_f32(bf16_rn(accG[4 * i + 2 * hf + 1] + bgv.y)));
           if constexpr (HAS_DROP) {
             const uint16_t k2 = hf ? k2B : k2A;
             o0 = apply_drop_f32(o0, static_cast<uint8_t>(k2 & 0xffu), kr);
@@ -938,14 +1004,10 @@ __global__ void __launch_bounds__(b1f90::NTHR, 1) tm_kf90_b1_res_fast(
   reg_alloc<232>();
   const int w = wg - 1, Tt = tid - 128 * wg, wiw = Tt >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wiw + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
-  const int mat = lane >> 3, r8 = lane & 7, tokc = 16 * wiw + ((mat & 1) ? 8 : 0);
+  const WgmmaFragMap fm = WgmmaFragMap::init(wiw, lane);
+  const int mat = fm.tile_q, r8 = fm.row_in_8, tokc = fm.col_bf16;
   const float kr = HAS_DROP ? __fdiv_rn(1.f, __ldg(kr_ptr)) : 1.f;
-  const int chq = 8 * (mat >> 1) + r8;
-  const uint32_t sts_off0 = static_cast<uint32_t>(chq) * 128u + static_cast<uint32_t>(((2 * wiw + (mat & 1)) ^ (chq & 7)) * 16);
-  const uint32_t sts_off1 = sts_off0 + 16u * 128u;
-  const int st_ch0 = 8 * wiw + (lane >> 3), st_g = lane & 7;
-  const uint32_t ld_off0 = static_cast<uint32_t>(st_ch0) * 128u + static_cast<uint32_t>((st_g ^ (st_ch0 & 7)) * 16);
-  const uint32_t ld_off1 = static_cast<uint32_t>(st_ch0 + 4) * 128u + static_cast<uint32_t>((st_g ^ ((st_ch0 + 4) & 7)) * 16);
+  const StmStageMap32x64 smap = StmStageMap32x64::init(wiw, lane);
 
   wait(wf, 0);
   int ph = 0;
@@ -991,7 +1053,7 @@ __global__ void __launch_bounds__(b1f90::NTHR, 1) tm_kf90_b1_res_fast(
     uint32_t ft[8][4], fx[8][4], fy[8][4];
 #pragma unroll
     for (int kb = 0; kb < 8; ++kb) {
-      const int krow = 16 * kb + r8 + ((mat & 2) ? 8 : 0);
+      const int krow = 16 * kb + (r8 | ((mat & 2) << 2));
       ldsm_x4_t(tbase + swz128(krow, tokc * 2), ft[kb]);
       const uint32_t xy_off = (kb >> 2) * (BT * 128) + swz128(lrow, (2 * (kb & 3) + lcol8) * 16);
       ldsm_x4(xbase + xy_off, fx[kb]);
@@ -1042,8 +1104,8 @@ __global__ void __launch_bounds__(b1f90::NTHR, 1) tm_kf90_b1_res_fast(
               dy0 = apply_drop_f32(dy0, static_cast<uint8_t>(k2 & 0xffu), kr);
               dy1 = apply_drop_f32(dy1, static_cast<uint8_t>(k2 >> 8), kr);
             }
-            const float g0 = sigmoid_t(bf16_rn(gate[4 * i + 2 * hf] + bgv.x));
-            const float g1 = sigmoid_t(bf16_rn(gate[4 * i + 2 * hf + 1] + bgv.y));
+            const float g0 = sigmoid_f32(bf16_rn(gate[4 * i + 2 * hf] + bgv.x));
+            const float g1 = sigmoid_f32(bf16_rn(gate[4 * i + 2 * hf + 1] + bgv.y));
             const float p0 = bf16_rn(proj[4 * i + 2 * hf] + bov.x);
             const float p1 = bf16_rn(proj[4 * i + 2 * hf + 1] + bov.y);
             dp_frag[gi >> 1][2 * (gi & 1) + hf] = pack2(dy0 * g0, dy1 * g1);
@@ -1073,7 +1135,7 @@ __global__ void __launch_bounds__(b1f90::NTHR, 1) tm_kf90_b1_res_fast(
 
 #pragma unroll
     for (int kb = 0; kb < 8; ++kb) {
-      const int krow = 16 * kb + r8 + ((mat & 2) ? 8 : 0);
+      const int krow = 16 * kb + (r8 | ((mat & 2) << 2));
       ldsm_x4_t(tbase + swz128(krow, tokc * 2), ft[kb]);
     }
     float s1[2] = {0.f, 0.f}, s2[2] = {0.f, 0.f};
@@ -1095,35 +1157,32 @@ __global__ void __launch_bounds__(b1f90::NTHR, 1) tm_kf90_b1_res_fast(
     named_sync(3 + w, 128);
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
-      uint32_t pk[4][2];
+      uint32_t staged[4][2];
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
-        const int i = 4 * b + q;
+        const int i = (b << 2) | q;
         const float2 rv0 = bf2f(ft[i >> 1][2 * (i & 1) + 0]);
         const float2 rv1 = bf2f(ft[i >> 1][2 * (i & 1) + 1]);
         const float x0a = (rv0.x - mu_o[0]) * rs_o[0], x1a = (rv0.y - mu_o[0]) * rs_o[0];
         const float x0b = (rv1.x - mu_o[1]) * rs_o[1], x1b = (rv1.y - mu_o[1]) * rs_o[1];
-        pk[q][0] = okA ? pack2(rs_o[0] * (dn[4 * i + 0] - c1[0] - x0a * c2[0]),
-                               rs_o[0] * (dn[4 * i + 1] - c1[0] - x1a * c2[0])) : 0u;
-        pk[q][1] = okB ? pack2(rs_o[1] * (dn[4 * i + 2] - c1[1] - x0b * c2[1]),
-                               rs_o[1] * (dn[4 * i + 3] - c1[1] - x1b * c2[1])) : 0u;
+        staged[q][0] = okA ? pack2(rs_o[0] * (dn[4 * i + 0] - c1[0] - x0a * c2[0]),
+                                   rs_o[0] * (dn[4 * i + 1] - c1[0] - x1a * c2[0])) : 0u;
+        staged[q][1] = okB ? pack2(rs_o[1] * (dn[4 * i + 2] - c1[1] - x0b * c2[1]),
+                                   rs_o[1] * (dn[4 * i + 3] - c1[1] - x1b * c2[1])) : 0u;
       }
-      const uint32_t sbuf = tbase + static_cast<uint32_t>(b * 4096);
-      stsm_x4_t(sbuf + sts_off0, pk[0][0], pk[0][1], pk[1][0], pk[1][1]);
-      stsm_x4_t(sbuf + sts_off1, pk[2][0], pk[2][1], pk[3][0], pk[3][1]);
+      smap.emit_block(StmStageMap32x64::slot_linear_u32(tbase, b), staged);
     }
     named_sync(3 + w, 128);
     if (valid_w) {
-      const int tk = t0 + 8 * st_g;
+      const int tk = t0 + (smap.rd_seg << 3);
       if (tk < T) {
         const long t_st_pad = tok_to_pad(tk, L, Ls);
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
-          const uint8_t* sp = tri_sm + b * 4096;
-          *reinterpret_cast<uint4*>(dt_out + static_cast<long>(32 * b + st_ch0) * Ts + t_st_pad) =
-              *reinterpret_cast<const uint4*>(sp + ld_off0);
-          *reinterpret_cast<uint4*>(dt_out + static_cast<long>(32 * b + st_ch0 + 4) * Ts + t_st_pad) =
-              *reinterpret_cast<const uint4*>(sp + ld_off1);
+          const uint8_t* sp = tri_sm + (b << 12);
+          const int c0 = (b << 5) + smap.rd_chan0;
+          *reinterpret_cast<uint4*>(dt_out + static_cast<long>(c0) * Ts + t_st_pad) = smap.fetch_lo(sp);
+          *reinterpret_cast<uint4*>(dt_out + static_cast<long>(c0 + 4) * Ts + t_st_pad) = smap.fetch_hi(sp);
         }
       }
     }
@@ -1237,7 +1296,8 @@ __global__ void __launch_bounds__(b7f90::NTHR, 2) tm_kf90_b7_2cta_fast(
   reg_alloc<224>();
   const int wiw = warp, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wiw + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
-  const int mat = lane >> 3, r8 = lane & 7, tokc = 16 * wiw + ((mat & 1) ? 8 : 0);
+  const WgmmaFragMap fm = WgmmaFragMap::init(wiw, lane);
+  const int mat = fm.tile_q, r8 = fm.row_in_8, tokc = fm.col_bf16;
   int xseq = 0, w1seq = 0, wtseq = 0;
 
   for (int tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
@@ -1298,7 +1358,7 @@ __global__ void __launch_bounds__(b7f90::NTHR, 2) tm_kf90_b7_2cta_fast(
         uint32_t df[2][4];
 #pragma unroll
         for (int kb = 0; kb < 2; ++kb) {
-          const int krow = 16 * kb + r8 + ((mat & 2) ? 8 : 0);
+          const int krow = 16 * kb + (r8 | ((mat & 2) << 2));
           ldsm_x4_t(ds_sa + swz128(krow, tokc * 2), df[kb]);
         }
         const uint32_t kh_off = (c_off >= 64) ? (BT * 128u) : 0u;
@@ -1315,8 +1375,8 @@ __global__ void __launch_bounds__(b7f90::NTHR, 2) tm_kf90_b7_2cta_fast(
             const float2 dA = bf2f(df[pp][2 * sub + 0]), dB = bf2f(df[pp][2 * sub + 1]);
             const float dyA0 = okA ? dA.x : 0.f, dyA1 = okA ? dA.y : 0.f;
             const float dyB0 = okB ? dB.x : 0.f, dyB1 = okB ? dB.y : 0.f;
-            const float gA0 = sigmoid_t(bf16_rn(a[4 * q + 0] + gv.x)), gA1 = sigmoid_t(bf16_rn(a[4 * q + 1] + gv.y));
-            const float gB0 = sigmoid_t(bf16_rn(a[4 * q + 2] + gv.x)), gB1 = sigmoid_t(bf16_rn(a[4 * q + 3] + gv.y));
+            const float gA0 = sigmoid_f32(bf16_rn(a[4 * q + 0] + gv.x)), gA1 = sigmoid_f32(bf16_rn(a[4 * q + 1] + gv.y));
+            const float gB0 = sigmoid_f32(bf16_rn(a[4 * q + 2] + gv.x)), gB1 = sigmoid_f32(bf16_rn(a[4 * q + 3] + gv.y));
             const float pA0 = bf16_rn(a[4 * (q + 4) + 0] + pv.x), pA1 = bf16_rn(a[4 * (q + 4) + 1] + pv.y);
             const float pB0 = bf16_rn(a[4 * (q + 4) + 2] + pv.x), pB1 = bf16_rn(a[4 * (q + 4) + 3] + pv.y);
             g4[2 * sub + 0] = pack2(okA ? (dyA0 * pA0 * gA0 * (1.f - gA0)) : 0.f, okA ? (dyA1 * pA1 * gA1 * (1.f - gA1)) : 0.f);

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Standalone CUDA kernels for 32x128 block-sparse AtomWindowAttention:
 //   - atom_window_pair_bias_proj_kernel: fused LN/RMSNorm(z_atom) @ W_b^T (+ b)

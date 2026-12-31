@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND Apache-2.0
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 AND MIT
 // Standalone isolated device TU for Wave 7 Hopper sm_90a Exact-16-Bit TriMul (V5 Final Champ).
 #include "trimul_sm90a_cluster4.cuh"
 #include "../../abi/tc2_arch_ops.h"

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Reversible Layer-2 neural-network plugin for **RFD4-Proteina / Proteina-Complexa**.
 
 Supports verified RFD4-Proteina architectural semantics:
@@ -41,12 +41,10 @@ from ariax_formers.plugins import (
 
 PLUGIN_NAME = "rfd4_proteina"
 _TARGET_CLASSES: tuple[tuple[str, str], ...] = (
-    ("rfd4.model.trunk", "RFD4Trunk"),
-    ("rfd4.model.dit", "RFD4DiT"),
     ("rfproteina.nn.local_latents_transformer", "LocalLatentsTransformer"),
-    ("proteina.models.proteina", "Proteina"),
-    ("proteina.models.transformer", "ProteinaTransformer"),
-    ("proteina_complexa.models.transformer", "ComplexaTransformer"),
+    ("proteinfoundation.nn.protein_transformer", "ProteinTransformerAF3"),
+    ("proteinfoundation.nn.local_latents_transformer", "LocalLatentsTransformer"),
+    ("proteinfoundation.nn.local_latents_transformer_v2", "LocalLatentsTransformer"),
 )
 
 _STATE_LOCK = threading.RLock()
@@ -64,25 +62,14 @@ def _explicit_api_opted_out(target: Any) -> bool:
     cls_mod = getattr(cls, "__module__", "") or ""
     if cls_mod and package_uses_explicit_api(cls_mod):
         return True
-    for pkg in ("rfd4", "rfproteina", "proteina", "proteina_complexa"):
+    for pkg in ("rfproteina", "proteinfoundation"):
         if package_uses_explicit_api(pkg):
             return True
     return False
 
 
 def _backend_ok(strict: bool = False) -> PatchResult | None:
-    inelig = check_plugin_backend_eligibility(PLUGIN_NAME, strict=strict)
-    if inelig is not None:
-        return inelig
-    from ariax_formers.core import backends as afm_backends
-
-    req = afm_backends.configured_backend()
-    if req in ("metal", "tpu"):
-        reason = f"cuda_only_plugin_on_{req}"
-        if strict:
-            raise RuntimeError(f"{PLUGIN_NAME} ineligible: {reason}")
-        return PatchResult(PLUGIN_NAME, active=False, reason=reason)
-    return None
+    return check_plugin_backend_eligibility(PLUGIN_NAME, strict=strict)
 
 
 def _has_live_hooks(mod: Any) -> bool:
@@ -117,7 +104,7 @@ def _requires_grad_active(mod: Any, args: tuple[Any, ...], kwargs: dict[str, Any
 
 
 def _get_layers(mod: Any) -> Any | None:
-    for attr in ("layers", "blocks", "transformer_blocks"):
+    for attr in ("layers", "blocks", "transformer_blocks", "transformer_layers"):
         seq = getattr(mod, attr, None)
         if seq is not None and hasattr(seq, "__len__") and len(seq) > 0:
             return seq
@@ -310,6 +297,12 @@ def detect_rfd4_dialect(mod: Any) -> str | None:
         return "rms_adaln_dit_768"
     if getattr(blk0, "fullwidth_qk_norm", False) or getattr(mod, "fullwidth_qk_norm", False):
         return "rms_adaln_dit_768"
+    if (
+        getattr(mod, "pair_update_layers", None) is not None
+        or getattr(mod, "transformer_layers", None) is not None
+        or getattr(mod, "use_qkln", False)
+    ):
+        return "rms_adaln_dit_768"
     return None
 
 
@@ -417,12 +410,10 @@ class Rfd4ProteinaPlugin(UpstreamPlugin):
     name = PLUGIN_NAME
     layer = 2
     trigger_modules = (
-        "rfd4.model.trunk",
-        "rfd4.model.dit",
         "rfproteina.nn.local_latents_transformer",
-        "proteina.models.proteina",
-        "proteina.models.transformer",
-        "proteina_complexa.models.transformer",
+        "proteinfoundation.nn.protein_transformer",
+        "proteinfoundation.nn.local_latents_transformer",
+        "proteinfoundation.nn.local_latents_transformer_v2",
     )
 
     def patch(self, *, strict: bool = False) -> PatchResult:

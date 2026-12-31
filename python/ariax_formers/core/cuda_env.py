@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Standalone CUDA environment detection & NVIDIA pip library preloader.
 
 Provides standalone CUDA toolkit and NVIDIA pip-wheel discovery with zero
@@ -14,6 +14,7 @@ import importlib.metadata
 import importlib.util
 from pathlib import Path
 import site
+import sys
 import sysconfig
 from typing import Iterator
 
@@ -80,7 +81,7 @@ def fast_kernels_context(enabled: bool | None) -> Iterator[None]:
         _FAST_KERNELS_OVERRIDE.reset(tok)
 
 
-def installed_cuda_major() -> int | None:
+def installed_cuda_major(*, allow_torch_import: bool = True) -> int | None:
     """Detect installed NVIDIA pip wheel CUDA major version (13, 12, or None)."""
     for mod, major in (
         ("jax_plugins.xla_cuda13", 13),
@@ -108,14 +109,23 @@ def installed_cuda_major() -> int | None:
         except Exception:
             continue
 
-    try:
-        import torch  # type: ignore
+    torch_mod = None
+    if allow_torch_import:
+        try:
+            import torch  # type: ignore
 
-        cuda_ver = getattr(getattr(torch, "version", None), "cuda", None)
-        if cuda_ver:
-            return int(str(cuda_ver).split(".", 1)[0])
-    except Exception:
-        pass
+            torch_mod = torch
+        except Exception:
+            torch_mod = None
+    else:
+        torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            cuda_ver = getattr(getattr(torch_mod, "version", None), "cuda", None)
+            if cuda_ver:
+                return int(str(cuda_ver).split(".", 1)[0])
+        except Exception:
+            pass
 
     return None
 
@@ -164,19 +174,23 @@ def _nvidia_site_roots() -> list[Path]:
     return roots
 
 
-def preload_nvidia_pip_libs() -> None:
+def preload_nvidia_pip_libs(*, allow_torch_import: bool = True) -> None:
     """Public wrapper preloading NVIDIA pip-wheel shared libraries when present."""
-    _preload_nvidia_pip_libs()
+    if allow_torch_import:
+        _preload_nvidia_pip_libs()
+    else:
+        _preload_nvidia_pip_libs(allow_torch_import=False)
 
 
-def _preload_nvidia_pip_libs() -> None:
+def _preload_nvidia_pip_libs(*, allow_torch_import: bool = True) -> None:
     """Idempotently preload NVIDIA pip shared libs with ``RTLD_GLOBAL`` in strict order."""
     global _NVIDIA_LIBS_PRELOADED
     if _NVIDIA_LIBS_PRELOADED:
         return
-    _NVIDIA_LIBS_PRELOADED = True
 
-    cuda_major = installed_cuda_major()
+    cuda_major = installed_cuda_major(allow_torch_import=allow_torch_import)
+    if allow_torch_import or cuda_major is not None:
+        _NVIDIA_LIBS_PRELOADED = True
     if cuda_major == 13:
         load_specs = (
             ("cu13/lib", "libnvJitLink.so*"),

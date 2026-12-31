@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Reversible Layer-2 neural-network plugin for **RF3 / RFD3 / RFD3-NA**.
 
 Covers Foundry / AtomWorks structural modules:
@@ -38,24 +38,22 @@ from ariax_formers.plugins import (
 
 PLUGIN_NAME = "rf3_rfd3"
 _TARGET_CLASSES: tuple[tuple[str, str], ...] = (
-    ("rf3.model.rf3", "RF3"),
     ("rf3.model.RF3", "RF3"),
-    ("rf3.model.layers.pairformer_layers", "PairformerStack"),
+    ("rf3.model.RF3_structure", "Recycler"),
     ("rf3.model.layers.pairformer_layers", "PairformerBlock"),
-    ("rf3.model.layers.diffusion_module", "DiffusionTransformer"),
-    ("rf3.model.layers.diffusion_module", "AtomWindowAttention"),
-    ("rf3.model.layers.diffusion_module", "SparseAtomAttention"),
-    ("rf3.model.layers.af3_diffusion_transformer", "AF3DiffusionTransformer"),
+    ("rf3.model.layers.pairformer_layers", "MSAModule"),
     ("rf3.model.layers.af3_diffusion_transformer", "DiffusionTransformer"),
-    ("rfd3.model.rfd3", "RFD3"),
+    ("rf3.model.layers.af3_diffusion_transformer", "AtomTransformer"),
     ("rfd3.model.RFD3", "RFD3"),
-    ("rfd3.model.layers.pairformer_layers", "PairformerStack"),
+    ("rfd3.model.RFD3_diffusion_module", "RFD3DiffusionModule"),
     ("rfd3.model.layers.pairformer_layers", "PairformerBlock"),
-    ("rfd3.model.layers.diffusion_module", "DiffusionTransformer"),
-    ("rfd3.model.layers.diffusion_module", "AtomWindowAttention"),
-    ("rfd3.model.layers.af3_diffusion_transformer", "AF3DiffusionTransformer"),
-    ("rfd3.model.layers.af3_diffusion_transformer", "DiffusionTransformer"),
-    ("rfd3na.model.rfd3na", "RFD3NA"),
+    ("rfd3.model.layers.blocks", "LocalTokenTransformer"),
+    ("rfd3.model.layers.blocks", "LocalAtomTransformer"),
+    ("rfd3na.model.RFD3", "RFD3"),
+    ("rfd3na.model.RFD3_diffusion_module", "RFD3DiffusionModule"),
+    ("rfd3na.model.layers.pairformer_layers", "PairformerBlock"),
+    ("rfd3na.model.layers.blocks", "LocalTokenTransformer"),
+    ("rfd3na.model.layers.blocks", "LocalAtomTransformer"),
 )
 
 _STATE_LOCK = threading.RLock()
@@ -80,18 +78,7 @@ def _explicit_api_opted_out(target: Any) -> bool:
 
 
 def _backend_ok(strict: bool = False) -> PatchResult | None:
-    inelig = check_plugin_backend_eligibility(PLUGIN_NAME, strict=strict)
-    if inelig is not None:
-        return inelig
-    from ariax_formers.core import backends as afm_backends
-
-    req = afm_backends.configured_backend()
-    if req in ("metal", "tpu"):
-        reason = f"cuda_only_plugin_on_{req}"
-        if strict:
-            raise RuntimeError(f"{PLUGIN_NAME} ineligible: {reason}")
-        return PatchResult(PLUGIN_NAME, active=False, reason=reason)
-    return None
+    return check_plugin_backend_eligibility(PLUGIN_NAME, strict=strict)
 
 
 def _has_live_hooks(mod: Any) -> bool:
@@ -134,43 +121,108 @@ def _get_layers(mod: Any) -> Any | None:
     return None
 
 
+def _attn_submodule(obj: Any) -> Any | None:
+    if obj is None:
+        return None
+    return getattr(obj, "attention_pair_bias", getattr(obj, "attn", None))
+
+
+def _has_qk_norm(obj: Any) -> bool:
+    if obj is None:
+        return False
+    return bool(
+        getattr(obj, "use_qk_norm", False)
+        or getattr(obj, "kq_norm", False)
+        or hasattr(obj, "q_norm")
+        or hasattr(obj, "k_norm")
+        or hasattr(obj, "query_layer_norm")
+        or hasattr(obj, "key_layer_norm")
+        or hasattr(obj, "ln_q")
+        or hasattr(obj, "ln_k")
+    )
+
+
+def _is_no_residual(obj: Any) -> bool:
+    if obj is None:
+        return False
+    return bool(
+        getattr(obj, "no_residual", False)
+        or getattr(obj, "no_residual_connection_between_attention_and_transition", False)
+        or getattr(obj, "use_residual", True) is False
+    )
+
+
+def _is_tri_block(obj: Any) -> bool:
+    has_tm = (
+        (hasattr(obj, "tri_mul_out") and hasattr(obj, "tri_mul_in"))
+        or (hasattr(obj, "tri_mul_outgoing") and hasattr(obj, "tri_mul_incoming"))
+        or (hasattr(obj, "tri_mult_outgoing") and hasattr(obj, "tri_mult_incoming"))
+    )
+    has_ta = (
+        hasattr(obj, "tri_att_start")
+        or hasattr(obj, "tri_attn_start")
+        or hasattr(obj, "tri_attn_end")
+        or hasattr(obj, "triangle_attention_starting_node")
+    )
+    return has_tm and has_ta
+
+
+def _is_rf3_scaled_trimul(tm: Any) -> bool:
+    if tm is None:
+        return False
+    cls_mod = getattr(type(tm), "__module__", "") or ""
+    if cls_mod.startswith(("rf3.", "rfd3.", "rfd3na.")) and type(tm).__name__ == "TriangleMultiplication":
+        return True
+    # Structural match for RF3's 1/L-scaled TriangleMultiplication (p_in/g_in/p_out/g_out + direction).
+    return (
+        hasattr(tm, "direction")
+        and hasattr(tm, "p_in")
+        and hasattr(tm, "g_in")
+        and hasattr(tm, "p_out")
+        and hasattr(tm, "g_out")
+        and not hasattr(tm, "linear_a_p")
+    )
+
+
+def _has_rf3_scaled_trimul(mod: Any) -> bool:
+    tm_attrs = (
+        "tri_mul_out",
+        "tri_mul_in",
+        "tri_mul_outgoing",
+        "tri_mul_incoming",
+        "tri_mult_outgoing",
+        "tri_mult_incoming",
+    )
+    targets = [mod, *(_get_layers(mod) or ())]
+    for obj in targets:
+        for attr in tm_attrs:
+            if _is_rf3_scaled_trimul(getattr(obj, attr, None)):
+                return True
+    return False
+
+
 def detect_rf3_dialect(mod: Any) -> str | None:
     """Structurally detect an RF3 / RFD3 / RFD3-NA module dialect."""
     layers = _get_layers(mod)
     if layers is not None:
         blk0 = layers[0]
-        has_tri = (
-            hasattr(blk0, "tri_mul_out")
-            and hasattr(blk0, "tri_mul_in")
-            and (hasattr(blk0, "tri_att_start") or hasattr(blk0, "triangle_attention_starting_node"))
-        )
-        if has_tri:
+        if _is_tri_block(blk0):
             if len(layers) == 2:
                 return "rfd3_pairformer_2l"
             return "pairformer_c128"
-        has_qk_norm = bool(
-            getattr(blk0, "use_qk_norm", False)
-            or getattr(mod, "use_qk_norm", False)
-            or hasattr(blk0, "q_norm")
-            or hasattr(blk0, "k_norm")
+        has_qk_norm = (
+            _has_qk_norm(mod)
+            or _has_qk_norm(_attn_submodule(mod))
+            or any(_has_qk_norm(b) or _has_qk_norm(_attn_submodule(b)) for b in layers)
         )
-        no_res = bool(
-            getattr(blk0, "no_residual", False)
-            or getattr(mod, "no_residual", False)
-            or getattr(blk0, "use_residual", True) is False
-            or getattr(mod, "use_residual", True) is False
-        )
+        no_res = _is_no_residual(mod) or any(_is_no_residual(b) for b in layers)
         if has_qk_norm or no_res:
             return "dit_qknorm_nores"
         if hasattr(mod, "w_q") and hasattr(mod, "w_k"):
             return "atom_window_attn"
         if hasattr(blk0, "q_proj") and hasattr(blk0, "k_proj") and hasattr(blk0, "v_proj"):
             return "atom_window_attn"
-    if (
-        hasattr(mod, "tri_mul_out")
-        and hasattr(mod, "tri_mul_in")
-        and (hasattr(mod, "tri_att_start") or hasattr(mod, "triangle_attention_starting_node"))
-    ):
+    if _is_tri_block(mod):
         return "pairformer_c128"
     if (
         all(hasattr(mod, attr) for attr in ("q_proj", "k_proj", "v_proj", "out_proj"))
@@ -269,12 +321,22 @@ def _dispatch_rf3_call(
         record_decline(PLUGIN_NAME, "sparse_atom_attn", reason)
         return orig_fn(*args, **kwargs)
 
+    if dialect in ("pairformer_c128", "rfd3_pairformer_2l"):
+        if _has_rf3_scaled_trimul(inst):
+            record_decline(PLUGIN_NAME, dialect, "rf3_trimul_1_over_l_fallback")
+            return orig_fn(*args, **kwargs)
+
     if dialect == "dit_qknorm_nores":
-        if any(
-            bool(getattr(blk, "no_residual", False)) or getattr(blk, "use_residual", True) is False
-            for blk in (_get_layers(inst) or ())
-        ) or bool(getattr(inst, "no_residual", False)) or getattr(inst, "use_residual", True) is False:
+        layers = _get_layers(inst) or ()
+        if _is_no_residual(inst) or any(_is_no_residual(blk) for blk in layers):
             record_decline(PLUGIN_NAME, "dit_qknorm_nores", "dit_no_residual_fallback")
+            return orig_fn(*args, **kwargs)
+        if (
+            _has_qk_norm(inst)
+            or _has_qk_norm(_attn_submodule(inst))
+            or any(_has_qk_norm(blk) or _has_qk_norm(_attn_submodule(blk)) for blk in layers)
+        ):
+            record_decline(PLUGIN_NAME, "dit_qknorm_nores", "dit_qknorm_fallback")
             return orig_fn(*args, **kwargs)
 
     if _requires_grad_active(inst, args, kwargs):
@@ -358,17 +420,18 @@ class Rf3Rfd3Plugin(UpstreamPlugin):
     name = PLUGIN_NAME
     layer = 2
     trigger_modules = (
-        "rf3.model.rf3",
         "rf3.model.RF3",
+        "rf3.model.RF3_structure",
         "rf3.model.layers.pairformer_layers",
-        "rf3.model.layers.diffusion_module",
         "rf3.model.layers.af3_diffusion_transformer",
-        "rfd3.model.rfd3",
         "rfd3.model.RFD3",
+        "rfd3.model.RFD3_diffusion_module",
         "rfd3.model.layers.pairformer_layers",
-        "rfd3.model.layers.diffusion_module",
-        "rfd3.model.layers.af3_diffusion_transformer",
-        "rfd3na.model.rfd3na",
+        "rfd3.model.layers.blocks",
+        "rfd3na.model.RFD3",
+        "rfd3na.model.RFD3_diffusion_module",
+        "rfd3na.model.layers.pairformer_layers",
+        "rfd3na.model.layers.blocks",
     )
 
     def patch(self, *, strict: bool = False) -> PatchResult:

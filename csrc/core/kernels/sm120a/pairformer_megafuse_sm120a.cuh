@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Wave-2 (W2-MEGA-MXFP8) Blackwell sm_120a Pairformer Cross-Sublayer Megafusion:
 //   - Seam 1: pf_seam1_tm_out_k3_to_tm_in_k1_kernel<C_Z> (C_Z in {128, 256}, BM=32)

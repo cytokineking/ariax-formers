@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Centralized environment-variable configuration for ``ariax-formers``.
 
 Canonical prefix is ``AFM_*``; legacy ``TC2_TRUNK_*`` / ``BC2_CUDA_*`` aliases
@@ -17,8 +17,6 @@ _FALSY = frozenset({"0", "false", "no", "off"})
 
 # Non-mechanical CUDA env aliases shared by planner, workers, and runtime identity.
 _CUDA_NAMES: dict[str, str] = {
-    "BC2_CUDA_FOLDJET_CMDBUF": "AFM_CMDBUF",
-    "BC2_CUDA_FOLDJET_NVCC_JOBS": "AFM_NVCC_JOBS",
     "BC2_CUDA_NATIVE_TRUNK_TAPE_TIER": "AFM_TAPE_TIER",
     "BC2_CUDA_NATIVE_EXTRA_TAPE_TIER": "AFM_EXTRA_TAPE_TIER",
     "BC2_CUDA_NATIVE_SM_TF32": "AFM_SM_TF32",
@@ -145,11 +143,7 @@ def sm_tf32_opt_in_enabled() -> bool:
 
 def cmdbuf_enabled() -> bool:
     """CUDA Graph / XLA command-buffer compatible FFI aliases (default ON)."""
-    return get_env_bool(
-        "AFM_CMDBUF",
-        aliases=("BC2_CUDA_FOLDJET_CMDBUF",),
-        default=True,
-    )
+    return get_env_bool("AFM_CMDBUF", default=True)
 
 
 def hoist_inference_tensors_enabled() -> bool:
@@ -178,7 +172,7 @@ def strict_audit_enabled() -> bool:
 
 
 def no_banner_enabled() -> bool:
-    """Return True when ``AFM_NO_BANNER=1`` suppresses only the ASCII startup banner."""
+    """Return True when ``AFM_NO_BANNER=1`` suppresses startup banners and cold-compile notices."""
     return get_env_bool("AFM_NO_BANNER", default=False)
 
 
@@ -242,7 +236,7 @@ def _read_available_memory_gib() -> float:
 
 def nvcc_jobs() -> int:
     """Parallel host/device build workers (RAM/cgroup-v2-safe auto-scaling when unset)."""
-    raw = get_env_str("AFM_NVCC_JOBS", aliases=("BC2_CUDA_FOLDJET_NVCC_JOBS",), default=None)
+    raw = get_env_str("AFM_NVCC_JOBS", default=None)
     if raw is not None:
         try:
             return max(1, int(raw))
@@ -374,8 +368,25 @@ def tpu_torch_xla_enabled() -> bool:
     return get_env_bool("AFM_TPU_TORCH_XLA", default=True)
 
 
-def mps_experimental_enabled() -> bool:
-    """Return ``AFM_MPS_EXPERIMENTAL`` opt-in toggle (default ``False``)."""
+def mps_explicitly_disabled() -> bool:
+    """Return True when canonical ``AFM_MPS`` is explicitly set falsy (e.g. ``AFM_MPS=0``)."""
+    raw = get_env_str("AFM_MPS", default=None)
+    if raw is None:
+        return False
+    return raw.lower() in _FALSY
+
+
+def mps_enabled() -> bool:
+    """Return whether native Apple Silicon PyTorch MPS routing is enabled (default ``True``).
+
+    Honors ``AFM_DISABLE=1`` (disabled), canonical ``AFM_MPS=0|1``, and legacy
+    ``AFM_MPS_EXPERIMENTAL=0|1`` as a fallback alias when ``AFM_MPS`` is unset.
+    """
     if is_disabled():
         return False
-    return get_env_bool("AFM_MPS_EXPERIMENTAL", default=False)
+    return get_env_bool("AFM_MPS", aliases=("AFM_MPS_EXPERIMENTAL",), default=True)
+
+
+def mps_experimental_enabled() -> bool:
+    """Backwards-compatible alias for :func:`mps_enabled` (default ``True``)."""
+    return mps_enabled()

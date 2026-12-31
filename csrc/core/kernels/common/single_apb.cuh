@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Standalone 1D AttentionPairBias supporting:
 //   - AF3 / Boltz-2 / Protenix / OF3 Pairformer: C_s=384, H_s=16, D_s=24 (exact 1/sqrt(24))

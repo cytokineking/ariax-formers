@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 AND MIT
 // Wave 5 (W5-FUSE) Exact-BF16 Cross-Sublayer Pair Fusion Kernels — Blackwell sm_120a
 // (also clean 0-spill fallback compilation on sm_80/sm_86/sm_89!).
 //
@@ -284,10 +284,12 @@ TC2_WF_DEVI int ta_f1_channel(int s) {
 TC2_WF_DEVI uint32_t ta_b1_woff(uint32_t row, uint32_t chunk) {
   return row * 128u + ((chunk ^ (row & 7u)) << 4);
 }
-TC2_WF_DEVI uint32_t apply_keep_u8_bf16x2(uint32_t w, uint32_t k0, uint32_t k1, float inv_kr) {
-  const float lo = k0 ? (bf16lo(w) * inv_kr) : 0.f;
-  const float hi = k1 ? (bf16hi(w) * inv_kr) : 0.f;
-  return pack_bf16(lo, hi);
+TC2_WF_DEVI uint32_t apply_keep_u8_bf16x2(uint32_t packed_pair, uint32_t mask_lo, uint32_t mask_hi, float inv_keep_rate) {
+  float out_lo = 0.0f;
+  float out_hi = 0.0f;
+  if (mask_lo != 0u) out_lo = bf16lo(packed_pair) * inv_keep_rate;
+  if (mask_hi != 0u) out_hi = bf16hi(packed_pair) * inv_keep_rate;
+  return pack_bf16(out_lo, out_hi);
 }
 TC2_WF_DEVI uint4 apply_keep_u8_u4(uint4 v, uint2 kv, float inv_kr) {
   return make_uint4(
@@ -1321,7 +1323,7 @@ struct Seam2Params {
   // TA_end F3 inputs
   const bf* o;                  // [4, L, L, 32] compact attention frame
   const bf* g;                  // [T, 128] attention frame
-  const bf* wo;                 // [128, 128] BF16 (FoldJet f1_channel order)
+  const bf* wo;                 // [128, 128] BF16 (Ariax Bio f1_channel order)
   const bf* bo_bf16;            // [128] BF16 nullable
   const bf* res;                // [T, 128] module frame nullable (Z_in)
   const uint8_t* seq_mask;      // [L] nullable
@@ -1346,11 +1348,10 @@ struct Seam2Params {
   FastDiv fdL;
 };
 
-// Exact triattn_sm120a_onchip.cuh weight-addressing helpers (verified against line 3824 & 3846):
+// Weight-addressing helpers matching triattn_sm120a_onchip.cuh:
 // Wo loaded into sb as: row_s = i>>4 (0..127), col_s = i&15 (0..15)
 //   dst = sb + row_s*256 + ((col_s ^ ((row_s & 1) << 2)) << 4), src = wo + f1_channel(row_s)*128 + col_s*8
 // Warp read: wb[kb] = sb + w32_off(g8, 4*kb + q4) + h_o * 8 * 8 * 256
-// Wait: let's copy the EXACT ta_w32_off formula from triattn_sm120a_onchip.cuh (verified via grep below)!
 TC2_WF_DEVI uint32_t f3_w32_off(int r, int c) {
   return static_cast<uint32_t>(r) * 256u + (static_cast<uint32_t>(c ^ ((r & 1) << 2)) << 4);
 }
@@ -3470,7 +3471,7 @@ tc2_wf_seam3_ptbwd_b3_kernel(const Seam3Params p) {
 struct Seam2ChunkParams {
   const bf* o;                  // [4, Tc, 32] compact chunk attention frame
   const bf* g;                  // [Tc, 128] chunk attention frame
-  const bf* wo;                 // [128, 128] BF16 (FoldJet f1_channel order)
+  const bf* wo;                 // [128, 128] BF16 (Ariax Bio f1_channel order)
   const bf* bo_bf16;            // [128] BF16 nullable
   const bf* res;                // [T, 128] module frame nullable (Z_in)
   const uint8_t* seq_mask;      // [L] nullable
@@ -5026,16 +5027,25 @@ tc2_wf_seam1_rs_bm64_kernel(const Seam1Params p) {
   }
   __syncthreads();
   const int wm = warp >> 2, wn = warp & 3;
-  float rs[2][2], mr[2][2], mk[2][2];
+  struct RowNormState {
+    float rstd;
+    float mean_rstd;
+    float live_f;
+  };
+  RowNormState rn[2][2];
 #pragma unroll
-  for (int mt = 0; mt < 2; ++mt)
+  for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
     for (int rh = 0; rh < 2; ++rh) {
       const int lr = 32 * wm + 16 * mt + g8 + 8 * rh;
-      mk[mt][rh] = (s_live[lr] != 0u) ? 1.f : 0.f;
-      const uint2 u = lds64(sSt + static_cast<uint32_t>(lr) * 8u);
-      rs[mt][rh] = __uint_as_float(u.y); mr[mt][rh] = __uint_as_float(u.x) * rs[mt][rh];
+      const uint2 stats_u2 = lds64(sSt + static_cast<uint32_t>(lr) * 8u);
+      const float rstd_val = __uint_as_float(stats_u2.y);
+      rn[mt][rh] = RowNormState{
+          rstd_val,
+          __uint_as_float(stats_u2.x) * rstd_val,
+          (s_live[lr] != 0u) ? 1.0f : 0.0f};
     }
+  }
   uint32_t aoff[2], boff[2];
 #pragma unroll
   for (int kk = 0; kk < 2; ++kk) {
@@ -5091,11 +5101,11 @@ tc2_wf_seam1_rs_bm64_kernel(const Seam1Params p) {
         uint32_t pk[2];
 #pragma unroll
         for (int rh = 0; rh < 2; ++rh) {
-          if (mk[mt][rh] != 0.f) {
-            const float g0 = fmaf(rs[mt][rh], acc[mt][2 * np][2 * rh], fmaf(-mr[mt][rh], sg.x, bg.x));
-            const float g1 = fmaf(rs[mt][rh], acc[mt][2 * np][2 * rh + 1], fmaf(-mr[mt][rh], sg.y, bg.y));
-            const float p0 = fmaf(rs[mt][rh], acc[mt][2 * np + 1][2 * rh], fmaf(-mr[mt][rh], spv.x, bpv.x));
-            const float p1 = fmaf(rs[mt][rh], acc[mt][2 * np + 1][2 * rh + 1], fmaf(-mr[mt][rh], spv.y, bpv.y));
+          if (rn[mt][rh].live_f != 0.0f) {
+            const float g0 = fmaf(rn[mt][rh].rstd, acc[mt][2 * np][2 * rh], fmaf(-rn[mt][rh].mean_rstd, sg.x, bg.x));
+            const float g1 = fmaf(rn[mt][rh].rstd, acc[mt][2 * np][2 * rh + 1], fmaf(-rn[mt][rh].mean_rstd, sg.y, bg.y));
+            const float p0 = fmaf(rn[mt][rh].rstd, acc[mt][2 * np + 1][2 * rh], fmaf(-rn[mt][rh].mean_rstd, spv.x, bpv.x));
+            const float p1 = fmaf(rn[mt][rh].rstd, acc[mt][2 * np + 1][2 * rh + 1], fmaf(-rn[mt][rh].mean_rstd, spv.y, bpv.y));
             pk[rh] = pack_bf16(round_bf16f(fmaf(p0, tanh_approx(g0), p0)), round_bf16f(fmaf(p1, tanh_approx(g1), p1)));
           } else pk[rh] = 0u;
         }

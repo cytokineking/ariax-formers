@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Wave 5/17 Strictly Opt-In FP8 E4M3 PairTransition V2 (sm_120a / sm_89).
 // Uses W4-6's winning 256-thr / 48 KiB SMEM schedule with strict FP32

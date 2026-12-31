@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Zero-patch PyTorch plugin for **BoltzGen** (PairformerModule, PairformerNoSeqModule).
 
 Respects every verified BoltzGen architectural quirk from source inspection:
@@ -18,6 +18,7 @@ Respects every verified BoltzGen architectural quirk from source inspection:
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import functools
 import importlib
@@ -54,8 +55,13 @@ from ariax_formers.plugins import (
 )
 from ariax_formers.plugins.boltz2 import (
     _APB_ATTRS,
+    _OPM_ATTRS,
+    _OPM_LR_BIAS_ATTRS,
+    _OPM_OUT_BIAS_ATTRS,
+    _PWA_ATTRS,
     _TA_END_ATTRS,
     _TA_START_ATTRS,
+    _TM_ATTRS,
     _TM_IN_ATTRS,
     _TM_OUT_ATTRS,
     _TS_ATTRS,
@@ -68,12 +74,18 @@ from ariax_formers.plugins.boltz2 import (
     _capture_orig_forward,
     _capture_orig_kind,
     _check_block_unsupported_flags,
+    _classify_single_mask_all_valid,
+    _extract_opm,
+    _extract_pwa,
+    _get_blk_sub,
     _get_layers,
     _get_linear,
     _get_norm,
     _get_orig_sig_target,
     _get_sub,
     _get_workspace,
+    _has_bias_param,
+    _has_fully_masked_attention_row,
     _module_has_live_descendant_hooks,
     _infer_norm_eps,
     _infer_trans_factor,
@@ -84,6 +96,7 @@ from ariax_formers.plugins.boltz2 import (
     _is_swiglu_transition,
     _patch_weighted_rigid_align_symbols,
     _prepare_cuda_bf16_inputs,
+    _prepare_dict_msa_inputs,
     _put_linear,
     _put_norm,
     _resolve_cuda_arch_for_device,
@@ -91,6 +104,7 @@ from ariax_formers.plugins.boltz2 import (
     _resolve_torch_plugin_precision_mode,
     _restore_orig_forward,
     _restore_tensor_dtype,
+    _scan_single_mask_uncached,
     _supported_batch_and_masks,
     _tag_all_valid_mask,
     _validate_trans_factor,
@@ -104,7 +118,52 @@ logger = logging.getLogger("ariax_formers.plugins.boltzgen")
 
 _ORIGINAL_INST_FORWARDS: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 _AUTO_PATCHED_INSTANCES: weakref.WeakSet[Any] = weakref.WeakSet()
+_MODULE_CACHES: weakref.WeakKeyDictionary[Any, list[Any]] = weakref.WeakKeyDictionary()
 _STATE_LOCK = threading.RLock()
+
+
+def _record_module_cache(mod: Any, cache_obj: Any) -> None:
+    if cache_obj is None:
+        return
+    with _STATE_LOCK:
+        caches = _MODULE_CACHES.get(mod)
+        if caches is None:
+            _MODULE_CACHES[mod] = [cache_obj]
+        elif all(existing is not cache_obj for existing in caches):
+            caches.append(cache_obj)
+
+
+def _evict_module_from_cache(cache_obj: Any, mod: Any) -> None:
+    if cache_obj is None:
+        return
+    evict_fn = getattr(cache_obj, "evict_module", None)
+    if callable(evict_fn):
+        evict_fn(mod, remove_hook=True)
+        return
+    inv_fn = getattr(cache_obj, "invalidate", None)
+    if callable(inv_fn):
+        inv_fn(mod)
+
+
+def _evict_module_caches(mod: Any, extra_caches: list[Any] | None = None) -> None:
+    seen: set[int] = set()
+    candidates: list[Any] = list(extra_caches) if extra_caches else []
+    try:
+        from ariax_formers.torch.weight_cache import (
+            GLOBAL_BOLTZGEN_TENSOR_CACHE,
+            GLOBAL_TORCH_SLAB_CACHE,
+        )
+
+        candidates.append(GLOBAL_TORCH_SLAB_CACHE)
+        candidates.append(GLOBAL_BOLTZGEN_TENSOR_CACHE)
+    except ImportError:
+        pass
+    for cache_obj in candidates:
+        cid = id(cache_obj)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        _evict_module_from_cache(cache_obj, mod)
 _NON_INF_WS_LOCK = threading.RLock()
 _NON_INF_WS_CACHE: dict[tuple[Any, ...], Any] = {}
 
@@ -324,6 +383,19 @@ _BG_MINIFORMER_NOSEQ_CONTRACT = CallContract(
     noop_params=_BG_NOOP_PARAMS,
     default_only_params=_BG_DEFAULT_ONLY_PARAMS,
     max_positional=2,
+)
+
+_BG_MSA_CONTRACT = CallContract(
+    name="boltzgen.MSAModule.forward",
+    accepted_params={
+        "z": ("z",),
+        "emb": ("emb",),
+        "feats": ("feats",),
+        "precomputed": ("precomputed",),
+    },
+    noop_params=_BG_NOOP_PARAMS,
+    default_only_params=_BG_DEFAULT_ONLY_PARAMS,
+    max_positional=5,
 )
 
 
@@ -551,13 +623,13 @@ def _any_nonzero_bias(tensors: list[Any]) -> bool:
     return False
 
 
-def _detect_bg_bias_flags(layers: Any, *, has_apb: bool) -> int:
+def _detect_bg_bias_flags(layers: Any, *, has_apb: bool, has_opm: bool = False) -> int:
     from ariax_formers.torch.ops import OpFlag
 
     flags = 0
     for blk in layers:
         for attrs in (_TM_OUT_ATTRS, _TM_IN_ATTRS):
-            tm = _get_sub(blk, attrs)
+            tm = _get_blk_sub(blk, attrs)
             if tm is not None:
                 lins = [
                     _get_linear(tm, (n,))
@@ -570,11 +642,18 @@ def _detect_bg_bias_flags(layers: Any, *, has_apb: bool) -> int:
                 if _any_nonzero_bias(lins):
                     flags |= int(OpFlag.TRIMUL_HAS_BIAS)
         for attrs in (_TA_START_ATTRS, _TA_END_ATTRS):
-            ta = _get_sub(blk, attrs)
+            ta = _get_blk_sub(blk, attrs)
             if ta is not None:
                 src = getattr(ta, "mha", None) or ta
                 if _any_nonzero_bias([_get_linear(src, ("linear_g", "proj_g", "g")), _get_linear(src, ("linear_o", "proj_o", "o"))]):
                     flags |= int(OpFlag.TRIATTN_HAS_BIAS)
+        if has_opm:
+            opm = _get_blk_sub(blk, _OPM_ATTRS)
+            if opm is not None:
+                if _has_bias_param(opm, _OPM_LR_BIAS_ATTRS):
+                    flags |= int(OpFlag.OPM_HAS_LR_BIAS)
+                if _has_bias_param(opm, _OPM_OUT_BIAS_ATTRS):
+                    flags |= int(OpFlag.OPM_HAS_OUT_BIAS)
         if has_apb:
             apb = _get_sub(blk, _APB_ATTRS)
             if apb is not None:
@@ -960,6 +1039,64 @@ def patch_module(
                 )
                 if not dtype_ok:
                     return _decline(op_name, dt_reason)
+                if z_in.device.type == "mps":
+                    if (
+                        self_mod.training
+                        or _autograd_active(torch)
+                        or (bool(torch.is_grad_enabled()) and (z_in.requires_grad or s_in.requires_grad))
+                    ):
+                        return _decline(op_name, "mps_training_or_grad_disabled")
+                    if s_in.dtype != z_in.dtype or z_in.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                        return _decline(op_name, "mps_dtype_mismatch")
+                    _mps_mask_flags, mps_mask_class = _resolve_op_mask_flags_and_class(
+                        pair_mask=pair_mask,
+                        seq_mask=seq_mask,
+                        pair_mask_was_none=False,
+                        seq_mask_was_none=sm_was_none,
+                        has_seq_mask=True,
+                        allow_uncached_inference_scan=True,
+                    )
+                    if not _is_pair_mask_supported_for_native(mps_mask_class):
+                        return _decline(op_name, f"mask:{mps_mask_class}")
+                    if mps_mask_class != "all_valid" and _has_fully_masked_attention_row(
+                        pair_mask, None if sm_was_none else seq_mask
+                    ):
+                        return _decline(op_name, "mask:fully_masked_row")
+                    try:
+                        from ariax_formers.metal import _mps_dispatch
+
+                        mps_res = _mps_dispatch.dispatch_plugin_pair_stack(
+                            "pairformer",
+                            self_mod,
+                            {"s": s_in, "z": z_in, "pair_mask": pair_mask, "seq_mask": None if sm_was_none else seq_mask},
+                            weights=_extract_boltzgen_tensors(self_mod, spec),
+                            n_blocks=spec.n_blocks,
+                            op_flags=spec.op_flags,
+                            h_tri=spec.h_tri,
+                            d_tri=spec.d_tri,
+                            h_s=spec.h_s,
+                            d_s=spec.d_s,
+                            eps=spec.eps_norm,
+                            norm_has_offset=spec.norm_has_offset,
+                            attn_mask_bias=spec.attn_mask_bias,
+                        )
+                    except Exception:
+                        mps_res = None
+                    if mps_res is None:
+                        return _decline(op_name, "mps_unsupported")
+                    s_out_m, z_out_m = mps_res
+                    s_out_m = _restore_tensor_dtype(s_out_m, orig_s_dt)
+                    z_out_m = _restore_tensor_dtype(z_out_m, orig_z_dt)
+                    out_m = maybe_verify_output(
+                        "boltzgen",
+                        op_name,
+                        self_mod,
+                        lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
+                        (s_out_m, z_out_m),
+                    )
+                    if not is_verify_declined("boltzgen", op_name, self_mod):
+                        record_dispatch("boltzgen", op_name, "mps")
+                    return out_m
                 eff_arch = _resolve_cuda_arch_for_device(z_in.device)
                 if eff_arch is None:
                     return _decline(op_name, "unsupported_cuda_arch")
@@ -1070,6 +1207,57 @@ def patch_module(
             )
             if not dtype_ok:
                 return _decline(op_name, dt_reason)
+            if z_in.device.type == "mps":
+                if (
+                    self_mod.training
+                    or _autograd_active(torch)
+                    or (bool(torch.is_grad_enabled()) and z_in.requires_grad)
+                ):
+                    return _decline(op_name, "mps_training_or_grad_disabled")
+                if z_in.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                    return _decline(op_name, "mps_dtype_mismatch")
+                _mps_mask_flags, mps_mask_class = _resolve_op_mask_flags_and_class(
+                    pair_mask=pair_mask,
+                    pair_mask_was_none=False,
+                    has_seq_mask=False,
+                    allow_separable_padded=False,
+                    allow_uncached_inference_scan=True,
+                )
+                if not _is_pair_mask_supported_for_native(mps_mask_class):
+                    return _decline(op_name, f"mask:{mps_mask_class}")
+                if mps_mask_class != "all_valid" and _has_fully_masked_attention_row(pair_mask):
+                    return _decline(op_name, "mask:fully_masked_row")
+                try:
+                    from ariax_formers.metal import _mps_dispatch
+
+                    mps_res = _mps_dispatch.dispatch_plugin_pair_stack(
+                        "pair_only",
+                        self_mod,
+                        {"z": z_in, "pair_mask": pair_mask},
+                        weights=_extract_boltzgen_tensors(self_mod, spec),
+                        n_blocks=spec.n_blocks,
+                        op_flags=spec.op_flags,
+                        h_tri=spec.h_tri,
+                        d_tri=spec.d_tri,
+                        eps=spec.eps_norm,
+                        norm_has_offset=spec.norm_has_offset,
+                        attn_mask_bias=spec.attn_mask_bias,
+                    )
+                except Exception:
+                    mps_res = None
+                if mps_res is None:
+                    return _decline(op_name, "mps_unsupported")
+                z_out_m = _restore_tensor_dtype(mps_res, orig_z_dt)
+                out_m = maybe_verify_output(
+                    "boltzgen",
+                    op_name,
+                    self_mod,
+                    lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
+                    z_out_m,
+                )
+                if not is_verify_declined("boltzgen", op_name, self_mod):
+                    record_dispatch("boltzgen", op_name, "mps")
+                return out_m
             eff_arch = _resolve_cuda_arch_for_device(z_in.device)
             if eff_arch is None:
                 return _decline(op_name, "unsupported_cuda_arch")
@@ -1170,6 +1358,7 @@ def patch_module(
     if captured_orig:
         _attach_weak_wrapped(mod, "forward", captured_orig[0], orig_kind)
     _ORIGINAL_INST_FORWARDS[mod] = orig_token
+    _record_module_cache(mod, active_cache)
     return PatchResult(
         "boltzgen",
         active=True,
@@ -1182,21 +1371,736 @@ def unpatch_module(mod: Any) -> PatchResult:
     """Restore original ``forward`` on a patched BoltzGen module instance."""
     removed_pm = unpatch_instance_method(mod, "forward", "boltzgen")
     saved = _ORIGINAL_INST_FORWARDS.pop(mod, None)
-    if not removed_pm and saved is None:
+    with _STATE_LOCK:
+        tracked_caches = _MODULE_CACHES.pop(mod, None)
+        _AUTO_PATCHED_INSTANCES.discard(mod)
+    if not removed_pm and saved is None and not tracked_caches:
         return PatchResult("boltzgen", active=False, reason="not_patched")
     if not removed_pm and saved is not None:
         _restore_orig_forward(mod, saved)
+    _evict_module_caches(mod, tracked_caches)
+    return PatchResult("boltzgen", active=False, reason="unpatched")
+
+
+@dataclass(frozen=True)
+class BoltzGenMSASpec:
+    """Detected structural spec for a BoltzGen ``MSAModule`` (``miniformer_blocks=False``)."""
+
+    n_blocks: int
+    c_z: int
+    c_z_mid: int
+    c_m: int
+    c_opm: int
+    h_tri: int
+    d_tri: int
+    h_msa: int
+    d_msa: int
+    pair_trans_hidden: int
+    msa_trans_hidden: int
+    trans_factor: int
+    op_flags: int
+    norm_has_offset: bool
+    eps_norm: float
+    attn_mask_bias: float
+
+
+def _check_norm_compat(norm: Any, expected_has_off: bool, expected_eps: float) -> bool:
+    if norm is None:
+        return True
+    has_off = getattr(norm, "bias", None) is not None
+    eps = _infer_norm_eps(norm, 1e-5)
+    return has_off == expected_has_off and eps == expected_eps
+
+
+def check_boltzgen_msa_compatibility(mod: Any) -> tuple[bool, str]:
+    """Return ``(compatible, reason)`` for a BoltzGen ``MSAModule`` across ALL blocks."""
+    import torch.nn as nn
+
+    if not isinstance(mod, nn.Module):
+        return False, "not_a_module"
+    if bool(getattr(mod, "post_layer_norm", False)):
+        return False, "post_layer_norm_unsupported"
+    layers = _get_layers(mod)
+    if layers is None:
+        return False, "missing_layers"
+    msa_blocks_attr = getattr(mod, "msa_blocks", None)
+    if isinstance(msa_blocks_attr, int) and not isinstance(msa_blocks_attr, bool) and msa_blocks_attr != len(layers):
+        return False, "msa_blocks_mismatch"
+    if _get_linear(mod, ("msa_proj", "linear_no_bias_m")) is None or _get_linear(mod, ("s_proj", "linear_no_bias_s")) is None:
+        return False, "missing_msa_projections"
+
+    for blk in layers:
+        if _is_miniformer_or_mini_trimul(blk):
+            return False, "miniformer_blocks_in_msa_unsupported"
+        pf = _get_sub(blk, ("pairformer_layer",))
+        if pf is not None and _is_miniformer_or_mini_trimul(pf):
+            return False, "miniformer_blocks_in_msa_unsupported"
+        if bool(getattr(blk, "post_layer_norm", False)) or (pf is not None and bool(getattr(pf, "post_layer_norm", False))):
+            return False, "post_layer_norm_unsupported"
+        for target in (blk, pf):
+            if target is None:
+                continue
+            z_post_norm = getattr(target, "z_post_norm", None)
+            if z_post_norm is not None and not isinstance(z_post_norm, nn.Identity):
+                return False, "z_post_norm_not_identity"
+            s_post_norm = getattr(target, "s_post_norm", None)
+            if s_post_norm is not None and not isinstance(s_post_norm, nn.Identity):
+                return False, "s_post_norm_not_identity"
+
+    flags_ok, flags_reason = _check_block_unsupported_flags(mod, layers, is_pairformer=False)
+    if not flags_ok:
+        return False, flags_reason
+
+    blk0 = layers[0]
+    opm0 = _get_blk_sub(blk0, _OPM_ATTRS)
+    pwa0 = _get_blk_sub(blk0, _PWA_ATTRS)
+    tm0 = _get_blk_sub(blk0, _TM_ATTRS)
+    tm_out0 = _get_blk_sub(blk0, _TM_OUT_ATTRS)
+    tm_in0 = _get_blk_sub(blk0, _TM_IN_ATTRS)
+    ta_start0 = _get_blk_sub(blk0, _TA_START_ATTRS)
+    ta_end0 = _get_blk_sub(blk0, _TA_END_ATTRS)
+    tz0 = _get_blk_sub(blk0, _TZ_ATTRS)
+    if not (opm0 and pwa0 and tm_out0 and tm_in0 and ta_start0 and ta_end0 and tz0):
+        return False, "missing_msa_submodules"
+    if _is_miniformer_or_mini_trimul(tm_out0) or _is_miniformer_or_mini_trimul(tm_in0):
+        return False, "miniformer_blocks_in_msa_unsupported"
+    if _is_double_gated_transition(tz0) or (tm0 is not None and _is_double_gated_transition(tm0)):
+        return False, "boltzgen_double_gated_transition_unsupported"
+    if not _is_swiglu_transition(tz0):
+        return False, "pair_transition_not_swiglu"
+    if tm0 is not None and not _is_swiglu_transition(tm0):
+        return False, "msa_transition_not_swiglu"
+
+    o_lin0 = _get_trimul_out_lin(tm_out0)
+    ta_b0 = _get_triattn_b(ta_start0)
+    ta_q0 = _get_triattn_q(ta_start0)
+    opm_a0 = _get_linear(opm0, ("proj_a", "linear_a", "a"))
+    opm_b0 = _get_linear(opm0, ("proj_b", "linear_b", "b"))
+    opm_o0 = _get_linear(opm0, ("proj_o", "linear_o", "o"))
+    pwa_v0 = _get_linear(pwa0, ("proj_v", "proj_m", "linear_v", "v"))
+    pwa_g0 = _get_linear(pwa0, ("proj_g", "linear_g", "g"))
+    pwa_b0 = _get_linear(pwa0, ("proj_z", "linear_b", "b"))
+    pwa_o0 = _get_linear(pwa0, ("proj_o", "linear_o", "o"))
+    tz_a0 = _get_linear(tz0, ("fc1", "w_a", "linear_a", "proj_a", "a"))
+    tz_f0 = _get_linear(tz0, ("proj_ab", "fc_in", "w_in"))
+    if None in (o_lin0, ta_b0, ta_q0, opm_a0, opm_b0, opm_o0, pwa_v0, pwa_g0, pwa_b0, pwa_o0):
+        return False, "missing_msa_submodules"
+    assert o_lin0 is not None and ta_b0 is not None and ta_q0 is not None
+    assert opm_a0 is not None and opm_b0 is not None and opm_o0 is not None
+    assert pwa_v0 is not None and pwa_b0 is not None
+
+    c_z0 = int(o_lin0.out_features)
+    c_z_mid0 = int(o_lin0.in_features)
+    h_tri0 = int(ta_b0.out_features)
+    hd_tri0 = int(ta_q0.out_features)
+    c_m0 = int(opm_a0.in_features)
+    c_opm0 = int(opm_a0.out_features)
+    h_msa0 = int(pwa_b0.out_features)
+    hd_msa0 = int(pwa_v0.out_features)
+    pt_hidden0 = int(tz_a0.out_features) if tz_a0 is not None else (int(tz_f0.out_features) // 2 if tz_f0 else 0)
+    if (
+        c_z0 <= 0
+        or c_z_mid0 <= 0
+        or h_tri0 <= 0
+        or hd_tri0 <= 0
+        or (hd_tri0 % h_tri0) != 0
+        or c_m0 <= 0
+        or c_opm0 <= 0
+        or int(opm_b0.out_features) != c_opm0
+        or int(opm_o0.in_features) != c_opm0 * c_opm0
+        or int(opm_o0.out_features) != c_z0
+        or h_msa0 <= 0
+        or hd_msa0 <= 0
+        or (hd_msa0 % h_msa0) != 0
+        or pt_hidden0 <= 0
+    ):
+        return False, "invalid_msa_dims"
+    tf0 = _infer_trans_factor(pt_hidden0, c_z0)
+    if tf0 is None:
+        return False, "unsupported_trans_factor"
+    mt_hidden0 = 0
+    if tm0 is not None:
+        tm_a0 = _get_linear(tm0, ("fc1", "w_a", "linear_a", "proj_a", "a"))
+        tm_f0 = _get_linear(tm0, ("proj_ab", "fc_in", "w_in"))
+        mt_hidden0 = int(tm_a0.out_features) if tm_a0 is not None else (int(tm_f0.out_features) // 2 if tm_f0 else 0)
+        if _validate_trans_factor(c_m0, mt_hidden0, tf0) is None:
+            return False, "unsupported_trans_factor"
+
+    norm_in0 = _get_norm(tm_out0, ("norm_in", "layer_norm_in", "ln_in"))
+    has_off0 = True if norm_in0 is None else getattr(norm_in0, "bias", None) is not None
+    eps0 = _infer_norm_eps(norm_in0 if norm_in0 is not None else tm_out0, 1e-5)
+
+    n_blocks = len(layers)
+    for i, blk in enumerate(layers):
+        b_opm = _get_blk_sub(blk, _OPM_ATTRS)
+        b_pwa = _get_blk_sub(blk, _PWA_ATTRS)
+        b_tm = _get_blk_sub(blk, _TM_ATTRS)
+        b_tmo = _get_blk_sub(blk, _TM_OUT_ATTRS)
+        b_tmi = _get_blk_sub(blk, _TM_IN_ATTRS)
+        b_tas = _get_blk_sub(blk, _TA_START_ATTRS)
+        b_tae = _get_blk_sub(blk, _TA_END_ATTRS)
+        b_tz = _get_blk_sub(blk, _TZ_ATTRS)
+        if not (b_opm and b_tmo and b_tmi and b_tas and b_tae and b_tz):
+            return False, "missing_msa_submodules"
+        if _is_miniformer_or_mini_trimul(b_tmo) or _is_miniformer_or_mini_trimul(b_tmi):
+            return False, "miniformer_blocks_in_msa_unsupported"
+        if _is_double_gated_transition(b_tz) or (b_tm is not None and _is_double_gated_transition(b_tm)):
+            return False, "boltzgen_double_gated_transition_unsupported"
+        if not _is_swiglu_transition(b_tz):
+            return False, "pair_transition_not_swiglu"
+        bo = _get_trimul_out_lin(b_tmo)
+        bb = _get_triattn_b(b_tas)
+        bq = _get_triattn_q(b_tas)
+        boa = _get_linear(b_opm, ("proj_a", "linear_a", "a"))
+        bob = _get_linear(b_opm, ("proj_b", "linear_b", "b"))
+        boo = _get_linear(b_opm, ("proj_o", "linear_o", "o"))
+        btz_a = _get_linear(b_tz, ("fc1", "w_a", "linear_a", "proj_a", "a"))
+        btz_f = _get_linear(b_tz, ("proj_ab", "fc_in", "w_in"))
+        bpt_h = int(btz_a.out_features) if btz_a is not None else (int(btz_f.out_features) // 2 if btz_f else 0)
+        if None in (bo, bb, bq, boa, bob, boo):
+            return False, "missing_msa_submodules"
+        assert bo is not None and bb is not None and bq is not None
+        assert boa is not None and bob is not None and boo is not None
+        if (
+            int(bo.out_features) != c_z0
+            or int(bo.in_features) != c_z_mid0
+            or int(bb.out_features) != h_tri0
+            or int(bq.out_features) != hd_tri0
+            or bpt_h != pt_hidden0
+            or int(boa.in_features) != c_m0
+            or int(boa.out_features) != c_opm0
+            or int(bob.out_features) != c_opm0
+            or int(boo.in_features) != c_opm0 * c_opm0
+            or int(boo.out_features) != c_z0
+        ):
+            return False, "heterogeneous_block_dims"
+        for norm in (
+            _get_norm(b_tmo, ("norm_in", "layer_norm_in", "ln_in")),
+            _get_norm(b_tmo, ("norm_out", "layer_norm_out", "ln_out")),
+            _get_norm(b_tmi, ("norm_in", "layer_norm_in", "ln_in")),
+            _get_norm(b_tmi, ("norm_out", "layer_norm_out", "ln_out")),
+            _get_norm(b_tas, ("layer_norm", "norm", "ln")),
+            _get_norm(b_tae, ("layer_norm", "norm", "ln")),
+            _get_norm(b_tz, ("norm", "layer_norm", "ln")),
+            _get_norm(b_opm, ("norm", "layer_norm", "ln")),
+        ):
+            if not _check_norm_compat(norm, has_off0, eps0):
+                return False, "heterogeneous_block_dims"
+        if i == n_blocks - 1 and b_pwa is None and b_tm is None:
+            continue
+        if b_pwa is None:
+            return False, "missing_msa_submodules"
+        bpv = _get_linear(b_pwa, ("proj_v", "proj_m", "linear_v", "v"))
+        bpg = _get_linear(b_pwa, ("proj_g", "linear_g", "g"))
+        bpb = _get_linear(b_pwa, ("proj_z", "linear_b", "b"))
+        bpo = _get_linear(b_pwa, ("proj_o", "linear_o", "o"))
+        if (
+            None in (bpv, bpg, bpb, bpo)
+            or int(bpb.out_features) != h_msa0
+            or int(bpv.out_features) != hd_msa0
+        ):
+            return False, "heterogeneous_block_dims"
+        for norm in (
+            _get_norm(b_pwa, ("norm_m", "layer_norm_m", "ln_m", "layernorm_m")),
+            _get_norm(b_pwa, ("norm_z", "layer_norm_z", "ln_z", "layernorm_z")),
+        ):
+            if not _check_norm_compat(norm, has_off0, eps0):
+                return False, "heterogeneous_block_dims"
+        if tm0 is not None:
+            if b_tm is None or not _is_swiglu_transition(b_tm):
+                return False, "msa_transition_not_swiglu"
+            btm_a = _get_linear(b_tm, ("fc1", "w_a", "linear_a", "proj_a", "a"))
+            btm_f = _get_linear(b_tm, ("proj_ab", "fc_in", "w_in"))
+            bmt_h = int(btm_a.out_features) if btm_a is not None else (int(btm_f.out_features) // 2 if btm_f else 0)
+            if bmt_h != mt_hidden0 or not _check_norm_compat(
+                _get_norm(b_tm, ("norm", "layer_norm", "ln")), has_off0, eps0
+            ):
+                return False, "heterogeneous_block_dims"
+        elif b_tm is not None:
+            return False, "heterogeneous_block_dims"
+    return True, "ok"
+
+
+def detect_boltzgen_msa_module(mod: Any) -> BoltzGenMSASpec | None:
+    """Detect a compatible BoltzGen ``MSAModule`` (``miniformer_blocks=False``)."""
+    from ariax_formers.torch.ops import OpFlag
+
+    ok, _ = check_boltzgen_msa_compatibility(mod)
+    if not ok:
+        return None
+    layers = _get_layers(mod)
+    assert layers is not None
+    blk0 = layers[0]
+    opm0 = _get_blk_sub(blk0, _OPM_ATTRS)
+    pwa0 = _get_blk_sub(blk0, _PWA_ATTRS)
+    tm0 = _get_blk_sub(blk0, _TM_ATTRS)
+    tm_out0 = _get_blk_sub(blk0, _TM_OUT_ATTRS)
+    ta_start0 = _get_blk_sub(blk0, _TA_START_ATTRS)
+    tz0 = _get_blk_sub(blk0, _TZ_ATTRS)
+    assert opm0 is not None and pwa0 is not None and tm_out0 is not None and ta_start0 is not None and tz0 is not None
+
+    o_lin = _get_trimul_out_lin(tm_out0)
+    ta_b = _get_triattn_b(ta_start0)
+    ta_q = _get_triattn_q(ta_start0)
+    opm_a = _get_linear(opm0, ("proj_a", "linear_a", "a"))
+    pwa_v = _get_linear(pwa0, ("proj_v", "proj_m", "linear_v", "v"))
+    pwa_b = _get_linear(pwa0, ("proj_z", "linear_b", "b"))
+    tz_a = _get_linear(tz0, ("fc1", "w_a", "linear_a", "proj_a", "a"))
+    tz_f = _get_linear(tz0, ("proj_ab", "fc_in", "w_in"))
+    assert o_lin is not None and ta_b is not None and ta_q is not None
+    assert opm_a is not None and pwa_v is not None and pwa_b is not None
+
+    c_z = int(o_lin.out_features)
+    c_z_mid = int(o_lin.in_features)
+    h_tri = int(ta_b.out_features)
+    d_tri = int(ta_q.out_features) // h_tri
+    c_m = int(opm_a.in_features)
+    c_opm = int(opm_a.out_features)
+    h_msa = int(pwa_b.out_features)
+    d_msa = int(pwa_v.out_features) // h_msa
+    pt_hidden = int(tz_a.out_features) if tz_a is not None else int(tz_f.out_features) // 2
+    tf = _infer_trans_factor(pt_hidden, c_z)
+    if tf is None:
+        return None
+    mt_hidden = 0
+    if tm0 is not None:
+        tm_a = _get_linear(tm0, ("fc1", "w_a", "linear_a", "proj_a", "a"))
+        tm_f = _get_linear(tm0, ("proj_ab", "fc_in", "w_in"))
+        mt_hidden = int(tm_a.out_features) if tm_a is not None else int(tm_f.out_features) // 2
+    norm_in = _get_norm(tm_out0, ("norm_in", "layer_norm_in", "ln_in"))
+    has_off = True if norm_in is None else getattr(norm_in, "bias", None) is not None
+    eps = _infer_norm_eps(norm_in if norm_in is not None else tm_out0, 1e-5)
+
+    # Verified in boltzgen/model/layers/outer_product_mean.py:106-109 (z = (z / mask_sum).to(m); proj_o(z))
+    # and boltzgen/model/modules/trunk.py:790-811 (PWA -> msa_transition -> OPM -> pairformer_layer).
+    msa_opm_after_pwa_flag = getattr(OpFlag, "MSA_OPM_AFTER_PWA", None)
+    if msa_opm_after_pwa_flag is None:
+        return None
+    flags = int(OpFlag.TRANS_SWIGLU | OpFlag.OPM_BIAS_AFTER_MEAN | msa_opm_after_pwa_flag)
+    last_blk = layers[-1]
+    if _get_blk_sub(last_blk, _PWA_ATTRS) is None and _get_blk_sub(last_blk, _TM_ATTRS) is None:
+        flags |= int(OpFlag.MSA_SKIP_LAST_M_UPDATE)
+    flags |= _detect_bg_bias_flags(layers, has_apb=False, has_opm=True)
+    return BoltzGenMSASpec(
+        n_blocks=len(layers),
+        c_z=c_z,
+        c_z_mid=c_z_mid,
+        c_m=c_m,
+        c_opm=c_opm,
+        h_tri=h_tri,
+        d_tri=d_tri,
+        h_msa=h_msa,
+        d_msa=d_msa,
+        pair_trans_hidden=pt_hidden,
+        msa_trans_hidden=mt_hidden,
+        trans_factor=tf,
+        op_flags=flags,
+        norm_has_offset=has_off,
+        eps_norm=eps,
+        attn_mask_bias=-1e6,
+    )
+
+
+def _extract_boltzgen_msa_tensors(mod: Any, spec: BoltzGenMSASpec) -> dict[str, Any]:
+    layers = _get_layers(mod)
+    assert layers is not None
+    _ = spec
+    tensors: dict[str, Any] = {}
+    for i, blk in enumerate(layers):
+        p = f"b{i}"
+        opm = _get_blk_sub(blk, _OPM_ATTRS)
+        pwa = _get_blk_sub(blk, _PWA_ATTRS)
+        tm = _get_blk_sub(blk, _TM_ATTRS)
+        assert opm is not None
+        _extract_opm(tensors, f"{p}.opm", opm)
+        if pwa is not None:
+            _extract_pwa(tensors, f"{p}.pwa", pwa)
+        if tm is not None:
+            _extract_bg_transition(tensors, f"{p}.tm", tm)
+        _extract_bg_trimul(tensors, f"{p}.tm_out", _get_blk_sub(blk, _TM_OUT_ATTRS))
+        _extract_bg_trimul(tensors, f"{p}.tm_in", _get_blk_sub(blk, _TM_IN_ATTRS))
+        _extract_bg_triattn(tensors, f"{p}.ta_start", _get_blk_sub(blk, _TA_START_ATTRS))
+        _extract_bg_triattn(tensors, f"{p}.ta_end", _get_blk_sub(blk, _TA_END_ATTRS))
+        _extract_bg_transition(tensors, f"{p}.tz", _get_blk_sub(blk, _TZ_ATTRS))
+    return tensors
+
+
+_VALID_BG_MSA_MASK_DTYPES_NAMES = ("bool", "uint8", "float16", "bfloat16", "float32")
+
+
+def _validate_bg_msa_precomputed(
+    precomputed: Any,
+    z: Any,
+    spec: BoltzGenMSASpec,
+) -> tuple[tuple[Any, Any, Any] | None, str]:
+    import torch
+
+    if not isinstance(precomputed, (tuple, list)) or len(precomputed) != 3:
+        return None, "invalid_precomputed"
+    m, token_mask, msa_mask = precomputed
+    if not all(isinstance(x, torch.Tensor) for x in (m, token_mask, msa_mask)):
+        return None, "invalid_precomputed"
+    if z.ndim != 4 or m.ndim != 4 or token_mask.ndim != 3 or msa_mask.ndim != 3:
+        return None, "invalid_precomputed_shape"
+    b_sz, n_tok, n_tok2, c_z_in = z.shape
+    if n_tok != n_tok2 or int(c_z_in) != spec.c_z:
+        return None, "invalid_precomputed_shape"
+    if (
+        int(m.shape[0]) != int(b_sz)
+        or int(m.shape[1]) <= 0
+        or int(m.shape[2]) != int(n_tok)
+        or int(m.shape[3]) != spec.c_m
+    ):
+        return None, "invalid_precomputed_shape"
+    if (
+        tuple(token_mask.shape) != (int(b_sz), int(n_tok), int(n_tok))
+        or tuple(msa_mask.shape) != (int(b_sz), int(m.shape[1]), int(n_tok))
+    ):
+        return None, "invalid_precomputed_shape"
+    if m.device != z.device or token_mask.device != z.device or msa_mask.device != z.device:
+        return None, "invalid_precomputed_device"
+    valid_act = (torch.float16, torch.bfloat16, torch.float32)
+    valid_mask = tuple(getattr(torch, name) for name in _VALID_BG_MSA_MASK_DTYPES_NAMES)
+    if m.dtype not in valid_act or z.dtype not in valid_act or m.dtype != z.dtype:
+        return None, "invalid_precomputed_dtype"
+    if token_mask.dtype not in valid_mask or msa_mask.dtype not in valid_mask:
+        return None, "invalid_precomputed_dtype"
+    pair_mask = token_mask.to(dtype=z.dtype) if token_mask.dtype in (torch.bool, torch.uint8) else token_mask
+    msa_mask_f = msa_mask.to(dtype=z.dtype) if msa_mask.dtype in (torch.bool, torch.uint8) else msa_mask
+    return (m, pair_mask, msa_mask_f), "ok"
+
+
+def _is_non_fp32_autocast_enabled(torch_mod: Any, device: Any) -> bool:
+    """Return True iff autocast is enabled for *device* with a non-FP32 dtype."""
+    amp_dev = getattr(device, "type", str(device))
     try:
-        from ariax_formers.torch.weight_cache import (
-            GLOBAL_BOLTZGEN_TENSOR_CACHE,
-            GLOBAL_TORCH_SLAB_CACHE,
+        is_enabled = getattr(torch_mod, "is_autocast_enabled", None)
+        if not callable(is_enabled):
+            return False
+        try:
+            active = bool(is_enabled(amp_dev))
+        except TypeError:
+            if amp_dev == "cpu":
+                cpu_fn = getattr(torch_mod, "is_autocast_cpu_enabled", None)
+                active = bool(cpu_fn()) if callable(cpu_fn) else False
+            else:
+                active = bool(is_enabled())
+        if not active:
+            return False
+        amp_dt = None
+        get_dt = getattr(torch_mod, "get_autocast_dtype", None)
+        if callable(get_dt):
+            try:
+                amp_dt = get_dt(amp_dev)
+            except TypeError:
+                amp_dt = None
+        if amp_dt is None:
+            if amp_dev == "cpu":
+                get_cpu_dt = getattr(torch_mod, "get_autocast_cpu_dtype", None)
+                amp_dt = get_cpu_dt() if callable(get_cpu_dt) else None
+            else:
+                get_gpu_dt = getattr(torch_mod, "get_autocast_gpu_dtype", None)
+                amp_dt = get_gpu_dt() if callable(get_gpu_dt) else None
+        if amp_dt is None:
+            return True
+        return amp_dt != torch_mod.float32
+    except Exception:
+        return True
+
+
+def _classify_boltzgen_msa_mask(msa_mask: Any, *, capturing: bool) -> str | None:
+    """Classify *msa_mask* as ``"all_valid"`` or non-all-valid without capture-unsafe syncs.
+
+    Falls back to ``_scan_single_mask_uncached`` when cached metadata is absent
+    (e.g. tensors created inside ``torch.inference_mode()``) and stream capture
+    is inactive.
+    """
+    msa_mm_cls = _classify_single_mask_all_valid(msa_mask)
+    if msa_mm_cls is None and not capturing:
+        msa_mm_cls = _scan_single_mask_uncached(msa_mask)
+    return msa_mm_cls
+
+
+def patch_boltzgen_msa(
+    mod: Any,
+    *,
+    strict: bool = False,
+    cache: Any | None = None,
+) -> PatchResult:
+    """Attach a deepcopy-safe, reversible zero-patch wrapper onto a BoltzGen ``MSAModule``."""
+    import torch
+    from ariax_formers.torch.ops import ModelKind, OpFlag, pack_pairformer_slab
+    from ariax_formers.torch.weight_cache import GLOBAL_TORCH_SLAB_CACHE
+
+    active_cache = GLOBAL_TORCH_SLAB_CACHE if cache is None else cache
+    if is_instance_method_patched(mod, "forward", owner_plugin="boltzgen"):
+        return PatchResult(
+            "boltzgen",
+            active=True,
+            reason="already_patched",
+            patched_symbols=(f"{type(mod).__name__}.forward",),
         )
 
-        GLOBAL_TORCH_SLAB_CACHE.invalidate(mod)
-        GLOBAL_BOLTZGEN_TENSOR_CACHE.evict_module(mod, remove_hook=True)
-    except ImportError:
-        pass
-    return PatchResult("boltzgen", active=False, reason="unpatched")
+    ok, reason = check_boltzgen_msa_compatibility(mod)
+    if not ok:
+        record_decline("boltzgen", "msa_module_fwd", reason)
+        if strict:
+            raise ValueError(f"BoltzGen MSAModule {type(mod).__name__} rejected: {reason}")
+        return PatchResult("boltzgen", active=False, reason=reason)
+
+    spec = detect_boltzgen_msa_module(mod)
+    if spec is None:
+        record_decline("boltzgen", "msa_module_fwd", "structural_signature_mismatch")
+        if strict:
+            raise ValueError(f"Module {type(mod).__name__} does not match BoltzGen MSAModule signature")
+        return PatchResult("boltzgen", active=False, reason="structural_signature_mismatch")
+
+    orig_kind = _capture_orig_kind(mod, "forward")
+    orig_token = _capture_orig_forward(mod)
+    captured_orig: list[Any] = []
+
+    def _wrapper_factory(orig_attr: Any) -> Any:
+        captured_orig.append(orig_attr)
+        target_for_meta = orig_attr.__func__ if isinstance(orig_attr, types.MethodType) else orig_attr
+
+        def _wrapped(self_mod: Any, *args: Any, **kwargs: Any) -> Any:
+            op_name = "msa_module_fwd"
+
+            def _decline(dec_reason: str) -> Any:
+                record_decline("boltzgen", op_name, dec_reason)
+                return _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, kwargs)
+
+            if not native_trunk_enabled():
+                return _decline("disabled_by_env")
+            if self_mod.training:
+                return _decline("training_or_trainable")
+            if is_verify_declined("boltzgen", op_name, self_mod):
+                return _decline("verify_mismatch_cached")
+            if _module_has_live_descendant_hooks(self_mod):
+                return _decline("descendant_hook")
+
+            bind_fn, bind_inst = _get_orig_sig_target(orig_attr, orig_kind, self_mod)
+            bound, bind_reason = bind_strict_reason(
+                bind_fn, bind_inst, args, kwargs, contract=_BG_MSA_CONTRACT
+            )
+            if bound is None:
+                return _decline(f"contract:{bind_reason}")
+            z = bound.values.get("z")
+            emb = bound.values.get("emb")
+            feats = bound.values.get("feats")
+            precomputed = bound.values.get("precomputed")
+            if not isinstance(z, torch.Tensor):
+                return _decline("non_tensor_inputs")
+            grad_on = _autograd_active(torch)
+            if grad_on and any(p.requires_grad for p in self_mod.parameters()):
+                return _decline("param_requires_grad")
+            if grad_on and z.requires_grad:
+                return _decline("input_requires_grad")
+            if z.device.type == "mps":
+                # BoltzGen OuterProductMean requires clamp(mask_sum, min=1) and opm_eps=0.0,
+                # whereas Metal replaces nonpositive opm_eps with 1e-3. Decline early before
+                # running tensor preparation or mask scanning.
+                return _decline("mps_unsupported_exact_opm_denom")
+
+            if precomputed is not None:
+                parsed, pc_reason = _validate_bg_msa_precomputed(precomputed, z, spec)
+                if parsed is None:
+                    return _decline(pc_reason)
+                m, pair_mask, msa_mask = parsed
+                mm_was_none = False
+                pm_was_none = False
+                if grad_on and (m.requires_grad or pair_mask.requires_grad or msa_mask.requires_grad):
+                    return _decline("input_requires_grad")
+                if (
+                    z.dtype in (torch.bfloat16, torch.float16)
+                    or m.dtype in (torch.bfloat16, torch.float16)
+                    or _is_non_fp32_autocast_enabled(torch, z.device)
+                ):
+                    return _decline("msa_reduced_precision_fp32_residual_mismatch")
+            else:
+                if not isinstance(emb, torch.Tensor) or not isinstance(feats, Mapping):
+                    return _decline("non_tensor_inputs")
+                if grad_on and (
+                    emb.requires_grad
+                    or any(isinstance(v, torch.Tensor) and v.requires_grad for v in feats.values())
+                ):
+                    return _decline("input_requires_grad")
+                req_keys = ("msa", "has_deletion", "deletion_value", "msa_mask", "token_pad_mask")
+                if bool(getattr(self_mod, "use_paired_feature", False)):
+                    req_keys = req_keys + ("msa_paired",)
+                if not all(isinstance(feats.get(k), torch.Tensor) for k in req_keys):
+                    return _decline("msa_dict_missing_keys")
+                if (
+                    z.dtype in (torch.bfloat16, torch.float16)
+                    or _is_non_fp32_autocast_enabled(torch, z.device)
+                ):
+                    return _decline("msa_reduced_precision_fp32_residual_mismatch")
+                # Real BoltzGen precompute_msa_features uses token_pad_mask exclusively, never feats["pair_mask"].
+                feats_eff = {k: v for k, v in feats.items() if k != "pair_mask"}
+                prep = _prepare_dict_msa_inputs(
+                    self_mod,
+                    feats_eff,
+                    z,
+                    emb,
+                    msa_proj_names=("msa_proj", "linear_no_bias_m"),
+                    s_proj_names=("s_proj", "linear_no_bias_s"),
+                    subsample_flag_attr="subsample_msa",
+                    subsample_size_attr="num_subsampled_msa",
+                )
+                if prep is None:
+                    return _decline("msa_dict_prep_declined")
+                m, msa_mask, pair_mask, mm_was_none, pm_was_none = prep
+                if m.dtype in (torch.bfloat16, torch.float16):
+                    return _decline("msa_reduced_precision_fp32_residual_mismatch")
+
+            if not _supported_batch_and_masks(z, m=m, msa_mask=msa_mask, pair_mask=pair_mask):
+                return _decline("unsupported_batch_or_mask_shape")
+            if z.is_cuda and spec.c_opm != 32:
+                return _decline("cuda_opm_dim_unsupported")
+            can_acc, acc_reason = _can_accelerate_module(self_mod, z, m, msa_mask, pair_mask)
+            if not can_acc:
+                return _decline(acc_reason)
+            dtype_ok, (m_in, z_in), (_orig_m_dt, orig_z_dt), dt_reason = _prepare_cuda_bf16_inputs(
+                (m, z), allow_cast_fp32=False
+            )
+            if not dtype_ok:
+                return _decline(dt_reason)
+            eff_arch = _resolve_cuda_arch_for_device(z_in.device)
+            if eff_arch is None:
+                return _decline("unsupported_cuda_arch")
+
+            # Real BoltzGen OuterProductMean divides by mask_sum.clamp(min=1); opm_eps=0.0 is
+            # exact whenever every (i, j) pair has mask_sum >= 1.0.
+            # NOTE: CUDA MSAModule currently declines upstream in the #4 precision guards
+            # until an FP32-residual-compatible CUDA kernel exists; this helper preserves
+            # capture-safe inference-mode mask classification for CPU and future CUDA paths.
+            if mm_was_none:
+                msa_mm_cls: str | None = "all_valid"
+            else:
+                msa_mm_cls = _classify_boltzgen_msa_mask(
+                    msa_mask, capturing=_is_stream_capturing_device(z_in.device)
+                )
+            msa_mm_all_valid = msa_mm_cls == "all_valid"
+            if not msa_mm_all_valid:
+                if z_in.is_cuda:
+                    return _decline("opm_masked_cuda_unsupported")
+                mm_f = msa_mask.float()
+                if not bool((torch.einsum("...ni,...nj->...ij", mm_f, mm_f) >= 1.0).all().item()):
+                    return _decline("opm_zero_mask_sum_unsupported")
+            opm_eps = 0.0
+
+            mask_flags, mask_class = _resolve_op_mask_flags_and_class(
+                pair_mask=pair_mask,
+                msa_mask=msa_mask,
+                pair_mask_was_none=pm_was_none,
+                msa_mask_was_none=mm_was_none,
+                has_msa_mask=True,
+                allow_separable_padded=False,
+                allow_uncached_inference_scan=True,
+            )
+            if not _is_pair_mask_supported_for_native(mask_class):
+                return _decline(f"mask:{mask_class}")
+            call_flags = spec.op_flags | mask_flags
+            if mask_flags != int(getattr(OpFlag, "MASK_ALL_VALID", 1 << 17)):
+                call_flags |= int(getattr(OpFlag, "MASK_PRESERVE_INVALID_RESIDUAL", 1 << 19))
+            msa_mask_arg = msa_mask
+            if z_in.is_cuda and msa_mm_all_valid:
+                msa_mask_arg = torch.empty((0,), dtype=torch.uint8, device=z_in.device)
+            prec_pol = "bf16_ref" if z_in.device.type == "cpu" else "bf16"
+            params = list(self_mod.parameters())
+            blocked, cap_reason = _is_capturing_uncached(
+                self_mod,
+                params,
+                device=z_in.device,
+                arch_id=eff_arch,
+                precision_policy=prec_pol,
+                model_kind=int(ModelKind.MSA_PAIRFORMER),
+                op_flags=spec.op_flags,
+                cache=active_cache,
+            )
+            if blocked:
+                return _decline(cap_reason)
+            try:
+                entry = active_cache.get_or_build(
+                    self_mod,
+                    params,
+                    device=z_in.device,
+                    arch_id=eff_arch,
+                    precision_policy=prec_pol,
+                    model_kind=int(ModelKind.MSA_PAIRFORMER),
+                    op_flags=spec.op_flags,
+                    builder=lambda: pack_pairformer_slab(
+                        _extract_boltzgen_msa_tensors(self_mod, spec),
+                        device=z_in.device,
+                        model_kind=int(ModelKind.MSA_PAIRFORMER),
+                        op_flags=spec.op_flags,
+                        n_blocks=spec.n_blocks,
+                        c_z=spec.c_z,
+                        c_z_mid=spec.c_z_mid,
+                        c_s=0,
+                        c_m=spec.c_m,
+                        h_tri=spec.h_tri,
+                        d_tri=spec.d_tri,
+                        h_s=0,
+                        d_s=0,
+                        h_m=spec.h_msa,
+                        d_m=spec.d_msa,
+                        trans_factor=spec.trans_factor,
+                        eps_norm=spec.eps_norm,
+                        norm_has_offset=spec.norm_has_offset,
+                        arch_id=eff_arch,
+                        c_opm=spec.c_opm,
+                        opm_eps=opm_eps,
+                        attn_mask_bias=spec.attn_mask_bias,
+                    ),
+                )
+                ws = _get_non_inference_workspace(z_in.device)
+                _m_out, z_out, _ = torch.ops.ariax_formers.msa_module_fwd(
+                    m_in, z_in, msa_mask_arg, pair_mask, entry.slab, ws,
+                    int(ModelKind.MSA_PAIRFORMER), call_flags, spec.n_blocks, spec.c_z_mid,
+                    spec.c_opm, spec.h_tri, spec.d_tri, spec.h_msa, spec.d_msa,
+                    spec.pair_trans_hidden, spec.msa_trans_hidden,
+                    spec.eps_norm, opm_eps, spec.norm_has_offset, False,
+                )
+                z_out = _restore_tensor_dtype(z_out, orig_z_dt)
+            except Exception as exc:
+                logger.debug("boltzgen %s native dispatch failed, falling back: %s", op_name, exc)
+                return _decline(f"dispatch_error:{type(exc).__name__}")
+            out = maybe_verify_output(
+                "boltzgen",
+                op_name,
+                self_mod,
+                lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
+                z_out,
+            )
+            if not is_verify_declined("boltzgen", op_name, self_mod):
+                record_dispatch("boltzgen", op_name, "cuda" if z_in.is_cuda else "cpu")
+            return out
+
+        if callable(target_for_meta):
+            try:
+                functools.update_wrapper(_wrapped, target_for_meta)
+            except Exception:
+                pass
+        return _wrapped
+
+    if not is_instance_method_patched(mod, "forward", owner_plugin="boltzgen"):
+        unpatch_instance_method(mod, "forward", "boltzgen")
+    installed = patch_instance_method(
+        mod, "forward", _wrapper_factory, owner_plugin="boltzgen", strict=strict
+    )
+    if not installed:
+        return PatchResult("boltzgen", active=False, reason="patch_ownership_conflict")
+    if captured_orig:
+        _attach_weak_wrapped(mod, "forward", captured_orig[0], orig_kind)
+    _ORIGINAL_INST_FORWARDS[mod] = orig_token
+    _record_module_cache(mod, active_cache)
+    return PatchResult(
+        "boltzgen",
+        active=True,
+        reason="patched_msa",
+        patched_symbols=(f"{type(mod).__name__}.forward",),
+    )
 
 
 class BoltzGenPlugin(UpstreamPlugin):
@@ -1208,6 +2112,7 @@ class BoltzGenPlugin(UpstreamPlugin):
         "boltzgen.model.layers.miniformer",
         "boltzgen.model.layers.triangular",
         "boltzgen.model.layers.transition",
+        "boltzgen.model.modules.trunk",
         "boltzgen.model.modules.transformers",
         "boltzgen.model.modules.encoders",
         "boltzgen.model.loss.diffusion",
@@ -1272,6 +2177,50 @@ class BoltzGenPlugin(UpstreamPlugin):
                 if sym not in self._patched_symbols:
                     self._patched_symbols.append(sym)
                 patched.append(sym)
+
+            # Auto-hook BoltzGen MSAModule (miniformer_blocks=False -> msa_module_fwd;
+            # miniformer_blocks=True -> explicit decline so child MiniTriangularUpdate still runs).
+            try:
+                trunk_mod = importlib.import_module("boltzgen.model.modules.trunk")
+                msa_cls = getattr(trunk_mod, "MSAModule", None)
+                if isinstance(msa_cls, type) and hasattr(msa_cls, "forward"):
+                    found_any = True
+                    if id(msa_cls) not in seen_classes:
+                        seen_classes.add(id(msa_cls))
+                        if PATCH_MANAGER.get_owner(msa_cls, "forward") is None:
+                            def _make_bg_msa_wrapper(orig_msa: Any) -> Any:
+                                @functools.wraps(orig_msa)
+                                def _cls_bg_msa_forward(inst: Any, *args: Any, **kwargs: Any) -> Any:
+                                    if not is_instance_method_patched(inst, "forward"):
+                                        if not native_trunk_enabled():
+                                            return orig_msa(inst, *args, **kwargs)
+                                        ok_msa, msa_reason = check_boltzgen_msa_compatibility(inst)
+                                        if not ok_msa:
+                                            record_decline("boltzgen", "msa_module_fwd", msa_reason)
+                                            return orig_msa(inst, *args, **kwargs)
+                                        res = patch_boltzgen_msa(inst)
+                                        if res.active:
+                                            with _STATE_LOCK:
+                                                _AUTO_PATCHED_INSTANCES.add(inst)
+                                            return inst.forward(*args, **kwargs)
+                                        record_decline("boltzgen", "msa_module_fwd", res.reason)
+                                    return orig_msa(inst, *args, **kwargs)
+
+                                return _cls_bg_msa_forward
+
+                            PATCH_MANAGER.patch_attr_with(
+                                msa_cls,
+                                "forward",
+                                _make_bg_msa_wrapper,
+                                owner_plugin=self.name,
+                                allow_same_owner=True,
+                            )
+                            sym = "boltzgen.model.modules.trunk.MSAModule.forward"
+                            if sym not in self._patched_symbols:
+                                self._patched_symbols.append(sym)
+                            patched.append(sym)
+            except (ImportError, ModuleNotFoundError):
+                pass
 
             # Auto-hook certified BoltzGen specialized ops (Miniformer, MiniTriMul, CondTrans).
             for mod_name, cls_name, detect_fn, patch_fn in (
@@ -1344,6 +2293,11 @@ class BoltzGenPlugin(UpstreamPlugin):
                                         attn_mask_bias=-1e6,
                                     )
                                     if res.active:
+                                        from ariax_formers.torch.weight_cache import (
+                                            GLOBAL_TORCH_SLAB_CACHE,
+                                        )
+
+                                        _record_module_cache(inst, GLOBAL_TORCH_SLAB_CACHE)
                                         with _STATE_LOCK:
                                             _AUTO_PATCHED_INSTANCES.add(inst)
                                         return inst.forward(*args, **kwargs)
@@ -1400,6 +2354,11 @@ class BoltzGenPlugin(UpstreamPlugin):
                                 attn_mask_bias=-1e6,
                             )
                             if res.active:
+                                from ariax_formers.torch.weight_cache import (
+                                    GLOBAL_TORCH_SLAB_CACHE,
+                                )
+
+                                _record_module_cache(inst, GLOBAL_TORCH_SLAB_CACHE)
                                 with _STATE_LOCK:
                                     _AUTO_PATCHED_INSTANCES.add(inst)
                                 return inst.forward(*args, **kwargs)
@@ -1449,6 +2408,19 @@ class BoltzGenPlugin(UpstreamPlugin):
             _AUTO_PATCHED_INSTANCES.clear()
         for inst in insts:
             unpatch_module(inst)
+        with _STATE_LOCK:
+            rem_caches = [(inst, list(caches)) for inst, caches in _MODULE_CACHES.items()]
+        stale_insts = [
+            inst
+            for inst, _ in rem_caches
+            if not is_instance_method_patched(inst, "forward", owner_plugin=self.name)
+        ]
+        if stale_insts:
+            with _STATE_LOCK:
+                for inst in stale_insts:
+                    _MODULE_CACHES.pop(inst, None)
+        for inst, caches in rem_caches:
+            _evict_module_caches(inst, caches)
         try:
             from ariax_formers.plugins import boltz2 as _b2
 
@@ -2026,6 +2998,12 @@ def patch_boltzgen_mini_trimul(mod: Any) -> PatchResult:
     if not patch_instance_method(mod, "forward", _wrapper_factory, owner_plugin="boltzgen", strict=False):
         return PatchResult("boltzgen", active=False, reason="patch_ownership_conflict")
     _ORIGINAL_INST_FORWARDS[mod] = orig_token
+    try:
+        from ariax_formers.torch.weight_cache import GLOBAL_BOLTZGEN_TENSOR_CACHE
+
+        _record_module_cache(mod, GLOBAL_BOLTZGEN_TENSOR_CACHE)
+    except ImportError:
+        pass
     return PatchResult("boltzgen", active=True, reason="patched_boltzgen_mini_trimul", patched_symbols=(f"{type(mod).__name__}.forward",))
 
 
@@ -2124,6 +3102,10 @@ def patch_boltzgen_cond_trans(mod: Any) -> PatchResult:
                 )
                 if not dtype_ok:
                     return _decline(dt_reason)
+            if a_in.device.type == "mps":
+                # BoltzGen ConditionedTransitionBlock is double-gated (swish_gate + a_to_b),
+                # which afm_metal_cond_trans_v1 (standard SwiGLU) does not implement.
+                return _decline("mps_double_gated_cond_trans_unsupported")
             if _resolve_cuda_arch_for_device(a_in.device) is None:
                 return _decline("unsupported_cuda_arch")
             if a_in.ndim >= 2 and s_in.shape == a_in.shape:
@@ -2183,6 +3165,12 @@ def patch_boltzgen_cond_trans(mod: Any) -> PatchResult:
     if not patch_instance_method(mod, "forward", _wrapper_factory, owner_plugin="boltzgen", strict=False):
         return PatchResult("boltzgen", active=False, reason="patch_ownership_conflict")
     _ORIGINAL_INST_FORWARDS[mod] = orig_token
+    try:
+        from ariax_formers.torch.weight_cache import GLOBAL_BOLTZGEN_TENSOR_CACHE
+
+        _record_module_cache(mod, GLOBAL_BOLTZGEN_TENSOR_CACHE)
+    except ImportError:
+        pass
     return PatchResult("boltzgen", active=True, reason="patched_boltzgen_cond_trans", patched_symbols=(f"{type(mod).__name__}.forward",))
 
 
@@ -2312,18 +3300,22 @@ def patch_boltzgen_miniformer(mod: Any) -> PatchResult:
 
 
 __all__ = [
+    "BoltzGenMSASpec",
     "BoltzGenModuleSpec",
     "BoltzGenPlugin",
     "check_boltzgen_compatibility",
+    "check_boltzgen_msa_compatibility",
     "detect_boltzgen_cond_trans_module",
     "detect_boltzgen_diffusion_module",
     "detect_boltzgen_mini_trimul_module",
     "detect_boltzgen_miniformer_module",
     "detect_boltzgen_module",
+    "detect_boltzgen_msa_module",
     "patch_boltzgen",
     "patch_boltzgen_cond_trans",
     "patch_boltzgen_mini_trimul",
     "patch_boltzgen_miniformer",
+    "patch_boltzgen_msa",
     "patch_module",
     "unpatch_boltzgen",
     "unpatch_module",

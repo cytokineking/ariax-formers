@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Native SRAM-fused C=64 TemplatePairStack kernels (H=4, D_h=16, expand=2)
 // and empty-Extra-MSA helper kernels (C_z=128) for ariax-formers Wave 3C-1.

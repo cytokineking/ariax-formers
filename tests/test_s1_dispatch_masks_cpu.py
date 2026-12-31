@@ -81,10 +81,10 @@ def test_c_abi_mask_flags_route_enums_and_valid_mask():
     assert int(OpFlag.MASK_ALL_VALID) == (1 << 17)
     assert int(OpFlag.MASK_SEPARABLE_PADDED) == (1 << 18)
     assert int(OpFlag.MASK_PRESERVE_INVALID_RESIDUAL) == (1 << 19)
-    assert "#define AFM_PF_OP_VALID_MASK ((1ULL << 38) - 1ULL)" in api_h
+    assert "#define AFM_PF_OP_VALID_MASK ((1ULL << 39) - 1ULL)" in api_h
 
     defines = re.findall(r"#define\s+AFM_PF_OP_([A-Z0-9_]+)\s+\(1ULL\s*<<\s*(\d+)\)", api_h)
-    assert len(defines) == 38
+    assert len(defines) == 39
     for name, shift in defines:
         assert int(getattr(OpFlag, name)) == (1 << int(shift))
 
@@ -106,7 +106,9 @@ def test_c_abi_mask_flags_route_enums_and_valid_mask():
         flags=re.S,
     )
     assert m is not None
-    assert "cudaMemsetAsync" not in m.group(0)
+    # Hoisted ones_u8 memset must remain outside run_pair_stack_block (conditional Seam-1 tail pad memset lives at L1155).
+    assert "cudaMemsetAsync(ws, 1" not in m.group(0)
+    assert "cudaMemsetAsync(ones_ptr, 1" not in m.group(0)
     assert "tc2_trunk_get_arch_ops" not in m.group(0)
 
 
@@ -179,7 +181,11 @@ int main() {
   assert(afm_pf_query_sizes(&c, &sz) == AFM_PF_ERR_INVALID_ARG);
 
   c = make_cfg();
-  c.op_flags |= (1ULL << 38);
+  c.op_flags |= AFM_PF_OP_SINGLE_SEQ_FP32;
+  assert(afm_pf_query_sizes(&c, &sz) == AFM_PF_OK);
+
+  c = make_cfg();
+  c.op_flags |= (1ULL << 39);
   assert(afm_pf_query_sizes(&c, &sz) == AFM_PF_ERR_INVALID_ARG);
 
   // 3) Dispatch policy checks across masks, archs, norms, quirks, and geometry.

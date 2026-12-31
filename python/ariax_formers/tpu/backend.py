@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Multi-backend TPU adapter exposing Pallas Mosaic kernels and SKU policies.
 
@@ -356,31 +356,6 @@ def _tpu_precision_ok_for_bf16() -> bool:
     if not ok:
         return False
     return _env.resolve_tpu_precision() != "fp32"
-
-
-def _extract_tpu_act_mask_training(
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-    *,
-    act_keys: tuple[str, ...] = ("act", "left_act", "pair_act"),
-    mask_keys: tuple[str, ...] = ("mask", "left_mask", "pair_mask"),
-) -> tuple[Any, Any, bool, bool]:
-    act = args[0] if len(args) >= 1 else None
-    mask = args[1] if len(args) >= 2 else None
-    is_training = bool(args[2]) if len(args) >= 3 else bool(kwargs.get("is_training", False))
-    if act is None:
-        for key in act_keys:
-            if key in kwargs:
-                act = kwargs[key]
-                break
-    if mask is None:
-        for key in mask_keys:
-            if key in kwargs:
-                mask = kwargs[key]
-                break
-    if "is_training" in kwargs:
-        is_training = bool(kwargs["is_training"])
-    return act, mask, is_training, (act is not None and mask is not None)
 
 
 def _tpu_backend_env_eligible() -> bool:

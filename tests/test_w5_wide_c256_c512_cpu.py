@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave-5 (W5-C256-WIDE) CPU verification suite:
 - Static invariants (SMEM <= 49,152 B, zero stride-8 bias __ldg, zero forbidden APIs,
   zero float2 gamma/beta regs, zero axis-01 HBM transposes on TriAttn ending=1)
@@ -197,7 +197,7 @@ def test_w5_static_invariants_zero_stride8_and_smem_budgets():
         path = root / rel
         assert path.is_file(), f"Missing {path}"
         raw = path.read_text(encoding="utf-8")
-        assert "LicenseRef-AriaxBio-SAL-1.1" in raw, rel
+        assert "LicenseRef-AriaxBio-SAL-1.2" in raw, rel
         assert "foldjet" not in raw.lower(), rel
         code = _strip_cpp_comments(raw)
         hits = forbidden.findall(code)
@@ -250,16 +250,10 @@ def test_w5_static_invariants_zero_stride8_and_smem_budgets():
     for d_val, bk in ((32, 64), (64, 32)):
         smem_ta = 2 * bk * d_val * 2 + 2 * bk * d_val * 2 + 2 * 64 * bk * 2 + 2 * bk
         assert smem_ta <= MAX_SMEM_48K, f"TriAttn D={d_val} SMEM {smem_ta} > 48 KiB"
-    assert (2 * 64 * 32 * 2 * 2 + 2 * 64 * 64 * 2 + 128) == 32_896
-    assert (2 * 32 * 64 * 2 * 2 + 2 * 64 * 32 * 2 + 64) == 24_640
 
     for c_mid in range(64, 513, 64):
         smem_tn = c_mid * 34 * 2 + 2 * c_mid * 4
         assert smem_tn <= MAX_SMEM_48K, f"TriMul norm C_mid={c_mid} SMEM {smem_tn} > 48 KiB"
-    assert (512 * 34 * 2 + 2 * 512 * 4) == 38_912
-
-    assert (2 * 32 * 32 * 2 + 2 * 64 * 32 * 2 + 32 * 64 * 2 + 32 * 64 * 2) == 20_480
-    assert (2 * 32 * 32 * 2 + 2 * 64 * 32 * 2 + 32 * 64 * 2 + 32 * 64 + 64) == 18_496
 
     for c_z in (128, 256):
         kw = 2 * 64 * 64 * 2 if c_z == 128 else 2 * 64 * 32 * 2
@@ -988,7 +982,6 @@ def test_w5_odd_l_padding_and_scratch_sizing():
     # Verify in-place E4M3 64B slot layout uses strictly <= 2*L2*C_z (zero extra scratch!).
     for c_z in (64, 128, 256, 320, 384, 448, 512):
         assert c_z % 32 == 0
-        assert 33 <= 64  # 32B E4M3 + 1B UE8M0 inside each 64B BF16 block slot!
 
 
 # ============================================================================

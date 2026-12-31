@@ -2,43 +2,140 @@
   "classes": [
     {
       "attributes": {
+        "c_hidden": "c_hidden",
+        "c_s": "c_s",
+        "c_z": "c_z",
         "dialect": "openfold",
-        "legacy_1arg_supported": "True",
+        "eps": "eps",
+        "inf": "inf",
+        "is_multimer": "is_multimer",
+        "no_heads": "no_heads",
+        "no_qk_points": "no_qk_points",
+        "no_v_points": "no_v_points",
         "point_projection_arity": "2",
-        "point_projection_signature": "(self, activations: torch.Tensor, rigids: Rigid) -> torch.Tensor",
-        "upstream_2arg_disposition": "expected_reference_until_adapter"
+        "point_projection_signature": "(self, activations: torch.Tensor, rigids: Union[Rigid, Rigid3Array]) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]"
       },
       "bases": [
         "nn.Module"
       ],
       "child_modules": [
         {
-          "name": "linear_q",
-          "type": "Linear"
-        },
-        {
-          "name": "linear_kv",
-          "type": "Linear"
-        },
-        {
-          "name": "linear_q_points",
-          "type": "PointProjection"
-        },
-        {
-          "name": "linear_kv_points",
-          "type": "PointProjection"
-        },
-        {
-          "name": "linear_b",
-          "type": "Linear"
-        },
-        {
+          "args": [
+            "torch.zeros(no_heads)"
+          ],
           "name": "head_weights",
           "type": "nn.Parameter"
         },
         {
+          "args": [
+            "self.c_z",
+            "self.no_heads"
+          ],
+          "name": "linear_b",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hc"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "linear_k",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "self.no_qk_points",
+            "self.no_heads",
+            "self.is_multimer"
+          ],
+          "name": "linear_k_points",
+          "type": "PointProjection"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "2 * hc"
+          ],
+          "name": "linear_kv",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "self.no_qk_points + self.no_v_points",
+            "self.no_heads",
+            "self.is_multimer"
+          ],
+          "name": "linear_kv_points",
+          "type": "PointProjection"
+        },
+        {
+          "args": [
+            "concat_out_dim",
+            "self.c_s"
+          ],
+          "kwargs": {
+            "init": "'final'"
+          },
           "name": "linear_out",
           "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hc"
+          ],
+          "kwargs": {
+            "bias": "not is_multimer"
+          },
+          "name": "linear_q",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "self.no_qk_points",
+            "self.no_heads",
+            "self.is_multimer"
+          ],
+          "name": "linear_q_points",
+          "type": "PointProjection"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hc"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "linear_v",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "self.no_v_points",
+            "self.no_heads",
+            "self.is_multimer"
+          ],
+          "name": "linear_v_points",
+          "type": "PointProjection"
+        },
+        {
+          "kwargs": {
+            "dim": "-1"
+          },
+          "name": "softmax",
+          "type": "nn.Softmax"
+        },
+        {
+          "name": "softplus",
+          "type": "nn.Softplus"
         }
       ],
       "class_name": "InvariantPointAttention",
@@ -66,7 +163,7 @@
             "name": "s"
           },
           {
-            "annotation": "torch.Tensor | None",
+            "annotation": "torch.Tensor",
             "default": null,
             "has_default": false,
             "is_required": true,
@@ -74,7 +171,7 @@
             "name": "z"
           },
           {
-            "annotation": "Rigid",
+            "annotation": "Union[Rigid, Rigid3Array]",
             "default": null,
             "has_default": false,
             "is_required": true,
@@ -106,7 +203,7 @@
             "name": "_offload_inference"
           },
           {
-            "annotation": "Sequence[torch.Tensor] | None",
+            "annotation": "Optional[Sequence[torch.Tensor]]",
             "default": "None",
             "has_default": true,
             "is_required": false,
@@ -114,7 +211,765 @@
             "name": "_z_reference_list"
           }
         ],
-        "raw": "(self, s: torch.Tensor, z: torch.Tensor | None, r: Rigid, mask: torch.Tensor, inplace_safe: bool = False, _offload_inference: bool = False, _z_reference_list: Sequence[torch.Tensor] | None = None) -> torch.Tensor",
+        "raw": "(self, s: torch.Tensor, z: torch.Tensor, r: Union[Rigid, Rigid3Array], mask: torch.Tensor, inplace_safe: bool = False, _offload_inference: bool = False, _z_reference_list: Optional[Sequence[torch.Tensor]] = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_heads"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_qk_points"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_v_points"
+          },
+          {
+            "annotation": "float",
+            "default": "100000.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inf"
+          },
+          {
+            "annotation": "float",
+            "default": "1e-08",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "eps"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "is_multimer"
+          }
+        ],
+        "raw": "(self, c_s: int, c_z: int, c_hidden: int, no_heads: int, no_qk_points: int, no_v_points: int, inf: float = 100000.0, eps: float = 1e-08, is_multimer: bool = False)",
+        "return_annotation": null
+      },
+      "module_path": "openfold.model.structure_module",
+      "notes": "OpenFold monomer IPA (is_multimer=False, 2-arg PointProjection(activations, rigids), _z_reference_list=None).",
+      "plugin": "ipa_models",
+      "qualname": "InvariantPointAttention",
+      "source_commit": "be2ec184",
+      "source_file": "openfold/model/structure_module.py",
+      "source_repo": "aqlaboratory/openfold"
+    },
+    {
+      "attributes": {
+        "c_hidden": "c_hidden",
+        "c_s": "c_s",
+        "c_z": "c_z",
+        "dialect": "openfold_multimer",
+        "eps": "eps",
+        "inf": "inf",
+        "is_multimer": "True",
+        "no_heads": "no_heads",
+        "no_qk_points": "no_qk_points",
+        "no_v_points": "no_v_points",
+        "point_projection_arity": "2",
+        "point_projection_signature": "(self, activations: torch.Tensor, rigids: Union[Rigid, Rigid3Array]) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "torch.zeros(no_heads)"
+          ],
+          "name": "head_weights",
+          "type": "nn.Parameter"
+        },
+        {
+          "args": [
+            "self.c_z",
+            "self.no_heads"
+          ],
+          "name": "linear_b",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hc"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "linear_k",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "self.no_qk_points",
+            "self.no_heads"
+          ],
+          "kwargs": {
+            "is_multimer": "True"
+          },
+          "name": "linear_k_points",
+          "type": "PointProjection"
+        },
+        {
+          "args": [
+            "concat_out_dim",
+            "self.c_s"
+          ],
+          "kwargs": {
+            "init": "'final'"
+          },
+          "name": "linear_out",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hc"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "linear_q",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "self.no_qk_points",
+            "self.no_heads"
+          ],
+          "kwargs": {
+            "is_multimer": "True"
+          },
+          "name": "linear_q_points",
+          "type": "PointProjection"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hc"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "linear_v",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "self.no_v_points",
+            "self.no_heads"
+          ],
+          "kwargs": {
+            "is_multimer": "True"
+          },
+          "name": "linear_v_points",
+          "type": "PointProjection"
+        },
+        {
+          "kwargs": {
+            "dim": "-2"
+          },
+          "name": "softmax",
+          "type": "nn.Softmax"
+        }
+      ],
+      "class_name": "InvariantPointAttentionMultimer",
+      "contract_key": "ipa_models.openfold_multimer",
+      "disposition": "decline_verified",
+      "expected_op": "ipa_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "Optional[torch.Tensor]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "Union[Rigid, Rigid3Array]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "r"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "_offload_inference"
+          },
+          {
+            "annotation": "Optional[Sequence[torch.Tensor]]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "_z_reference_list"
+          }
+        ],
+        "raw": "(self, s: torch.Tensor, z: Optional[torch.Tensor], r: Union[Rigid, Rigid3Array], mask: torch.Tensor, inplace_safe: bool = False, _offload_inference: bool = False, _z_reference_list: Optional[Sequence[torch.Tensor]] = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_heads"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_qk_points"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_v_points"
+          },
+          {
+            "annotation": "float",
+            "default": "100000.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inf"
+          },
+          {
+            "annotation": "float",
+            "default": "1e-08",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "eps"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "is_multimer"
+          }
+        ],
+        "raw": "(self, c_s: int, c_z: int, c_hidden: int, no_heads: int, no_qk_points: int, no_v_points: int, inf: float = 100000.0, eps: float = 1e-08, is_multimer: bool = True)",
+        "return_annotation": null
+      },
+      "module_path": "openfold.model.structure_module",
+      "notes": "OpenFold multimer IPA (is_multimer=True, Rigid3Array / optional z); declined pending multimer adapter.",
+      "plugin": "ipa_models",
+      "qualname": "InvariantPointAttentionMultimer",
+      "source_commit": "be2ec184",
+      "source_file": "openfold/model/structure_module.py",
+      "source_repo": "aqlaboratory/openfold"
+    },
+    {
+      "attributes": {
+        "c_hidden": "c_hidden",
+        "c_s": "c_s",
+        "c_z": "c_z",
+        "dialect": "openfold",
+        "eps": "eps",
+        "frame_param": "t",
+        "inf": "inf",
+        "no_heads": "no_heads",
+        "no_qk_points": "no_qk_points",
+        "no_v_points": "no_v_points",
+        "point_projection_arity": "1"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "torch.zeros(no_heads)"
+          ],
+          "name": "head_weights",
+          "type": "nn.Parameter"
+        },
+        {
+          "args": [
+            "self.c_z",
+            "self.no_heads"
+          ],
+          "name": "linear_b",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "2 * hc"
+          ],
+          "name": "linear_kv",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hpkv"
+          ],
+          "name": "linear_kv_points",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "concat_out_dim",
+            "self.c_s"
+          ],
+          "kwargs": {
+            "init": "'final'"
+          },
+          "name": "linear_out",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hc"
+          ],
+          "name": "linear_q",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hpq"
+          ],
+          "name": "linear_q_points",
+          "type": "Linear"
+        },
+        {
+          "kwargs": {
+            "dim": "-1"
+          },
+          "name": "softmax",
+          "type": "nn.Softmax"
+        },
+        {
+          "name": "softplus",
+          "type": "nn.Softplus"
+        }
+      ],
+      "class_name": "InvariantPointAttention",
+      "contract_key": "ipa_models.openfold",
+      "disposition": "native_candidate",
+      "expected_op": "ipa_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "T",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "t"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask"
+          }
+        ],
+        "raw": "(self, s: torch.Tensor, z: torch.Tensor, t: T, mask: torch.Tensor)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_heads"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_qk_points"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_v_points"
+          },
+          {
+            "annotation": null,
+            "default": "100000.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inf"
+          },
+          {
+            "annotation": null,
+            "default": "1e-08",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "eps"
+          }
+        ],
+        "raw": "(self, c_s, c_z, c_hidden, no_heads, no_qk_points, no_v_points, inf = 100000.0, eps = 1e-08)",
+        "return_annotation": null
+      },
+      "module_path": "genie.model.modules.invariant_point_attention",
+      "notes": "Genie-2 OpenFold-dialect IPA with 1-arg linear point projections and (s, z, t, mask).",
+      "plugin": "ipa_models",
+      "qualname": "InvariantPointAttention",
+      "source_commit": "9a954578",
+      "source_file": "genie/model/modules/invariant_point_attention.py",
+      "source_repo": "aqlaboratory/genie2"
+    },
+    {
+      "attributes": {
+        "c_hidden": "c_hidden",
+        "c_s": "c_s",
+        "c_z": "c_z",
+        "dialect": "openfold",
+        "eps": "eps",
+        "frame_param": "t",
+        "inf": "inf",
+        "no_heads": "no_heads",
+        "no_qk_points": "no_qk_points",
+        "no_v_points": "no_v_points",
+        "point_projection_arity": "1"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "torch.zeros(no_heads)"
+          ],
+          "name": "head_weights",
+          "type": "nn.Parameter"
+        },
+        {
+          "args": [
+            "self.c_z",
+            "self.no_heads"
+          ],
+          "name": "linear_b",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "2 * hc"
+          ],
+          "name": "linear_kv",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hpkv"
+          ],
+          "name": "linear_kv_points",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "concat_out_dim",
+            "self.c_s"
+          ],
+          "kwargs": {
+            "init": "'final'"
+          },
+          "name": "linear_out",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hc"
+          ],
+          "name": "linear_q",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hpq"
+          ],
+          "name": "linear_q_points",
+          "type": "Linear"
+        },
+        {
+          "kwargs": {
+            "dim": "-1"
+          },
+          "name": "softmax",
+          "type": "nn.Softmax"
+        },
+        {
+          "name": "softplus",
+          "type": "nn.Softplus"
+        }
+      ],
+      "class_name": "InvariantPointAttention",
+      "contract_key": "ipa_models.openfold",
+      "disposition": "native_candidate",
+      "expected_op": "ipa_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "T",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "t"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask"
+          }
+        ],
+        "raw": "(self, s: torch.Tensor, z: torch.Tensor, t: T, mask: torch.Tensor) -> torch.Tensor",
         "return_annotation": "torch.Tensor"
       },
       "init_signature": {
@@ -194,60 +1049,578 @@
             "name": "eps"
           }
         ],
-        "raw": "(self, c_s: int, c_z: int, c_hidden: int, no_heads: int, no_qk_points: int, no_v_points: int, inf: float = 1e5, eps: float = 1e-8)",
+        "raw": "(self, c_s: int, c_z: int, c_hidden: int, no_heads: int, no_qk_points: int, no_v_points: int, inf: float = 100000.0, eps: float = 1e-08)",
         "return_annotation": null
       },
-      "module_path": "openfold.model.structure_module",
-      "notes": "Upstream OpenFold structure_module.PointProjection.forward(activations, rigids) takes 2 args; current ipa_models._accepts_single_arg rejects 2-arg PointProjection safely until an adapter lands.",
+      "module_path": "genie3.generation.model.module.invariant_point_attention",
+      "notes": "Genie-3 OpenFold-dialect IPA with 1-arg Linear point projections and T frame param 't'.",
       "plugin": "ipa_models",
       "qualname": "InvariantPointAttention",
-      "source_file": "openfold/model/structure_module.py"
+      "source_commit": "d77ae5ac",
+      "source_file": "src/genie3/generation/model/module/invariant_point_attention.py",
+      "source_repo": "aqlaboratory/genie3"
     },
     {
       "attributes": {
-        "dialect": "bioemu",
-        "pair_free": "True"
+        "c_hidden": "c_hidden",
+        "c_s": "c_s",
+        "c_z": "c_z",
+        "eps": "eps",
+        "inf": "inf",
+        "no_heads": "no_heads"
       },
       "bases": [
         "nn.Module"
       ],
       "child_modules": [
         {
+          "args": [
+            "self.c_z",
+            "self.no_heads"
+          ],
+          "name": "linear_b",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "2 * hc"
+          ],
+          "name": "linear_kv",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "concat_out_dim",
+            "self.c_s"
+          ],
+          "kwargs": {
+            "init": "'final'"
+          },
+          "name": "linear_out",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hc"
+          ],
           "name": "linear_q",
-          "type": "nn.Linear"
+          "type": "Linear"
         },
         {
-          "name": "linear_k",
-          "type": "nn.Linear"
-        },
+          "kwargs": {
+            "dim": "-1"
+          },
+          "name": "softmax",
+          "type": "nn.Softmax"
+        }
+      ],
+      "class_name": "ReducedInvariantPointAttention",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "none",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask"
+          }
+        ],
+        "raw": "(self, s: torch.Tensor, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_heads"
+          },
+          {
+            "annotation": "float",
+            "default": "100000.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inf"
+          },
+          {
+            "annotation": "float",
+            "default": "1e-08",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "eps"
+          }
+        ],
+        "raw": "(self, c_s: int, c_z: int, c_hidden: int, no_heads: int, inf: float = 100000.0, eps: float = 1e-08)",
+        "return_annotation": null
+      },
+      "module_path": "genie3.generation.model.module.invariant_point_attention",
+      "notes": "No frame/point terms (s, z, mask only); must NOT be dispatched to IPA kernel.",
+      "plugin": "ipa_models",
+      "qualname": "ReducedInvariantPointAttention",
+      "source_commit": "d77ae5ac",
+      "source_file": "src/genie3/generation/model/module/invariant_point_attention.py",
+      "source_repo": "aqlaboratory/genie3"
+    },
+    {
+      "attributes": {
+        "c_hidden": "c_hidden",
+        "c_s": "c_s",
+        "c_z": "c_z",
+        "dialect": "openfold",
+        "eps": "eps",
+        "inf": "inf",
+        "no_heads": "no_heads",
+        "no_qk_points": "no_qk_points",
+        "no_v_points": "no_v_points",
+        "point_projection_arity": "1"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
         {
-          "name": "linear_v",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "linear_q_points",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "linear_k_points",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "linear_v_points",
-          "type": "nn.Linear"
-        },
-        {
+          "args": [
+            "torch.zeros(no_heads)"
+          ],
           "name": "head_weights",
           "type": "nn.Parameter"
         },
         {
+          "args": [
+            "self.c_z",
+            "self.no_heads"
+          ],
+          "name": "linear_b",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "2 * hc"
+          ],
+          "name": "linear_kv",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hpkv"
+          ],
+          "name": "linear_kv_points",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "concat_out_dim",
+            "self.c_s"
+          ],
+          "kwargs": {
+            "init": "'final'"
+          },
           "name": "linear_out",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hc"
+          ],
+          "name": "linear_q",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_s",
+            "hpq"
+          ],
+          "name": "linear_q_points",
+          "type": "Linear"
+        },
+        {
+          "kwargs": {
+            "dim": "-1"
+          },
+          "name": "softmax",
+          "type": "nn.Softmax"
+        },
+        {
+          "name": "softplus",
+          "type": "nn.Softplus"
+        }
+      ],
+      "class_name": "InvariantPointAttention",
+      "contract_key": "ipa_models.openfold",
+      "disposition": "native_candidate",
+      "expected_op": "ipa_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "Optional[torch.Tensor]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "Rigid",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "r"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "_offload_inference"
+          },
+          {
+            "annotation": "Optional[Sequence[torch.Tensor]]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "_z_reference_list"
+          },
+          {
+            "annotation": null,
+            "default": "0.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attn_drop_rate"
+          }
+        ],
+        "raw": "(self, s: torch.Tensor, z: Optional[torch.Tensor], r: Rigid, mask: torch.Tensor, inplace_safe: bool = False, _offload_inference: bool = False, _z_reference_list: Optional[Sequence[torch.Tensor]] = None, attn_drop_rate = 0.0) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_heads"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_qk_points"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_v_points"
+          },
+          {
+            "annotation": "float",
+            "default": "100000.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inf"
+          },
+          {
+            "annotation": "float",
+            "default": "1e-08",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "eps"
+          }
+        ],
+        "raw": "(self, c_s: int, c_z: int, c_hidden: int, no_heads: int, no_qk_points: int, no_v_points: int, inf: float = 100000.0, eps: float = 1e-08)",
+        "return_annotation": null
+      },
+      "module_path": "frame2seq.openfold.model.structure_module",
+      "notes": "OpenFold monomer IPA dialect (NOT frame2seq.models.ipa); allows attn_drop_rate=0.0 and _z_reference_list=None.",
+      "plugin": "ipa_models",
+      "qualname": "InvariantPointAttention",
+      "source_commit": "a0789e69",
+      "source_file": "frame2seq/openfold/model/structure_module.py",
+      "source_repo": "dakpinaroglu/Frame2Seq"
+    },
+    {
+      "attributes": {
+        "d_k": "d_model // n_head",
+        "dialect": "bioemu",
+        "n_head": "n_head",
+        "pair_weight": "1.0 / math.sqrt(3)",
+        "point_weight": "1.0 / math.sqrt(3 * 4 * 9 / 2)",
+        "scalar_weight": "1.0 / math.sqrt(3 * self.d_k)"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "dropout"
+          ],
+          "name": "dropout",
+          "type": "nn.Dropout"
+        },
+        {
+          "args": [
+            "d_model * 2 + n_head * 8 * 4",
+            "d_model"
+          ],
+          "kwargs": {
+            "bias": "True"
+          },
+          "name": "fc_out",
           "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "d_pair",
+            "n_head"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "pair_bias",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "d_pair",
+            "d_model"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "pair_value",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "d_model",
+            "n_head * 3 * 4"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "point_key",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "d_model",
+            "n_head * 3 * 4"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "point_query",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "d_model",
+            "n_head * 3 * 8"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "point_value",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "d_model",
+            "d_model"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "scalar_key",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "d_model",
+            "d_model"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "scalar_query",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "d_model",
+            "d_model"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "scalar_value",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "torch.rand(n_head)"
+          ],
+          "name": "trained_point_weight",
+          "type": "nn.Parameter"
         }
       ],
       "class_name": "SAAttention",
       "contract_key": "ipa_models.bioemu",
-      "disposition": "native_candidate",
+      "disposition": "decline_verified",
       "expected_op": "ipa_fwd",
       "forward_signature": {
         "has_var_keyword": false,
@@ -267,26 +1640,34 @@
             "has_default": false,
             "is_required": true,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "s"
+            "name": "x1d"
           },
           {
-            "annotation": "Rigid",
+            "annotation": "torch.Tensor",
             "default": null,
             "has_default": false,
             "is_required": true,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "r"
+            "name": "x2d"
           },
           {
-            "annotation": "torch.Tensor | None",
-            "default": "None",
-            "has_default": true,
-            "is_required": false,
+            "annotation": "tuple[torch.Tensor, torch.Tensor]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "mask"
+            "name": "pose"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "bias"
           }
         ],
-        "raw": "(self, s: torch.Tensor, r: Rigid, mask: torch.Tensor | None = None) -> torch.Tensor",
+        "raw": "(self, x1d: torch.Tensor, x2d: torch.Tensor, pose: tuple[torch.Tensor, torch.Tensor], bias: torch.Tensor) -> torch.Tensor",
         "return_annotation": "torch.Tensor"
       },
       "init_signature": {
@@ -307,7 +1688,7 @@
             "has_default": false,
             "is_required": true,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "c_s"
+            "name": "d_model"
           },
           {
             "annotation": "int",
@@ -315,7 +1696,7 @@
             "has_default": false,
             "is_required": true,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "c_hidden"
+            "name": "d_pair"
           },
           {
             "annotation": "int",
@@ -323,75 +1704,102 @@
             "has_default": false,
             "is_required": true,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "no_heads"
+            "name": "n_head"
           },
           {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
+            "annotation": "float",
+            "default": "0.1",
+            "has_default": true,
+            "is_required": false,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "no_qk_points"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "no_v_points"
+            "name": "dropout"
           }
         ],
-        "raw": "(self, c_s: int, c_hidden: int, no_heads: int, no_qk_points: int, no_v_points: int)",
+        "raw": "(self, d_model: int, d_pair: int, n_head: int, dropout: float = 0.1)",
         "return_annotation": null
       },
-      "module_path": "bioemu.denoiser",
-      "notes": "Pair-free BioEmu SAAttention with split Q/K/V scalar and point projections.",
+      "module_path": "bioemu.structure_module",
+      "notes": "Unsquared L2 norm, pair_value term, and inverse rotation IR; declined pending Wave 2 adapter.",
       "plugin": "ipa_models",
       "qualname": "SAAttention",
-      "source_file": "bioemu/denoiser.py"
+      "source_commit": "28d6bac7",
+      "source_file": "src/bioemu/structure_module.py",
+      "source_repo": "microsoft/bioemu"
     },
     {
       "attributes": {
-        "dialect": "openfold",
-        "point_projection_arity": "1"
+        "dialect": "immunebuilder",
+        "head_dim": "head_dim",
+        "heads": "heads",
+        "n_query_points": "n_query_points"
       },
       "bases": [
-        "nn.Module"
+        "torch.nn.Module"
       ],
       "child_modules": [
         {
-          "name": "linear_q",
-          "type": "nn.Linear"
+          "args": [
+            "after_final_cat_dim",
+            "node_dim"
+          ],
+          "name": "final_linear",
+          "type": "torch.nn.Linear"
         },
         {
-          "name": "linear_kv",
-          "type": "nn.Linear"
+          "args": [
+            "point_weight_init_value"
+          ],
+          "name": "point_weight",
+          "type": "torch.nn.Parameter"
         },
         {
-          "name": "linear_q_points",
-          "type": "nn.Linear"
+          "args": [
+            "edge_dim",
+            "heads"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "to_scalar_edge_attention_bias",
+          "type": "torch.nn.Linear"
         },
         {
-          "name": "linear_kv_points",
-          "type": "nn.Linear"
+          "args": [
+            "node_dim",
+            "3 * node_scalar_attention_inner_dim"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "to_scalar_qkv",
+          "type": "torch.nn.Linear"
         },
         {
-          "name": "linear_b",
-          "type": "nn.Linear"
+          "args": [
+            "node_dim",
+            "2 * node_vector_attention_inner_dim"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "to_vector_qk",
+          "type": "torch.nn.Linear"
         },
         {
-          "name": "head_weights",
-          "type": "nn.Parameter"
-        },
-        {
-          "name": "linear_out",
-          "type": "nn.Linear"
+          "args": [
+            "node_dim",
+            "node_vector_attention_value_dim"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "to_vector_v",
+          "type": "torch.nn.Linear"
         }
       ],
       "class_name": "InvariantPointAttention",
-      "contract_key": "ipa_models.openfold",
-      "disposition": "native_candidate",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
       "expected_op": "ipa_fwd",
       "forward_signature": {
         "has_var_keyword": false,
@@ -406,302 +1814,214 @@
             "name": "self"
           },
           {
-            "annotation": "torch.Tensor",
+            "annotation": null,
             "default": null,
             "has_default": false,
             "is_required": true,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "s"
+            "name": "node_features"
           },
           {
-            "annotation": "torch.Tensor",
+            "annotation": null,
             "default": null,
             "has_default": false,
             "is_required": true,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "z"
+            "name": "edge_features"
           },
           {
-            "annotation": "Rigid",
+            "annotation": null,
             "default": null,
             "has_default": false,
             "is_required": true,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "r"
+            "name": "rigid"
+          }
+        ],
+        "raw": "(self, node_features, edge_features, rigid)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": true,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
           },
           {
-            "annotation": "torch.Tensor | None",
-            "default": "None",
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "node_dim"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "edge_dim"
+          },
+          {
+            "annotation": null,
+            "default": "12",
             "has_default": true,
             "is_required": false,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "mask"
-          }
-        ],
-        "raw": "(self, s: torch.Tensor, z: torch.Tensor, r: Rigid, mask: torch.Tensor | None = None) -> torch.Tensor",
-        "return_annotation": "torch.Tensor"
-      },
-      "init_signature": {
-        "has_var_keyword": false,
-        "has_var_positional": false,
-        "parameters": [
+            "name": "heads"
+          },
           {
             "annotation": null,
-            "default": null,
-            "has_default": false,
-            "is_required": false,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "self"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "c_s"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "c_z"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "c_hidden"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "no_heads"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "no_qk_points"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "no_v_points"
-          }
-        ],
-        "raw": "(self, c_s: int, c_z: int, c_hidden: int, no_heads: int, no_qk_points: int, no_v_points: int)",
-        "return_annotation": null
-      },
-      "module_path": "genie.model.modules.invariant_point_attention",
-      "notes": "Genie-3 OpenFold-dialect IPA with 1-arg linear point projections.",
-      "plugin": "ipa_models",
-      "qualname": "InvariantPointAttention",
-      "source_file": "genie/model/modules/invariant_point_attention.py"
-    },
-    {
-      "attributes": {
-        "dialect": "openfold",
-        "upstream_note": "RFdiffusion v1 uses SE3Transformer"
-      },
-      "bases": [
-        "nn.Module"
-      ],
-      "child_modules": [
-        {
-          "name": "linear_q",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "linear_kv",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "linear_q_points",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "linear_kv_points",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "linear_b",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "head_weights",
-          "type": "nn.Parameter"
-        },
-        {
-          "name": "linear_out",
-          "type": "nn.Linear"
-        }
-      ],
-      "class_name": "InvariantPointAttention",
-      "contract_key": "ipa_models.openfold",
-      "disposition": "expected_reference",
-      "expected_op": "ipa_fwd",
-      "forward_signature": {
-        "has_var_keyword": false,
-        "has_var_positional": false,
-        "parameters": [
-          {
-            "annotation": null,
-            "default": null,
-            "has_default": false,
-            "is_required": false,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "self"
-          },
-          {
-            "annotation": "torch.Tensor",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "s"
-          },
-          {
-            "annotation": "torch.Tensor",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "z"
-          },
-          {
-            "annotation": "Rigid",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "r"
-          },
-          {
-            "annotation": "torch.Tensor | None",
-            "default": "None",
+            "default": "16",
             "has_default": true,
             "is_required": false,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "mask"
-          }
-        ],
-        "raw": "(self, s: torch.Tensor, z: torch.Tensor, r: Rigid, mask: torch.Tensor | None = None) -> torch.Tensor",
-        "return_annotation": "torch.Tensor"
-      },
-      "init_signature": {
-        "has_var_keyword": false,
-        "has_var_positional": false,
-        "parameters": [
+            "name": "head_dim"
+          },
+          {
+            "annotation": null,
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_query_points"
+          },
+          {
+            "annotation": null,
+            "default": "8",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_value_points"
+          },
           {
             "annotation": null,
             "default": null,
             "has_default": false,
             "is_required": false,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "self"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "c_s"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "c_z"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "c_hidden"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "no_heads"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "no_qk_points"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "no_v_points"
+            "kind": "VAR_KEYWORD",
+            "name": "kwargs"
           }
         ],
-        "raw": "(self, c_s: int, c_z: int, c_hidden: int, no_heads: int, no_qk_points: int, no_v_points: int)",
+        "raw": "(self, node_dim, edge_dim, heads = 12, head_dim = 16, n_query_points = 4, n_value_points = 8, **kwargs)",
         "return_annotation": null
       },
-      "module_path": "rfdiffusion.Attention_module",
-      "notes": "",
+      "module_path": "ImmuneBuilder.models",
+      "notes": "No softplus on head weights, unsquared L2 norm, and residual output; declined pending Wave 2 adapter.",
       "plugin": "ipa_models",
       "qualname": "InvariantPointAttention",
-      "source_file": "rfdiffusion/Attention_module.py"
+      "source_commit": "0df4e2ad",
+      "source_file": "ImmuneBuilder/models.py",
+      "source_repo": "oxpig/ImmuneBuilder"
     },
     {
       "attributes": {
         "dialect": "igfold",
-        "point_projection_arity": "1"
+        "eps": "eps",
+        "heads": "heads",
+        "pairwise_attn_logits_scale": "num_attn_logits ** (-0.5)",
+        "point_attn_logits_scale": "(num_attn_logits * point_key_dim * (9 / 2)) ** (-0.5)",
+        "require_pairwise_repr": "require_pairwise_repr",
+        "scalar_attn_logits_scale": "(num_attn_logits * scalar_key_dim) ** (-0.5)"
       },
       "bases": [
         "nn.Module"
       ],
       "child_modules": [
         {
-          "name": "to_q",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "to_kv",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "to_q_points",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "to_kv_points",
-          "type": "nn.Linear"
-        },
-        {
+          "args": [
+            "point_weight_init_value"
+          ],
           "name": "point_weights",
           "type": "nn.Parameter"
         },
         {
+          "args": [
+            "heads * (scalar_value_dim + pairwise_repr_dim + point_value_dim * (3 + 1))",
+            "dim"
+          ],
           "name": "to_out",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "nn.Linear(pairwise_repr_dim, heads)",
+            "Rearrange('b ... h -> (b h) ...')"
+          ],
+          "name": "to_pairwise_attn_bias",
+          "type": "nn.Sequential"
+        },
+        {
+          "args": [
+            "dim",
+            "point_key_dim * heads * 3"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "to_point_k",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "dim",
+            "point_key_dim * heads * 3"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "to_point_q",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "dim",
+            "point_value_dim * heads * 3"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "to_point_v",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "dim",
+            "scalar_key_dim * heads"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "to_scalar_k",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "dim",
+            "scalar_key_dim * heads"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "to_scalar_q",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "dim",
+            "scalar_value_dim * heads"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "to_scalar_v",
           "type": "nn.Linear"
         }
       ],
@@ -722,32 +2042,56 @@
             "name": "self"
           },
           {
-            "annotation": "torch.Tensor",
+            "annotation": null,
             "default": null,
             "has_default": false,
             "is_required": true,
             "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "s"
+            "name": "single_repr"
           },
           {
-            "annotation": "Rigid",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "r"
-          },
-          {
-            "annotation": "torch.Tensor | None",
+            "annotation": null,
             "default": "None",
             "has_default": true,
             "is_required": false,
             "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pairwise_repr"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "rotations"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "translations"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "KEYWORD_ONLY",
             "name": "mask"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "KEYWORD_ONLY",
+            "name": "key_padding_mask"
           }
         ],
-        "raw": "(self, s: torch.Tensor, r: Rigid, mask: torch.Tensor | None = None) -> torch.Tensor",
-        "return_annotation": "torch.Tensor"
+        "raw": "(self, single_repr, pairwise_repr = None, rotations, translations, mask = None, key_padding_mask = None)",
+        "return_annotation": null
       },
       "init_signature": {
         "has_var_keyword": false,
@@ -762,238 +2106,113 @@
             "name": "self"
           },
           {
-            "annotation": "int",
+            "annotation": null,
             "default": null,
             "has_default": false,
             "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
+            "kind": "KEYWORD_ONLY",
             "name": "dim"
           },
           {
-            "annotation": "int",
+            "annotation": null,
             "default": "8",
             "has_default": true,
             "is_required": false,
-            "kind": "POSITIONAL_OR_KEYWORD",
+            "kind": "KEYWORD_ONLY",
             "name": "heads"
           },
           {
-            "annotation": "int",
+            "annotation": null,
             "default": "16",
             "has_default": true,
             "is_required": false,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "dim_head"
-          },
-          {
-            "annotation": "int",
-            "default": "16",
-            "has_default": true,
-            "is_required": false,
-            "kind": "POSITIONAL_OR_KEYWORD",
+            "kind": "KEYWORD_ONLY",
             "name": "scalar_key_dim"
           },
           {
-            "annotation": "int",
+            "annotation": null,
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "KEYWORD_ONLY",
+            "name": "scalar_value_dim"
+          },
+          {
+            "annotation": null,
             "default": "4",
             "has_default": true,
             "is_required": false,
-            "kind": "POSITIONAL_OR_KEYWORD",
+            "kind": "KEYWORD_ONLY",
             "name": "point_key_dim"
           },
           {
-            "annotation": "int",
+            "annotation": null,
             "default": "4",
             "has_default": true,
             "is_required": false,
-            "kind": "POSITIONAL_OR_KEYWORD",
+            "kind": "KEYWORD_ONLY",
             "name": "point_value_dim"
-          }
-        ],
-        "raw": "(self, dim: int, heads: int = 8, dim_head: int = 16, scalar_key_dim: int = 16, point_key_dim: int = 4, point_value_dim: int = 4)",
-        "return_annotation": null
-      },
-      "module_path": "igfold.model.components.invariant_point_attention",
-      "notes": "IgFold IPA using to_q/to_kv and point_weights naming.",
-      "plugin": "ipa_models",
-      "qualname": "InvariantPointAttention",
-      "source_file": "igfold/model/components/invariant_point_attention.py"
-    },
-    {
-      "attributes": {
-        "dialect": "openfold",
-        "point_projection_arity": "1"
-      },
-      "bases": [
-        "nn.Module"
-      ],
-      "child_modules": [
-        {
-          "name": "linear_q",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "linear_kv",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "linear_q_points",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "linear_kv_points",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "linear_b",
-          "type": "nn.Linear"
-        },
-        {
-          "name": "head_weights",
-          "type": "nn.Parameter"
-        },
-        {
-          "name": "linear_out",
-          "type": "nn.Linear"
-        }
-      ],
-      "class_name": "InvariantPointAttention",
-      "contract_key": "ipa_models.openfold",
-      "disposition": "native_candidate",
-      "expected_op": "ipa_fwd",
-      "forward_signature": {
-        "has_var_keyword": false,
-        "has_var_positional": false,
-        "parameters": [
+          },
           {
             "annotation": null,
-            "default": null,
-            "has_default": false,
-            "is_required": false,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "self"
-          },
-          {
-            "annotation": "torch.Tensor",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "s"
-          },
-          {
-            "annotation": "torch.Tensor",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "z"
-          },
-          {
-            "annotation": "Rigid",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "r"
-          },
-          {
-            "annotation": "torch.Tensor | None",
             "default": "None",
             "has_default": true,
             "is_required": false,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "mask"
-          }
-        ],
-        "raw": "(self, s: torch.Tensor, z: torch.Tensor, r: Rigid, mask: torch.Tensor | None = None) -> torch.Tensor",
-        "return_annotation": "torch.Tensor"
-      },
-      "init_signature": {
-        "has_var_keyword": false,
-        "has_var_positional": false,
-        "parameters": [
+            "kind": "KEYWORD_ONLY",
+            "name": "pairwise_repr_dim"
+          },
           {
             "annotation": null,
-            "default": null,
-            "has_default": false,
+            "default": "True",
+            "has_default": true,
             "is_required": false,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "self"
+            "kind": "KEYWORD_ONLY",
+            "name": "require_pairwise_repr"
           },
           {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "c_s"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "c_z"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "c_hidden"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "no_heads"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "no_qk_points"
-          },
-          {
-            "annotation": "int",
-            "default": null,
-            "has_default": false,
-            "is_required": true,
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "name": "no_v_points"
+            "annotation": null,
+            "default": "1e-08",
+            "has_default": true,
+            "is_required": false,
+            "kind": "KEYWORD_ONLY",
+            "name": "eps"
           }
         ],
-        "raw": "(self, c_s: int, c_z: int, c_hidden: int, no_heads: int, no_qk_points: int, no_v_points: int)",
+        "raw": "(self, dim, heads = 8, scalar_key_dim = 16, scalar_value_dim = 16, point_key_dim = 4, point_value_dim = 4, pairwise_repr_dim = None, require_pairwise_repr = True, eps = 1e-08)",
         "return_annotation": null
       },
-      "module_path": "ImmuneBuilder.util",
-      "notes": "ImmuneBuilder OpenFold-dialect IPA.",
+      "module_path": "igfold.model.components.IPABlock",
+      "notes": "Wave 2 igfold_lucidrains Layer-2 adapter: right-multiplied rotations.transpose(-1,-2), interleaved points, raw point_weights, key_padding_mask (padded mask declines with igfold_padded_mask_uniform_row_mismatch).",
       "plugin": "ipa_models",
       "qualname": "InvariantPointAttention",
-      "source_file": "ImmuneBuilder/util.py"
+      "source_commit": "304cadf0",
+      "source_file": "igfold/model/components/IPABlock.py",
+      "source_repo": "Graylab/IgFold"
     }
   ],
-  "commit": "verified-ref",
+  "commit": "multi",
   "family": "ipa_ecosystem",
   "package": "ipa_ecosystem",
   "schema_version": 1,
-  "source_kind": "verified_reference_spec",
+  "source_commits": {
+    "Graylab/IgFold": "304cadf0",
+    "aqlaboratory/genie2": "9a954578",
+    "aqlaboratory/genie3": "d77ae5ac",
+    "aqlaboratory/openfold": "be2ec184",
+    "dakpinaroglu/Frame2Seq": "a0789e69",
+    "microsoft/bioemu": "28d6bac7",
+    "oxpig/ImmuneBuilder": "0df4e2ad"
+  },
+  "source_kind": "source_ast",
   "trigger_modules": [
     "openfold.model.structure_module",
-    "bioemu.denoiser",
     "genie.model.modules.invariant_point_attention",
-    "rfdiffusion.Attention_module",
-    "rfdiffusion.SE3_network",
-    "igfold.model.components.invariant_point_attention",
-    "ImmuneBuilder.util"
+    "genie3.generation.model.module.invariant_point_attention",
+    "frame2seq.openfold.model.structure_module",
+    "bioemu.structure_module",
+    "ImmuneBuilder.models",
+    "igfold.model.components.IPABlock"
   ],
-  "upstream_repo": "openfold+bioemu+genie+rfdiffusion+igfold+ImmuneBuilder",
+  "upstream_repo": "openfold+genie2+genie3+Frame2Seq+bioemu+ImmuneBuilder+IgFold",
   "version": "multi"
 }

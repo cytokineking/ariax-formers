@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 
 """Native Metal C++ fused 2-block Cz=64 Multimer TemplatePairStack wrapper (M7-3b).
 
@@ -320,6 +320,88 @@ def _get_block_param(flat: dict[str, np.ndarray], key: str, b: int) -> np.ndarra
     return flat[key][b]
 
 
+def _is_jax_tracer_obj(x: Any) -> bool:
+    import sys
+
+    if x is None:
+        return False
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is not None:
+        for mod in (getattr(jax_mod, "core", None), getattr(getattr(jax_mod, "extend", None), "core", None)):
+            tcls = getattr(mod, "Tracer", None) if mod is not None else None
+            if isinstance(tcls, type) and isinstance(x, tcls):
+                return True
+    cls = type(x)
+    mod_name = getattr(cls, "__module__", "") or ""
+    cls_name = getattr(cls, "__name__", "") or ""
+    return (mod_name == "jax" or mod_name.startswith("jax.")) and "Tracer" in cls_name
+
+
+def _tree_has_tracer(tree: Any) -> bool:
+    if tree is None:
+        return False
+    if isinstance(tree, Mapping):
+        return any(_tree_has_tracer(v) for v in tree.values())
+    if isinstance(tree, (list, tuple)):
+        return any(_tree_has_tracer(v) for v in tree)
+    return _is_jax_tracer_obj(tree)
+
+
+def _dtype_is_bf16(arr: Any) -> bool:
+    dt = getattr(arr, "dtype", None)
+    if dt is None:
+        return False
+    name = getattr(dt, "name", None)
+    return str(name if name is not None else dt).strip().lower() == "bfloat16" or "bfloat16" in str(dt).lower()
+
+
+def validate_template_stack_shapes(
+    pair_act: Any,
+    pair_mask: Any,
+    *,
+    num_blocks: int = NUM_BLOCKS_DEFAULT,
+    bf16_slab: Any = None,
+    f32_slab: Any = None,
+    apply_output_ln: bool = True,
+) -> tuple[bool, str]:
+    """Pure shape/dtype/slab validator for M7-3b C_z=64 TemplatePairStack."""
+    nb = int(num_blocks)
+    if nb != NUM_BLOCKS_DEFAULT:
+        return False, f"num_blocks={nb}"
+    if pair_act is None or not hasattr(pair_act, "shape"):
+        return False, "missing_pair_act"
+    p_shape = tuple(int(d) for d in pair_act.shape)
+    if len(p_shape) == 3:
+        nt = None
+        l1, l2, c_t = p_shape
+    elif len(p_shape) == 4:
+        nt, l1, l2, c_t = p_shape
+        if nt < 1:
+            return False, f"n_tmpl={nt}"
+    else:
+        return False, f"pair_rank={len(p_shape)}"
+    if l1 < 1 or l2 != l1:
+        return False, f"pair_spatial={(l1, l2)}"
+    if c_t != C_T:
+        return False, f"c_t={c_t}"
+    if not _dtype_is_bf16(pair_act):
+        return False, f"pair_dtype={getattr(pair_act, 'dtype', None)}"
+    if pair_mask is not None and hasattr(pair_mask, "shape"):
+        m_shape = tuple(int(d) for d in pair_mask.shape)
+        valid_mask = m_shape == (l1, l1) or (nt is not None and m_shape == (nt, l1, l1))
+        if not valid_mask:
+            return False, f"pair_mask_shape={m_shape}"
+    if bf16_slab is not None and hasattr(bf16_slab, "shape"):
+        exp_bf16 = nb * BF16_BLOCK_STRIDE
+        if len(bf16_slab.shape) != 1 or int(bf16_slab.shape[0]) != exp_bf16:
+            return False, f"bf16_slab_shape={tuple(bf16_slab.shape)}_expected=({exp_bf16},)"
+    if f32_slab is not None and hasattr(f32_slab, "shape"):
+        exp_f32 = nb * F32_BLOCK_STRIDE + (2 * C_T if apply_output_ln else 0)
+        if len(f32_slab.shape) != 1 or int(f32_slab.shape[0]) != exp_f32:
+            return False, f"f32_slab_shape={tuple(f32_slab.shape)}_expected=({exp_f32},)"
+    return True, "ok"
+
+
 def pack_template_stack_weights(
     params: Mapping[str, Any],
     *,
@@ -332,6 +414,10 @@ def pack_template_stack_weights(
     as_jax: bool = True,
 ) -> tuple[Any, Any]:
     """Pack AF2-Multimer TemplatePairStack weights into flat BF16 & F32 slabs."""
+    if _tree_has_tracer(params):
+        raise ValueError(
+            "Cannot pack traced TemplatePairStack parameters into static host slabs; weights must be concrete/frozen."
+        )
     flat = _flatten_template_params(params, prefix=prefix)
     if not flat:
         raise ValueError(f"No TemplatePairStack parameters found under prefix {prefix!r}")
@@ -879,14 +965,32 @@ def metal_template_pair_stack(
     eps: float = 1e-5,
     apply_output_ln: bool = True,
     consume_once: bool = True,
+    weights_proven_frozen: bool = False,
 ) -> jax.Array:
     """Invoke fused native Metal TemplatePairStack (caps & 0x40000000).
 
     Primal dispatches with 0 B tape; reverse-mode AD saves a lightweight tape in
     ``TemplateTapeStore`` and releases it immediately after backward completes.
     Supports native ``jax.vmap`` batching via ``custom_vmap``.
+    Non-AD ``DynamicJaxprTracer`` slabs are accepted by default (matching
+    explicit-API and ``jax.jit(value_and_grad(loss, argnums=0))`` callers);
+    AD tracers and staged ``jax.grad(jax.jit(f))(weights)`` are rejected via
+    ``ad_only=True`` plus ``_guard_frozen_weight_slab``.
     """
+    del weights_proven_frozen
     _ensure_jax()
+    from ._metal_trunk import (
+        _guard_frozen_weight_slab,
+        tree_has_tracer as _trunk_tree_has_tracer,
+    )
+
+    slab_pair = (bf16_slab, f32_slab)
+    if _trunk_tree_has_tracer(slab_pair, ad_only=True):
+        raise ValueError(
+            "metal_template_pair_stack supports frozen weights only; weight slabs contain AD tracers."
+        )
+    bf16_slab = _guard_frozen_weight_slab(bf16_slab)
+    f32_slab = _guard_frozen_weight_slab(f32_slab)
     op = _make_template_stack_vjp(
         int(num_blocks),
         int(_f32_bits_int(dropout_rate)),
@@ -904,17 +1008,16 @@ def can_use_native_template_stack(
     act: jax.Array,
     *,
     kv_perm: Any = None,
+    caps: int | None = None,
 ) -> tuple[bool, float]:
     """Return ``(eligible, dropout_rate)`` for wiring inside ``SingleTemplateEmbedding``."""
-    _ensure_jax()
     if kv_perm is not None:
         return False, 0.0
-    _ensure_jax()
     if not (bool(global_config.get("fast_kernels", True))):
         return False, 0.0
     if bool(global_config.get("use_cueq", False)):
         return False, 0.0
-    if act.ndim != 3 or act.dtype != jnp.bfloat16:
+    if not hasattr(act, "shape") or len(act.shape) != 3 or not _dtype_is_bf16(act):
         return False, 0.0
     if int(act.shape[0]) != int(act.shape[1]) or int(act.shape[0]) < 1 or int(act.shape[-1]) != C_T:
         return False, 0.0
@@ -956,6 +1059,6 @@ def can_use_native_template_stack(
         or float(getattr(tae, "dropout_rate", 0.0)) != dr
     ):
         return False, 0.0
-    if not template_stack_enabled():
+    if not template_stack_enabled(caps=caps):
         return False, 0.0
     return True, dr

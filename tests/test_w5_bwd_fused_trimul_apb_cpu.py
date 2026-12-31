@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave-5 P0.2 + P1.3 backward optimization CPU verification suite.
 
 Covers:
@@ -294,8 +294,6 @@ def test_w5_static_invariants_smem_and_wiring():
     assert "% H" not in sg_fn
 
     # SMEM <= 48 KiB for every new kernel.
-    assert 2 * 32 * 33 * 2 <= 48 * 1024  # tm_gate_fwd_packed4_kernel
-    assert 4 * 32 * 33 * 2 <= 48 * 1024  # tm_alg_gate_bwd_pack_kernel<2>
     for h_s in (4, 8, 16, 32):
         for c_z in (128, 256, 384, 512):
             smem_pb = h_s * c_z * 2 + c_z * 4

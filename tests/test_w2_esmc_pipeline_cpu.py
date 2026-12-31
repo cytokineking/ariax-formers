@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU unit tests for Wave-2/3 ESMC native ABI/engine and math reference oracle."""
 from __future__ import annotations
 
@@ -125,214 +125,6 @@ def _make_esmc_weights(n_layers: int, d: int = 128, ff: int = 256, *, dtype: tor
     return layers
 
 
-class _MockEsmSeqBlock(nn.Module):
-    def __init__(self, d: int, ff: int, n_layers: int) -> None:
-        super().__init__()
-        self.residue_scaling_factor = math.sqrt(n_layers / 36.0)
-        self.attn = nn.Module()
-        self.attn.layernorm_qkv = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 3 * d, bias=False))
-        self.attn.q_ln = nn.LayerNorm(d, bias=False)
-        self.attn.k_ln = nn.LayerNorm(d, bias=False)
-        self.attn.out_proj = nn.Linear(d, d, bias=False)
-        self.ffn = nn.Sequential(
-            nn.LayerNorm(d),
-            nn.Linear(d, 2 * ff, bias=False),
-            _SwiGLU(),
-            nn.Linear(ff, d, bias=False),
-        )
-        self.geom_attn = None
-
-
-class _MockEsmSeqStack(nn.Module):
-    def __init__(self, n_layers: int = 2, d: int = 128, ff: int = 256) -> None:
-        super().__init__()
-        self.n_layers = n_layers
-        self.d_model = d
-        self.n_heads = d // 64
-        self.blocks = nn.ModuleList([_MockEsmSeqBlock(d, ff, n_layers) for _ in range(n_layers)])
-        self.norm = nn.LayerNorm(d, bias=False)
-
-    def forward(self, x: torch.Tensor, sequence_id: torch.Tensor | None = None, **kwargs):
-        hiddens = []
-        lw_list = [
-            EsmcLayerWeights(
-                b.attn.layernorm_qkv[0].weight,
-                b.attn.layernorm_qkv[0].bias,
-                b.attn.layernorm_qkv[1].weight,
-                b.attn.q_ln.weight,
-                b.attn.k_ln.weight,
-                b.attn.out_proj.weight,
-                b.ffn[0].weight,
-                b.ffn[0].bias,
-                b.ffn[1].weight,
-                b.ffn[3].weight,
-            )
-            for b in self.blocks
-        ]
-        cur = x.float()
-        for b, lw in zip(self.blocks, lw_list):
-            cur = _esmc_block_oracle(cur, lw, self.n_heads, b.residue_scaling_factor, sequence_id)
-            hiddens.append(cur.to(dtype=x.dtype))
-        return self.norm(cur).to(dtype=x.dtype), cur.to(dtype=x.dtype), tuple(hiddens), None
-
-
-class _MockHfEsmcFfn(nn.Module):
-    def __init__(self, d: int, ff: int) -> None:
-        super().__init__()
-        self.layer_norm_weight = nn.Parameter(torch.ones(d))
-        self.layer_norm_bias = nn.Parameter(torch.zeros(d))
-        self.fc1_weight = nn.Parameter(0.05 * torch.randn(2 * ff, d))
-        self.fc2_weight = nn.Parameter(0.05 * torch.randn(d, ff))
-
-
-class _MockHfEsmcBlock(nn.Module):
-    def __init__(self, d: int, ff: int, n_layers: int) -> None:
-        super().__init__()
-        self.residue_scaling_factor = math.sqrt(n_layers / 36.0)
-        self.layernorm_qkv = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 3 * d, bias=False))
-        self.q_ln = nn.LayerNorm(d, bias=False)
-        self.k_ln = nn.LayerNorm(d, bias=False)
-        self.out_proj = nn.Linear(d, d, bias=False)
-        self.ffn = _MockHfEsmcFfn(d, ff)
-
-
-class _MockHfEsmcStack(nn.Module):
-    def __init__(self, n_layers: int = 2, d: int = 128, ff: int = 256) -> None:
-        super().__init__()
-        self.n_heads = d // 64
-        self.blocks = nn.ModuleList([_MockHfEsmcBlock(d, ff, n_layers) for _ in range(n_layers)])
-        self.norm = nn.LayerNorm(d, bias=False)
-
-    def forward(self, x: torch.Tensor, sequence_id: torch.Tensor | None = None, layers_to_collect=None, **kwargs):
-        cur = x.float()
-        all_h = [cur.to(dtype=x.dtype)]
-        for b in self.blocks:
-            lw = EsmcLayerWeights(
-                b.layernorm_qkv[0].weight,
-                b.layernorm_qkv[0].bias,
-                b.layernorm_qkv[1].weight,
-                b.q_ln.weight,
-                b.k_ln.weight,
-                b.out_proj.weight,
-                b.ffn.layer_norm_weight,
-                b.ffn.layer_norm_bias,
-                b.ffn.fc1_weight,
-                b.ffn.fc2_weight,
-            )
-            cur = _esmc_block_oracle(cur, lw, self.n_heads, b.residue_scaling_factor, sequence_id)
-            all_h.append(cur.to(dtype=x.dtype))
-        norm_x = self.norm(cur).to(dtype=x.dtype)
-        # Match real transformers.models.esmc.modeling_esmc.py:952-969:
-        # None -> empty (); provided -> deduplicated ascending, out-of-range ignored,
-        # and post-norm norm_x appended at index n_layers.
-        n_layers = len(self.blocks)
-        if layers_to_collect is None:
-            collected: tuple[torch.Tensor, ...] = ()
-        else:
-            wanted = {int(i) for i in layers_to_collect}
-            h_out = [all_h[i] for i in range(n_layers) if i in wanted]
-            if n_layers in wanted:
-                h_out.append(norm_x)
-            collected = tuple(h_out)
-        return norm_x, cur.to(dtype=x.dtype), collected, None
-
-
-class _MockTriMul(nn.Module):
-    def __init__(self, c_z: int = 256, c_mid: int = 128) -> None:
-        super().__init__()
-        self.norm_in = nn.LayerNorm(c_z)
-        self.norm_out = nn.LayerNorm(c_mid)
-        self.proj_a_in = nn.Linear(c_z, c_mid, bias=False)
-        self.proj_a_gate = nn.Linear(c_z, c_mid, bias=False)
-        self.proj_b_in = nn.Linear(c_z, c_mid, bias=False)
-        self.proj_b_gate = nn.Linear(c_z, c_mid, bias=False)
-        self.proj_out = nn.Linear(c_mid, c_z, bias=False)
-        self.proj_out_gate = nn.Linear(c_z, c_z, bias=False)
-
-
-class _MockSwiGLUTrans(nn.Module):
-    def __init__(self, c: int = 256, tf: int = 4) -> None:
-        super().__init__()
-        self.norm = nn.LayerNorm(c)
-        self.fc1 = nn.Linear(c, c * tf, bias=False)
-        self.fc2 = nn.Linear(c, c * tf, bias=False)
-        self.fc3 = nn.Linear(c * tf, c, bias=False)
-
-
-class _MockFoldingTrunk(nn.Module):
-    def __init__(self, n_blocks: int = 2, c_z: int = 256) -> None:
-        super().__init__()
-        blk_list = []
-        for _ in range(n_blocks):
-            blk = nn.Module()
-            blk.tri_mul_out = _MockTriMul(c_z, 128)
-            blk.tri_mul_in = _MockTriMul(c_z, 128)
-            blk.transition_z = _MockSwiGLUTrans(c_z, 4)
-            blk_list.append(blk)
-        self.layers = nn.ModuleList(blk_list)
-        self.orig_called = 0
-
-    def forward(self, z: torch.Tensor, pair_mask: torch.Tensor | None = None) -> torch.Tensor:
-        self.orig_called += 1
-        return z
-
-
-class _MockAdaLN(nn.Module):
-    def __init__(self, c: int) -> None:
-        super().__init__()
-        self.ln_s = nn.LayerNorm(c, bias=False)
-        self.gamma = nn.Linear(c, c, bias=True)
-        self.beta = nn.Linear(c, c, bias=False)
-
-    def forward(self, a: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-        s_hat = self.ln_s(s)
-        a_hat = F.layer_norm(a, (a.shape[-1],))
-        return torch.sigmoid(self.gamma(s_hat)) * a_hat + self.beta(s_hat)
-
-
-class _MockDiffAttn(nn.Module):
-    def __init__(self, c_s: int = 768, h_s: int = 16, d_s: int = 48, c_z: int = 256) -> None:
-        super().__init__()
-        self.num_heads = h_s
-        hd = h_s * d_s
-        self.adaln = _MockAdaLN(c_s)
-        self.norm_z = nn.LayerNorm(c_z, bias=False)
-        self.proj_z = nn.Linear(c_z, h_s, bias=False)
-        self.proj_q = nn.Linear(c_s, hd, bias=True)
-        self.proj_k = nn.Linear(c_s, hd, bias=False)
-        self.proj_v = nn.Linear(c_s, hd, bias=False)
-        self.proj_g = nn.Linear(c_s, hd, bias=False)
-        self.proj_o = nn.Linear(hd, c_s, bias=False)
-        self.og = nn.Linear(c_s, c_s, bias=True)
-
-
-class _MockDiffTrans(nn.Module):
-    def __init__(self, c_s: int = 768, tf: int = 2) -> None:
-        super().__init__()
-        self.adaln = _MockAdaLN(c_s)
-        self.fc1 = nn.Linear(c_s, c_s * tf, bias=False)
-        self.fc2 = nn.Linear(c_s, c_s * tf, bias=False)
-        self.fc3 = nn.Linear(c_s * tf, c_s, bias=False)
-        self.og = nn.Linear(c_s, c_s, bias=True)
-
-
-class _MockDiffusionTransformer(nn.Module):
-    def __init__(self, n_blocks: int = 12, c_s: int = 768, h_s: int = 16, d_s: int = 48, c_z: int = 256) -> None:
-        super().__init__()
-        blocks = []
-        for _ in range(n_blocks):
-            blk = nn.Module()
-            blk.attention = _MockDiffAttn(c_s, h_s, d_s, c_z)
-            blk.transition = _MockDiffTrans(c_s, 2)
-            blocks.append(blk)
-        self.blocks = nn.ModuleList(blocks)
-        self.orig_called = 0
-
-    def forward(self, a: torch.Tensor, s_cond: torch.Tensor, z: torch.Tensor, seq_mask: torch.Tensor | None = None) -> torch.Tensor:
-        self.orig_called += 1
-        return a
-
-
 # ---------------------------------------------------------------------------
 # 1. Pure-PyTorch ESMC math contract tests
 # ---------------------------------------------------------------------------
@@ -440,26 +232,6 @@ def test_esmc_frozen_weight_autograd_dx_in_parity_and_bf16_fp32_res():
 
 
 # ---------------------------------------------------------------------------
-# 2. Full zero-patch / unpatch integration tests across all 4 hooks
-# ---------------------------------------------------------------------------
-
-
-def _install_mock_module(monkeypatch: pytest.MonkeyPatch, name: str, attrs: dict[str, object]) -> types.ModuleType:
-    parts = name.split(".")
-    for i in range(1, len(parts)):
-        parent = ".".join(parts[:i])
-        if parent not in sys.modules:
-            pkg = types.ModuleType(parent)
-            pkg.__path__ = []  # type: ignore[attr-defined]
-            monkeypatch.setitem(sys.modules, parent, pkg)
-    mod = types.ModuleType(name)
-    for k, v in attrs.items():
-        setattr(mod, k, v)
-    monkeypatch.setitem(sys.modules, name, mod)
-    return mod
-
-
-# ---------------------------------------------------------------------------
 # 3. Static C-ABI header & CPU engine layout/validation tests
 # ---------------------------------------------------------------------------
 
@@ -468,7 +240,7 @@ def test_c_abi_header_pure_c99_c11_cpp20_and_layout_probe(tmp_path: Path):
     # Verify ZERO framework/CUDA headers leaked into pure-C header or engine hpp.
     for path in (ESMC_HEADER, ESMC_ENGINE_HPP):
         txt = path.read_text(encoding="utf-8")
-        assert "LicenseRef-AriaxBio-SAL-1.1" in txt
+        assert "LicenseRef-AriaxBio-SAL-1.2" in txt
         for forbidden in ("#include <cuda", "#include <torch", "#include <pybind11", "#include <xla", "#include <jax"):
             assert forbidden not in txt, f"Forbidden include {forbidden!r} in {path}"
 

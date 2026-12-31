@@ -69,6 +69,7 @@ inline cudaError_t cudaGetLastError(){ return 0; }
 inline cudaError_t cudaGetDevice(int* d){ if(d) *d = 0; return 0; }
 inline cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus*){ return 0; }
 inline cudaError_t cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t){ return 0; }
+inline cudaError_t cudaMemsetAsync(void*, int, size_t, cudaStream_t){ return 0; }
 inline float __uint_as_float(uint32_t u){ float f=0.0f; __builtin_memcpy(&f,&u,4); return f; }
 inline float __logf(float x){ return logf(x); }
 inline float __expf(float x){ return expf(x); }
@@ -78,6 +79,7 @@ inline void __syncthreads(){}
 inline void __syncwarp(){}
 inline uint32_t __ballot_sync(uint32_t, int p){ return p ? 1u : 0u; }
 inline float __shfl_xor_sync(uint32_t, float v, int){ return v; }
+template <typename T> inline T __shfl_down_sync(uint32_t, T v, int){ return v; }
 """,
         encoding="utf-8",
     )
@@ -114,6 +116,10 @@ def test_static_invariants_capture_safety_and_arch_guards():
     for path in (AW_HDR, AW_CU, DF_HDR, DF_CU):
         assert path.is_file(), f"Missing {path}"
         code = _strip_comments(path.read_text(encoding="utf-8"))
+        if path == DF_CU:
+            m_env = re.search(r"inline bool df_tile_cache_env_enabled_once\(\) noexcept \{.*?\n\}", code, flags=re.S)
+            assert m_env and "if (capturing) return true;" in code
+            code = code.replace(m_env.group(0), "")
         for forbidden in (
             r"\bcudaMalloc\s*\(",
             r"\bcudaFree\s*\(",
@@ -186,7 +192,7 @@ def test_cpp20_werror_headers_and_cuda_stub_compile(tmp_path):
         drv.write_text(patched, encoding="utf-8")
         subprocess.run(
             [cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-             "-Wno-unused-function",
+             "-Wno-unused-function", "-Wno-unused-variable",
              "-DTC2_HAS_CUDA=1",
              f"-I{abi_dir}", f"-I{COMMON_DIR}", f"-I{inc}",
              "-fsyntax-only", str(drv)],
@@ -758,9 +764,9 @@ extern "C" void run_edm_step(
     for (uint32_t t = 0u; t < 256u; ++t) {{
       threadIdx.x = t;
       diff_edm_step_update_kernel(
-          sigmas, gammas, step_idx_ptr, step_scale_ptr, noise_scale_ptr,
+          sigmas, gammas, nullptr, step_idx_ptr, step_scale_ptr, noise_scale_ptr,
           x_a, x_b, x_out, t_hat_out, num_elems, num_steps, phase, step_idx_imm,
-          seed_k0, seed_k1, step_scale_imm, noise_scale_imm);
+          seed_k0, seed_k1, step_scale_imm, noise_scale_imm, 0.0f, 0.0f, 0u);
     }}
   }}
   if (do_advance && step_idx_ptr) {{

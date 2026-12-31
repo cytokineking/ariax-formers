@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Reversible Layer-2 eager weight-extractor bridge for **Chai-1**.
 
 Replaces brittle TorchScript IR surgery with a clean, pure-PyTorch eager bridge
@@ -41,10 +41,7 @@ from ariax_formers.plugins import (
 
 PLUGIN_NAME = "chai1_eager"
 _TARGET_CLASSES: tuple[tuple[str, str], ...] = (
-    ("chai_lab.model.chai1", "Chai1"),
-    ("chai_lab.models.trunk", "Trunk"),
-    ("chai_lab.models.diffusion", "DiffusionTransformer"),
-    ("chai_lab.models.esm", "ESM2Adapter"),
+    ("chai_lab.chai1", "ModuleWrapper"),
 )
 
 _PAIR_BLK_RE = re.compile(r"^(?:trunk\.layers|pair_blocks|layers)\.(\d+)\.(.+)$")
@@ -68,18 +65,7 @@ def _explicit_api_opted_out(target: Any) -> bool:
 
 
 def _backend_ok(strict: bool = False) -> PatchResult | None:
-    inelig = check_plugin_backend_eligibility(PLUGIN_NAME, strict=strict)
-    if inelig is not None:
-        return inelig
-    from ariax_formers.core import backends as afm_backends
-
-    req = afm_backends.configured_backend()
-    if req in ("metal", "tpu"):
-        reason = f"cuda_only_plugin_on_{req}"
-        if strict:
-            raise RuntimeError(f"{PLUGIN_NAME} ineligible: {reason}")
-        return PatchResult(PLUGIN_NAME, active=False, reason=reason)
-    return None
+    return check_plugin_backend_eligibility(PLUGIN_NAME, strict=strict)
 
 
 def _has_live_hooks(mod: Any) -> bool:
@@ -365,6 +351,9 @@ def _dispatch_chai1_call(
     if _has_live_hooks(inst):
         record_decline(PLUGIN_NAME, "forward", "live_hooks")
         return orig_fn(*args, **kwargs)
+    if hasattr(inst, "jit_module") or type(inst).__name__ == "ModuleWrapper":
+        record_decline(PLUGIN_NAME, "forward", "torchscript_module_wrapper")
+        return orig_fn(*args, **kwargs)
     dialect = detect_chai1_dialect(inst)
     if dialect is None:
         record_decline(PLUGIN_NAME, "forward", "unknown_chai1_dialect")
@@ -391,6 +380,9 @@ def convert_chai1_module(mod: Any) -> PatchResult:
     if _has_live_hooks(mod):
         record_decline(PLUGIN_NAME, "convert", "live_hooks")
         return PatchResult(PLUGIN_NAME, active=False, reason="live_hooks")
+    if hasattr(mod, "jit_module") or type(mod).__name__ == "ModuleWrapper":
+        record_decline(PLUGIN_NAME, "convert", "torchscript_module_wrapper")
+        return PatchResult(PLUGIN_NAME, active=False, reason="torchscript_module_wrapper")
     dialect = detect_chai1_dialect(mod)
     if dialect is None:
         record_decline(PLUGIN_NAME, "convert", "unknown_chai1_dialect")
@@ -429,10 +421,7 @@ class Chai1EagerPlugin(UpstreamPlugin):
     name = PLUGIN_NAME
     layer = 2
     trigger_modules = (
-        "chai_lab.model.chai1",
-        "chai_lab.models.trunk",
-        "chai_lab.models.diffusion",
-        "chai_lab.models.esm",
+        "chai_lab.chai1",
     )
 
     def patch(self, *, strict: bool = False) -> PatchResult:

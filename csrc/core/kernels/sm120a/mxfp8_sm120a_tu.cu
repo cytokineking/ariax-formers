@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Wave 7/17 Strictly Opt-In Blackwell sm_120a Hardware Block-Scaled MXFP8 TU.
 // Unique private namespace: tc2_w7_mxfp8_sm120a.

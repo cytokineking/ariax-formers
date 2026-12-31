@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Hopper (sm_90a) Stream-B MSA Transition kernels (W14-7 — pruned to silicon winners):
 //   1. sb_mt_fwd_2wg_kernel<SAVE_MASK, H_SPLIT> + sb_mt_reduce_fwd_kernel<H_SPLIT>:

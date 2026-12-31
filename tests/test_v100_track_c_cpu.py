@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU unit tests for Track C v1.0.0 fixes (TPU, trunk VMM, pairformer/MPNN, JAX build)."""
 from __future__ import annotations
 
@@ -676,7 +676,6 @@ def test_jax_build_nvcc_jobs_ram_capped_and_env_override(monkeypatch: pytest.Mon
     assert jax_build._nvcc_jobs() == 6
 
     monkeypatch.delenv("AFM_NVCC_JOBS", raising=False)
-    monkeypatch.delenv("BC2_CUDA_FOLDJET_NVCC_JOBS", raising=False)
     monkeypatch.setattr(afm_env, "nvcc_jobs", lambda: 4)
     monkeypatch.setattr(os, "cpu_count", lambda: 64)
 
@@ -775,7 +774,7 @@ def test_jax_build_lpt_tu_scheduling(tmp_path: Path) -> None:
         _mk("host_big.cpp", 5000, "host"),
         _mk("regular_small_tu.cu", 200, "device"),
         _mk("regular_huge_tu.cu", 90000, "device"),
-        _mk("trimul_sm120a_opt_tu.cu", 150, "device"),
+        _mk("trimul_sm120a_k1k3b_fast_tu.cu", 150, "device"),
         _mk("triattn_sm120a_v6_tu.cu", 800, "device"),
         _mk("msa_diff_atom_bwd_tu.cu", 400, "device"),
         _mk("pf_wide_diff_sm90a_tu.cu", 300, "device"),
@@ -792,7 +791,7 @@ def test_jax_build_lpt_tu_scheduling(tmp_path: Path) -> None:
         "pf_wide_diff_sm90a_tu.cu",
         "msa_diff_atom_bwd_tu.cu",
         "triattn_sm120a_v6_tu.cu",
-        "trimul_sm120a_opt_tu.cu",
+        "trimul_sm120a_k1k3b_fast_tu.cu",
         "regular_huge_tu.cu",
         "regular_small_tu.cu",
         "host_big.cpp",
@@ -888,4 +887,138 @@ def test_v100_final_polish_jax_build_cgroup_inactive_file_and_direct_pallas_guar
     )
     assert x_mid.shape == (n, n, c) and float(x_mid[0, 0, 0]) == 3.0
     assert y_mono.shape == (n, n, c)
+
+
+def test_trunk_ops_v101_vram_contention_4_hunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("jax")
+    from ariax_formers.jax import build as trunk_build, trunk_ops
+
+    gib = 1 << 30
+
+    # Hunk 1: XLA_CLIENT_MEM_FRACTION fallback + XLA_PYTHON_CLIENT_MEM_FRACTION precedence.
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
+    monkeypatch.delenv("XLA_CLIENT_MEM_FRACTION", raising=False)
+    assert trunk_ops._xla_mem_fraction() is None
+    monkeypatch.setenv("XLA_CLIENT_MEM_FRACTION", "0.75")
+    assert trunk_ops._xla_mem_fraction() == 0.75
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.60")
+    assert trunk_ops._xla_mem_fraction() == 0.60
+
+    # Hunk 2: Cold compile #1 with mapped_extra_bytes > 0 & mapped_main_bytes == 0
+    # keeps full >= 3.5 GiB ctx_and_safety and does NOT subtract jax_in_use_bytes from weights.
+    weight_bytes = int(1.154 * gib)
+    rec0_bytes = int(0.10 * gib)
+    scratch_bytes = int(0.60 * gib)
+    harness_bytes = int(0.10 * gib)
+    plan_272 = _fake_tape_plan(
+        tape_bytes=int(19.64 * gib),
+        scratch_bytes=scratch_bytes,
+        weight_bytes=weight_bytes,
+        rec0_bytes=rec0_bytes,
+    )
+    ov_cold_ext1 = trunk_ops._ext_non_tape_overhead_bytes(
+        phys_total=int(31.36 * gib),
+        L=272,
+        num_blocks=48,
+        n_msa=2,
+        plan=plan_272,
+        extra_tape_bytes=0,
+        extra_scratch_bytes=0,
+        extra_harness_bytes=harness_bytes,
+        jax_in_use_bytes=int(2.0 * gib),
+        mapped_main_bytes=0,
+        mapped_extra_bytes=int(1.61 * gib),
+    )
+    heads_272 = max(1 << 30, 36 * (272 * 272 * 128 * 2))
+    expected_cold_272 = int(3.5 * gib) + heads_272 + weight_bytes + rec0_bytes + scratch_bytes + harness_bytes
+    assert ov_cold_ext1 == expected_cold_272
+
+    # 96 GB PRO 6000 regression check: max(3.5 GiB, 4% * 95 GiB) == 3.80 GiB (unchanged).
+    phys_95 = int(95 * gib)
+    ov_95 = trunk_ops._ext_non_tape_overhead_bytes(
+        phys_total=phys_95,
+        L=272,
+        num_blocks=48,
+        n_msa=2,
+        plan=plan_272,
+        extra_tape_bytes=0,
+        extra_scratch_bytes=0,
+        extra_harness_bytes=harness_bytes,
+        jax_in_use_bytes=0,
+        mapped_main_bytes=0,
+        mapped_extra_bytes=0,
+        is_growing=True,
+    )
+    assert ov_95 == int(phys_95 * 0.04) + heads_272 + weight_bytes + rec0_bytes + scratch_bytes + harness_bytes
+
+    # Hunk 3A: Zero-growth VMM reuse admits req_main <= mapped_main & req_extra <= mapped_extra
+    # even when live phys_free (0.5 GiB) < ov_warm.
+    t4_plan = _fake_tape_plan(
+        tape_bytes=int(20.0 * gib),
+        scratch_bytes=scratch_bytes,
+        weight_bytes=weight_bytes,
+        rec0_bytes=rec0_bytes,
+    )
+    t4_plan.status = trunk_build.TC2_OK
+    monkeypatch.setattr(trunk_build, "plan_trunk_tape", lambda **_kw: t4_plan)
+    reused = trunk_ops._plan_external_main_for_budget(
+        arch_id=120,
+        L=272,
+        n_msa=2,
+        num_blocks=48,
+        opm_first=False,
+        ta_layout_mode=0,
+        ta_db_atomic_mode=0,
+        num_resident_models=1,
+        phys_total=int(31.36 * gib),
+        reclaimable_bytes=int(23.1 * gib),
+        extra_tape_bytes=int(1.6 * gib),
+        extra_scratch_bytes=0,
+        main_harness_bytes=harness_bytes,
+        phys_free_bytes=int(0.5 * gib),
+        mapped_main_bytes=int(21.0 * gib),
+        mapped_extra_bytes=int(1.6 * gib),
+        jax_in_use_bytes=int(2.0 * gib),
+    )
+    assert reused is t4_plan
+
+    # Growing beyond mapped_main with only 0.5 GiB phys_free is still rejected cleanly.
+    too_big = trunk_ops._plan_external_main_for_budget(
+        arch_id=120,
+        L=272,
+        n_msa=2,
+        num_blocks=48,
+        opm_first=False,
+        ta_layout_mode=0,
+        ta_db_atomic_mode=0,
+        num_resident_models=1,
+        phys_total=int(31.36 * gib),
+        reclaimable_bytes=int(23.1 * gib),
+        extra_tape_bytes=int(1.6 * gib),
+        extra_scratch_bytes=0,
+        main_harness_bytes=harness_bytes,
+        phys_free_bytes=int(0.5 * gib),
+        mapped_main_bytes=int(18.0 * gib),
+        mapped_extra_bytes=int(1.6 * gib),
+        jax_in_use_bytes=int(2.0 * gib),
+    )
+    assert too_big is None
+
+    # Hunk 3B & Hunk 4 source/logic verification: extra zero-growth reuse & cuda_async bytes_limit<=0.
+    src = Path(trunk_ops.__file__).read_text(encoding="utf-8")
+    assert "extra_fits = int(tape_b) <= int(mapped_extra)" in src
+    assert "_jax_prealloc_disabled and _main_t1_blocks(ext_p) <= _main_t1_blocks(jax_cmp)" in src
+
+    # Direct logic verification of Hunk 4 decision for cuda_async (bytes_limit==0) vs prealloc BFC (>0).
+    ext_p = types.SimpleNamespace(total_tape_bytes=int(19.64 * gib), fp8_tape_mode=0, raw_plan=types.SimpleNamespace(num_blocks=0, blocks=[]))
+    jax_cmp = types.SimpleNamespace(total_tape_bytes=int(21.99 * gib), fp8_tape_mode=0, raw_plan=types.SimpleNamespace(num_blocks=0, blocks=[]))
+    assert trunk_ops._main_t1_blocks(ext_p) == 0 and trunk_ops._main_t1_blocks(jax_cmp) == 0
+    for bytes_limit, expected_ext_wins in ((0, True), (24 * gib, False)):
+        prealloc_off = int(bytes_limit) <= 0
+        ext_wins = (
+            True
+            if (prealloc_off and trunk_ops._main_t1_blocks(ext_p) <= trunk_ops._main_t1_blocks(jax_cmp))
+            else (int(ext_p.total_tape_bytes) >= int(jax_cmp.total_tape_bytes))
+        )
+        assert ext_wins is expected_ext_wins
 

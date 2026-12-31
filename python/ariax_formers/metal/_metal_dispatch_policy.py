@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 
 """Centralized, shape-dependent Metal kernel dispatch policy and telemetry.
 
@@ -17,37 +17,154 @@ from typing import Any
 
 from ariax_formers.core import env as _afm_env
 
-# FBC MetalJAX capability bitmask flags (from `metaljax_fbc_kernels_abi`).
-CAP_PORTABLE = 0x01
-CAP_NAX_BIT = 0x02
-CAP_R2_PORTABLE = 0x04
-CAP_R2_QKVG_BIT = 0x08
-CAP_FLASH_BASE_BIT = 0x10
-CAP_SIMDGROUP_BIT = 0x20
-CAP_O2_DBIAS_BIT = 0x40
-CAP_NATIVE_BATCHED_FFI_BIT = 0x80
-CAP_SUPER_KERNELS_BIT = 0x100
-CAP_WAVE5_KERNELS_BIT = 0x200
-# Bit 10 (0x400) intentionally skipped (legacy fbc7.2.2).
-CAP_FBC8_DROP_RES_ADD_LN = 0x800
-CAP_FBC8_TRI_MUL_V2 = 0x1000
-CAP_FBC8_PAIR_TRANS_ADDRES = 0x2000
-CAP_FBC9_NATIVE_TRUNK = 0x4000
-CAP_FBC10_EVO_TRUNK_GRAD = 0x8000
-CAP_FBC10_FLASH_IPA = 0x10000
-CAP_FBC10_FLASH_KV_ONLY = 0x20000
-CAP_FBC11_GOVERNOR_TRUNK = 0x40000
-CAP_FBC11_TRIMUL_OUT_POST = 0x80000
-CAP_FBC11_FLASH_IPA_FUSED_LN = 0x100000
-CAP_FBC12_TRIATTN_OUT_POST = 0x200000
-CAP_FBC12_IPA_PAIR_LN_BIAS = 0x400000
+# FBC MetalJAX capability bitmask flags (bits 0..47, Waves M1-M11).
+# Matches `metaljax_fbc_kernels_abi()` (uint32, bits 0..31) and
+# `metaljax_fbc_kernels_abi_v2()` (uint64, bits 0..47) in
+# `cytokineking/metaljax` `plugin-native/metal/metal_client.cc` and
+# `plugin-native/runtime/m{6,7,8,9,10}_hooks.h`.
+CAP_PORTABLE = 0x01                       # bit 0: portable Apple Silicon kernels (threefry, haiku_ln, tri_mul, clear_cache)
+CAP_NAX_BIT = 0x02                        # bit 1: Metal 4 / M5 NAX Flash Triangle Attention
+CAP_R2_PORTABLE = 0x04                    # bit 2: Round 2 portable kernels (tri_mul_pg4)
+CAP_R2_QKVG_BIT = 0x08                    # bit 3: Round 2 Metal 4 NAX kernels (flash_tri_attn_qkvg + D=16)
+CAP_FLASH_BASE_BIT = 0x10                 # bit 4: Flash Attention v2 ABI (L[B,H,N,2] float2 normalizer, bf16 dBpart)
+CAP_SIMDGROUP_BIT = 0x20                  # bit 5: Portable Apple7+ (M1-M5) simdgroup_matrix Flash Triangle Attention
+CAP_O2_DBIAS_BIT = 0x40                   # bit 6: fbc6 deterministic O(N^2) FP32 dBslab Flash backward
+CAP_NATIVE_BATCHED_FFI_BIT = 0x80         # bit 7: fbc7 native T-batched FFI lowering
+CAP_SUPER_KERNELS_BIT = 0x100             # bit 8: fbc7 super-kernels (TriMul-PG4-LN, NAX PairTransition, pack4 QKVG bwd)
+CAP_WAVE5_KERNELS_BIT = 0x200             # bit 9: fbc7.2 fused Evoformer post-op kernels
+CAP_RESERVED_BIT10 = 0x400                # bit 10: reserved / skipped (legacy fbc7.2.2)
+CAP_FBC8_DROP_RES_ADD_LN = 0x800          # bit 11: fbc8 fused drop_res_add_ln & gate_drop_res_add_ln (M2-1a)
+CAP_FBC8_TRI_MUL_V2 = 0x1000              # bit 12: fbc8 TriMul v2 (fused PG4 + TriMul + LN + nosave) (M2-2)
+CAP_FBC8_PAIR_TRANS_ADDRES = 0x2000       # bit 13: fbc8 fused PairTransition + residual add (M2-1b)
+CAP_FBC9_NATIVE_TRUNK = 0x4000            # bit 14: fbc9 native Metal Evoformer trunk T0 spike (M3-0)
+CAP_FBC10_EVO_TRUNK_GRAD = 0x8000         # bit 15: fbc10 differentiable native Metal Evoformer trunk (M3-1/M3-2)
+CAP_FBC10_FLASH_IPA = 0x10000             # bit 16: fbc10 native Metal Flash IPA (M3-3)
+CAP_FBC10_FLASH_KV_ONLY = 0x20000         # bit 17: fbc10 KV-only Flash TriAttn & fused QKV+gate bwd (M3-4)
+CAP_FBC11_GOVERNOR_TRUNK = 0x40000        # bit 18: fbc11 governor-aware trunk, compact masks, T4 pruning (M4-1/M4-2)
+CAP_FBC11_TRIMUL_OUT_POST = 0x80000       # bit 19: fbc11 B7_lin & fused TriMul out/gate+post-op fwd/bwd (M4-3)
+CAP_FBC11_FLASH_IPA_FUSED_LN = 0x100000   # bit 20: fbc11 raw-BF16 fused pair_layer_norm Flash-IPA (M4-4)
+CAP_FBC12_TRIATTN_OUT_POST = 0x200000     # bit 21: fbc12 fused NAX TriAttn out-proj + post-op (M5-3)
+CAP_FBC12_IPA_PAIR_LN_BIAS = 0x400000     # bit 22: fbc12 fused IEEE-FP32 pair LN + attention_2d bias (M5-4)
 
+# Wave M6 (bits 23..26, m6_hooks.h)
+CAP_M6_T25_YT_TAPE = 1 << 23              # 0x800000 (M6-1, kCapT25YtTape)
+CAP_M6_TRIMUL_V3_STATIC = 1 << 24         # 0x1000000 (M6-2, kCapTriMulV3Static)
+CAP_M6_TRIATTN_MW = 1 << 25               # 0x2000000 (M6-3, kCapTriAttnMW)
+CAP_M6_MSA_S2_FUSED = 1 << 26             # 0x4000000 (M6-6, kCapMsaS2Fused)
+
+# Wave M7 32-bit (bits 27..31, m7_hooks.h)
+CAP_M7_MONOMER_EPILOGUE = 1 << 27         # 0x8000000 (M7-1, kCapM7MonomerEpilogue)
+CAP_M7_NREAL_COMPACT = 1 << 28            # 0x10000000 (M7-2, kCapM7NRealCompact)
+# Unavailable stub on fbc8/fbc9: M7StructModuleAvailable() returns false.
+CAP_M7_STRUCT_MODULE = 1 << 29            # 0x20000000 (M7-3a, kCapM7StructModule)
+CAP_M7_TEMPLATE_STACK = 1 << 30           # 0x40000000 (M7-3b, kCapM7TemplateStack)
+CAP_ABI_V2_EXT = 1 << 31                  # 0x80000000 (abi_v2 64-bit export present, kCapAbiV2Ext)
+
+# Wave M7 64-bit abi_v2 (bits 32..33, m7_hooks.h)
+# Off when unset on fbc8/fbc9: M7DirectEncoderAvailable() returns false.
+CAP_M7_DIRECT_ARENA = 1 << 32             # 0x100000000 (M7-4, kCapM7DirectArena)
+CAP_M7_LOWERCACHE = 1 << 33               # 0x200000000 (M7-4, kCapM7LowerCache)
+
+# Wave M8 64-bit abi_v2 (bits 34..37, m8_hooks.h)
+CAP_M8_POOL_RNG = 1 << 34                 # 0x400000000 (M8-1, kCapM8PoolRng)
+CAP_M8_TRIATTN_V2 = 1 << 35               # 0x800000000 (M8-2, kCapM8TriAttnV2)
+CAP_M8_TRIMUL_POST_V3 = 1 << 36           # 0x1000000000 (M8-3, kCapM8TriMulPostV3)
+CAP_M8_PREP_TAPE = 1 << 37                # 0x2000000000 (M8-4, kCapM8PrepTape)
+
+# Wave M9 64-bit abi_v2 (bits 38..41, m9_hooks.h)
+CAP_M9_UNIVERSAL_GOV = 1 << 38            # 0x4000000000 (M9-1, kCapM9UniversalGov)
+CAP_M9_TRIATTN_STRIDED_DKV_SRAM = 1 << 39 # 0x8000000000 (M9-2, kCapM9TriAttnStridedAndDkvSram)
+CAP_M9_PAIR_TRANS_MPP_V2 = 1 << 40        # 0x10000000000 (M9-3, kCapM9PairTransMppV2)
+CAP_M9_COMPACT_TPL_BUDGET = 1 << 41       # 0x20000000000 (M9-4, kCapM9CompactAndTplBudget)
+
+# Wave M10 64-bit abi_v2 (bits 42..46, m10_hooks.h)
+CAP_M10_TRIATTN_BWD_MPP = 1 << 42         # 0x40000000000 (M10-1, kCapM10TriAttnBwdMpp)
+CAP_M10_KV_COOP_EXACT_MPP = 1 << 43       # 0x80000000000 (M10-2, kCapM10KvCoopExactMpp)
+CAP_M10_TRIMUL_SLC_MPP = 1 << 44          # 0x100000000000 (M10-3, kCapM10TriMulSlcMpp)
+CAP_M10_POSTOPS_V4_MPP = 1 << 45          # 0x200000000000 (M10-4, kCapM10PostOpsV4Mpp)
+CAP_M10_DESYNC_SLIM_TAPE = 1 << 46        # 0x400000000000 (M10-5, kCapM10DeSyncAndSlimTape)
+
+# Wave M11 64-bit abi_v2 (bit 47, metal_client.cc)
+CAP_M11_WAVE = 1 << 47                    # 0x800000000000 (kCapM11Wave: S=2 OPM, Tpl C=64/D=16, P1 hardening)
+
+# Composite capability masks and live M5 Max reference masks.
 CAP_NAX_FLASH = CAP_FLASH_BASE_BIT | CAP_NAX_BIT  # 0x12
 CAP_R2_NAX = CAP_FLASH_BASE_BIT | CAP_R2_QKVG_BIT | CAP_NAX_BIT  # 0x1a
 CAP_SIMDGROUP_FLASH = CAP_FLASH_BASE_BIT | CAP_SIMDGROUP_BIT  # 0x30
 CAP_R2_SIMDGROUP_FLASH = (
     CAP_FLASH_BASE_BIT | CAP_SIMDGROUP_BIT | CAP_R2_QKVG_BIT
 )  # 0x38
+
+CAPS_LEGACY_FBC7_MASK = 0x3FF
+CAPS_M9_TO_M11_MASK = (
+    CAP_M9_UNIVERSAL_GOV
+    | CAP_M9_TRIATTN_STRIDED_DKV_SRAM
+    | CAP_M9_PAIR_TRANS_MPP_V2
+    | CAP_M9_COMPACT_TPL_BUDGET
+    | CAP_M10_TRIATTN_BWD_MPP
+    | CAP_M10_KV_COOP_EXACT_MPP
+    | CAP_M10_TRIMUL_SLC_MPP
+    | CAP_M10_POSTOPS_V4_MPP
+    | CAP_M10_DESYNC_SLIM_TAPE
+    | CAP_M11_WAVE
+)
+CAPS_FBC8_V1_EXPECTED_MASK = 0xDFFFFBFF
+CAPS_FBC8_V2_EXPECTED_MASK = 0xFFFEDFFFFBFF
+
+# Canonical 48-bit capability specification table:
+# (bit, const_name, decode_key, cpp_symbol, wave, status_note)
+CAP_BIT_SPECS: tuple[tuple[int, str, str, str, str, str], ...] = (
+    (0, "CAP_PORTABLE", "portable", "bit0_portable", "M1", "active"),
+    (1, "CAP_NAX_BIT", "nax_bit", "bit1_nax", "M1", "active"),
+    (2, "CAP_R2_PORTABLE", "r2_portable", "bit2_r2_portable", "M1", "active"),
+    (3, "CAP_R2_QKVG_BIT", "r2_qkvg_bit", "bit3_r2_qkvg", "M1", "active"),
+    (4, "CAP_FLASH_BASE_BIT", "flash_base_bit", "bit4_flash_v2_abi", "M1", "active"),
+    (5, "CAP_SIMDGROUP_BIT", "simdgroup_bit", "bit5_simdgroup_flash", "M1", "active"),
+    (6, "CAP_O2_DBIAS_BIT", "o2_dbias", "kCapFbc6On2Dbias", "M1", "active"),
+    (7, "CAP_NATIVE_BATCHED_FFI_BIT", "native_batched_ffi", "kCapFbc7NativeBatchedFfi", "M1", "active"),
+    (8, "CAP_SUPER_KERNELS_BIT", "super_kernels", "kCapFbc7SuperKernels", "M1", "active"),
+    (9, "CAP_WAVE5_KERNELS_BIT", "wave5_kernels", "kCapFbc72EvoPostOp", "M1", "active"),
+    (10, "CAP_RESERVED_BIT10", "reserved_bit10", "reserved_legacy_fbc7_2_2", "M1", "reserved_skipped"),
+    (11, "CAP_FBC8_DROP_RES_ADD_LN", "drop_res_add_ln", "kCapFbc8DropResAddLn", "M2", "active"),
+    (12, "CAP_FBC8_TRI_MUL_V2", "tri_mul_v2", "kCapFbc8TriMulV2", "M2", "active"),
+    (13, "CAP_FBC8_PAIR_TRANS_ADDRES", "pair_trans_addres", "kCapFbc8PairTransAddRes", "M2", "active"),
+    (14, "CAP_FBC9_NATIVE_TRUNK", "native_trunk_t0", "kCapFbc9NativeTrunk", "M3", "active"),
+    (15, "CAP_FBC10_EVO_TRUNK_GRAD", "evo_trunk_grad", "kCapFbc10EvoTrunkGrad", "M3", "active"),
+    (16, "CAP_FBC10_FLASH_IPA", "flash_ipa", "kCapFbc10FlashIpa", "M3", "active"),
+    (17, "CAP_FBC10_FLASH_KV_ONLY", "flash_kv_only", "kCapFbc10FlashKvOnly", "M3", "active"),
+    (18, "CAP_FBC11_GOVERNOR_TRUNK", "governor_trunk", "kCapFbc11GovernorTrunk", "M4", "active"),
+    (19, "CAP_FBC11_TRIMUL_OUT_POST", "trimul_out_post", "kCapFbc11TriMulOutPost", "M4", "active"),
+    (20, "CAP_FBC11_FLASH_IPA_FUSED_LN", "flash_ipa_fused_ln", "kCapFbc11FlashIpaFusedLn", "M4", "active"),
+    (21, "CAP_FBC12_TRIATTN_OUT_POST", "triattn_out_post", "kCapFbc12TriAttnOutPost", "M5", "active"),
+    (22, "CAP_FBC12_IPA_PAIR_LN_BIAS", "ipa_pair_ln_bias", "kCapFbc12IpaPairLnBias", "M5", "active"),
+    (23, "CAP_M6_T25_YT_TAPE", "t25_yt_tape_m6", "kCapT25YtTape", "M6", "active"),
+    (24, "CAP_M6_TRIMUL_V3_STATIC", "trimul_v3_static_m6", "kCapTriMulV3Static", "M6", "active"),
+    (25, "CAP_M6_TRIATTN_MW", "triattn_mw_m6", "kCapTriAttnMW", "M6", "active"),
+    (26, "CAP_M6_MSA_S2_FUSED", "msa_s2_fused_m6", "kCapMsaS2Fused", "M6", "active"),
+    (27, "CAP_M7_MONOMER_EPILOGUE", "monomer_epilogue_m7", "kCapM7MonomerEpilogue", "M7", "active"),
+    (28, "CAP_M7_NREAL_COMPACT", "nreal_compact_m7", "kCapM7NRealCompact", "M7", "active"),
+    (29, "CAP_M7_STRUCT_MODULE", "struct_module_m7", "kCapM7StructModule", "M7", "unavailable_stub_on_fbc8_fbc9"),
+    (30, "CAP_M7_TEMPLATE_STACK", "template_stack_m7", "kCapM7TemplateStack", "M7", "active"),
+    (31, "CAP_ABI_V2_EXT", "abi_v2_ext", "kCapAbiV2Ext", "M7", "active"),
+    (32, "CAP_M7_DIRECT_ARENA", "direct_arena_m7", "kCapM7DirectArena", "M7", "off_when_unset_on_fbc8_fbc9"),
+    (33, "CAP_M7_LOWERCACHE", "lowercache_m7", "kCapM7LowerCache", "M7", "active"),
+    (34, "CAP_M8_POOL_RNG", "pool_rng_m8", "kCapM8PoolRng", "M8", "active"),
+    (35, "CAP_M8_TRIATTN_V2", "triattn_v2_m8", "kCapM8TriAttnV2", "M8", "active"),
+    (36, "CAP_M8_TRIMUL_POST_V3", "trimul_post_v3_m8", "kCapM8TriMulPostV3", "M8", "active"),
+    (37, "CAP_M8_PREP_TAPE", "prep_tape_m8", "kCapM8PrepTape", "M8", "active"),
+    (38, "CAP_M9_UNIVERSAL_GOV", "universal_gov_m9", "kCapM9UniversalGov", "M9", "active"),
+    (39, "CAP_M9_TRIATTN_STRIDED_DKV_SRAM", "triattn_strided_dkv_sram_m9", "kCapM9TriAttnStridedAndDkvSram", "M9", "active"),
+    (40, "CAP_M9_PAIR_TRANS_MPP_V2", "pair_trans_mpp_v2_m9", "kCapM9PairTransMppV2", "M9", "active"),
+    (41, "CAP_M9_COMPACT_TPL_BUDGET", "compact_tpl_budget_m9", "kCapM9CompactAndTplBudget", "M9", "active"),
+    (42, "CAP_M10_TRIATTN_BWD_MPP", "triattn_bwd_mpp_m10", "kCapM10TriAttnBwdMpp", "M10", "active"),
+    (43, "CAP_M10_KV_COOP_EXACT_MPP", "kv_coop_exact_mpp_m10", "kCapM10KvCoopExactMpp", "M10", "active"),
+    (44, "CAP_M10_TRIMUL_SLC_MPP", "trimul_slc_mpp_m10", "kCapM10TriMulSlcMpp", "M10", "active"),
+    (45, "CAP_M10_POSTOPS_V4_MPP", "postops_v4_mpp_m10", "kCapM10PostOpsV4Mpp", "M10", "active"),
+    (46, "CAP_M10_DESYNC_SLIM_TAPE", "desync_slim_tape_m10", "kCapM10DeSyncAndSlimTape", "M10", "active"),
+    (47, "CAP_M11_WAVE", "m11_wave", "kCapM11Wave", "M11", "active"),
+)
+
+_WAVE_ORDER: tuple[str, ...] = ("M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "M11")
 
 _TRUE_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
@@ -316,6 +433,291 @@ def caps_has_ipa_pair_ln_bias(caps: int) -> bool:
     return bool(caps & CAP_FBC12_IPA_PAIR_LN_BIAS)
 
 
+def caps_has_t25_yt_tape(caps: int) -> bool:
+    """Return True when Wave M6 T2.5_YT tape tier is set (bit 23, 0x800000)."""
+    return bool(caps & CAP_M6_T25_YT_TAPE)
+
+
+def caps_has_trimul_v3_static(caps: int) -> bool:
+    """Return True when Wave M6 TriMul v3 static/rebuild/stats is set (bit 24, 0x1000000)."""
+    return bool(caps & CAP_M6_TRIMUL_V3_STATIC)
+
+
+def caps_has_triattn_mw(caps: int) -> bool:
+    """Return True when Wave M6 multi-warp Flash TriAttn is set (bit 25, 0x2000000)."""
+    return bool(caps & CAP_M6_TRIATTN_MW)
+
+
+def caps_has_msa_s2_fused(caps: int) -> bool:
+    """Return True when Wave M6 fused S<=2 MSACol2 / S<=4 MSARow / opm_fold is set (bit 26, 0x4000000)."""
+    return bool(caps & CAP_M6_MSA_S2_FUSED)
+
+
+def caps_has_monomer_epilogue_m7(caps: int) -> bool:
+    """Return True when Wave M7 monomer epilogue / T0 scratch is set (bit 27, 0x8000000)."""
+    return bool(caps & CAP_M7_MONOMER_EPILOGUE)
+
+
+def caps_has_nreal_compact_m7(caps: int) -> bool:
+    """Return True when Wave M7 N_real compaction is set (bit 28, 0x10000000)."""
+    return bool(caps & CAP_M7_NREAL_COMPACT)
+
+
+def caps_has_struct_module_m7(caps: int) -> bool:
+    """Return True when Wave M7 fused StructureModule loop is set (bit 29, 0x20000000; stubbed false on fbc8/fbc9)."""
+    return bool(caps & CAP_M7_STRUCT_MODULE)
+
+
+def caps_has_template_stack_m7(caps: int) -> bool:
+    """Return True when Wave M7 fused TemplatePairStack is set (bit 30, 0x40000000)."""
+    return bool(caps & CAP_M7_TEMPLATE_STACK)
+
+
+def caps_has_abi_v2_ext(caps: int) -> bool:
+    """Return True when metaljax_fbc_kernels_abi_v2() export bit is set (bit 31, 0x80000000)."""
+    return bool(caps & CAP_ABI_V2_EXT)
+
+
+def caps_has_direct_arena_m7(caps_v2: int) -> bool:
+    """Return True when Wave M7 direct encoder + tape arena is set (bit 32; off when unset on fbc8/fbc9)."""
+    return bool(caps_v2 & CAP_M7_DIRECT_ARENA)
+
+
+def caps_has_lowercache_m7(caps_v2: int) -> bool:
+    """Return True when Wave M7 lowering cache is set (bit 33, 0x200000000)."""
+    return bool(caps_v2 & CAP_M7_LOWERCACHE)
+
+
+def caps_has_pool_rng_m8(caps_v2: int) -> bool:
+    """Return True when Wave M8 pool/governor + native RNG pack is set (bit 34, 0x400000000)."""
+    return bool(caps_v2 & CAP_M8_POOL_RNG)
+
+
+def caps_has_triattn_v2_m8(caps_v2: int) -> bool:
+    """Return True when Wave M8 4H-coop TriAttn v2 is set (bit 35, 0x800000000)."""
+    return bool(caps_v2 & CAP_M8_TRIATTN_V2)
+
+
+def caps_has_trimul_post_v3_m8(caps_v2: int) -> bool:
+    """Return True when Wave M8 TriMul v3-Bwd + Post V3 is set (bit 36, 0x1000000000)."""
+    return bool(caps_v2 & CAP_M8_TRIMUL_POST_V3)
+
+
+def caps_has_prep_tape_m8(caps_v2: int) -> bool:
+    """Return True when Wave M8 TriAttn prep + tape diet is set (bit 37, 0x2000000000)."""
+    return bool(caps_v2 & CAP_M8_PREP_TAPE)
+
+
+def caps_has_universal_gov_m9(caps_v2: int) -> bool:
+    """Return True when Wave M9 universal RAM-proportional governor is set (bit 38, 0x4000000000)."""
+    return bool(caps_v2 & CAP_M9_UNIVERSAL_GOV)
+
+
+def caps_has_triattn_strided_dkv_sram_m9(caps_v2: int) -> bool:
+    """Return True when Wave M9 strided KvOnlyCoopFwd + dkv SRAM Bwd v2 is set (bit 39, 0x8000000000)."""
+    return bool(caps_v2 & CAP_M9_TRIATTN_STRIDED_DKV_SRAM)
+
+
+def caps_has_pair_trans_mpp_v2_m9(caps_v2: int) -> bool:
+    """Return True when Wave M9 static tensor_inline MPP PairTransition v2 is set (bit 40, 0x10000000000)."""
+    return bool(caps_v2 & CAP_M9_PAIR_TRANS_MPP_V2)
+
+
+def caps_has_compact_tpl_budget_m9(caps_v2: int) -> bool:
+    """Return True when Wave M9 budget-aware TemplatePairStack + NReal compact is set (bit 41, 0x20000000000)."""
+    return bool(caps_v2 & CAP_M9_COMPACT_TPL_BUDGET)
+
+
+def caps_has_triattn_bwd_mpp_m10(caps_v2: int) -> bool:
+    """Return True when Wave M10 MPP Flash TriAttn bwd is set (bit 42, 0x40000000000)."""
+    return bool(caps_v2 & CAP_M10_TRIATTN_BWD_MPP)
+
+
+def caps_has_kv_coop_exact_mpp_m10(caps_v2: int) -> bool:
+    """Return True when Wave M10 exact MPP KvOnlyCoopFwd is set (bit 43, 0x80000000000)."""
+    return bool(caps_v2 & CAP_M10_KV_COOP_EXACT_MPP)
+
+
+def caps_has_trimul_slc_mpp_m10(caps_v2: int) -> bool:
+    """Return True when Wave M10 SLC-tuned MPP TriMul is set (bit 44, 0x100000000000)."""
+    return bool(caps_v2 & CAP_M10_TRIMUL_SLC_MPP)
+
+
+def caps_has_postops_v4_mpp_m10(caps_v2: int) -> bool:
+    """Return True when Wave M10 v4 MPP post-ops / epilogue is set (bit 45, 0x200000000000)."""
+    return bool(caps_v2 & CAP_M10_POSTOPS_V4_MPP)
+
+
+def caps_has_desync_slim_tape_m10(caps_v2: int) -> bool:
+    """Return True when Wave M10 de-synced trunk + slim tape is set (bit 46, 0x400000000000)."""
+    return bool(caps_v2 & CAP_M10_DESYNC_SLIM_TAPE)
+
+
+def caps_has_m11_wave(caps_v2: int) -> bool:
+    """Return True when Wave M11 fused S=2 OPM / TemplatePairStack C=64/D=16 / P1 hardening is set (bit 47)."""
+    return bool(caps_v2 & CAP_M11_WAVE)
+
+
+def decode_metal_caps(caps_v1: int, caps_v2: int | None = None) -> dict[str, bool]:
+    """Decode all 48 MetalJAX capability bits (0..47, Waves M1-M11) and composite flags.
+
+    When *caps_v2* is omitted, *caps_v1* is used for both the 32-bit v1 range
+    (bits 0..31) and the 64-bit v2 range (bits 32..47) so callers can pass a
+    single 64-bit mask such as ``0xfffedffffbff`` or separate ``(v1, v2)`` values.
+    """
+    eff_v1 = int(caps_v1)
+    eff_v2 = eff_v1 if caps_v2 is None else int(caps_v2)
+    decoded: dict[str, bool] = {
+        "portable": caps_has_portable(eff_v1),
+        "r2_portable": caps_has_r2_portable(eff_v1),
+        "nax_flash": caps_has_nax(eff_v1),
+        "r2_nax": caps_has_r2_nax(eff_v1),
+        "simdgroup_flash": caps_has_simdgroup_flash(eff_v1),
+        "r2_simdgroup_flash": caps_has_r2_simdgroup_flash(eff_v1),
+        "o2_dbias": caps_has_o2_dbias(eff_v1),
+        "native_batched_ffi": caps_has_native_batched_ffi(eff_v1),
+        "super_kernels": caps_has_super_kernels(eff_v1),
+        "wave5_kernels": caps_has_wave5_kernels(eff_v1),
+        "drop_res_add_ln": caps_has_drop_res_add_ln(eff_v1),
+        "tri_mul_v2": caps_has_tri_mul_v2(eff_v1),
+        "pair_trans_addres": caps_has_pair_trans_addres(eff_v1),
+        "native_trunk_t0": caps_has_native_trunk(eff_v1),
+        "evo_trunk_grad": caps_has_evo_trunk_grad(eff_v1),
+        "flash_ipa": caps_has_flash_ipa(eff_v1),
+        "flash_kv_only": caps_has_flash_kv_only(eff_v1),
+        "governor_trunk": caps_has_governor_trunk(eff_v1),
+        "trimul_out_post": caps_has_trimul_out_post(eff_v1),
+        "flash_ipa_fused_ln": caps_has_flash_ipa_fused_ln(eff_v1),
+        "triattn_out_post": caps_has_triattn_out_post(eff_v1),
+        "ipa_pair_ln_bias": caps_has_ipa_pair_ln_bias(eff_v1),
+        "template_stack_m7": caps_has_template_stack_m7(eff_v1),
+        "lowercache_m7": caps_has_lowercache_m7(eff_v2),
+        "pool_rng_m8": caps_has_pool_rng_m8(eff_v2),
+        "triattn_v2_m8": caps_has_triattn_v2_m8(eff_v2),
+        "trimul_post_v3_m8": caps_has_trimul_post_v3_m8(eff_v2),
+        "prep_tape_m8": caps_has_prep_tape_m8(eff_v2),
+    }
+    for bit, _const_name, key, _cpp_symbol, _wave, _note in CAP_BIT_SPECS:
+        src = eff_v1 if bit < 32 else eff_v2
+        decoded[key] = bool(src & (1 << bit))
+    return decoded
+
+
+def jax_metal_tier_summary(caps: int = 0, caps_v2: int | None = None) -> dict[str, Any]:
+    """Classify a JAX Metal plugin into one of the three MetalJAX capability tiers.
+
+    Tiers:
+      1. ``generic_pypi``: ``caps == 0`` (stock PyPI ``metaljax``; no Ariax Metal ABI).
+      2. ``legacy_fbc7_fine_only``: bits within ``0x3ff`` (legacy ``fbc7`` fine-op kernels only).
+      3. ``fbc8_fbc9_mpp``: M2-M11 / ``abi_v2`` builds such as ``cytokineking/metaljax``
+         ``0.11.9+fbc8``/``fbc9`` (live M5 Max: v1 ``0xdffffbff``, v2 ``0xfffedffffbff``).
+
+    Report the fine operations and coarse Metal trunk adapters supported by the
+    advertised capabilities. Runtime routing also respects backend and precision settings.
+    """
+    eff_v1 = int(caps) & 0xFFFFFFFF
+    eff_v2 = int(caps) if caps_v2 is None else int(caps_v2)
+    decoded = decode_metal_caps(eff_v1, eff_v2)
+
+    has_any_v1 = eff_v1 != 0
+    has_any_v2_hi = (eff_v2 >> 32) != 0
+    has_abi_v2 = bool(has_any_v2_hi or decoded["abi_v2_ext"])
+    has_m9_to_m11_mpp = bool(eff_v2 & CAPS_M9_TO_M11_MASK)
+
+    waves_seen: set[str] = set()
+    for bit, _const_name, key, _cpp_symbol, wave, _note in CAP_BIT_SPECS:
+        if bit == 10:
+            continue
+        if decoded[key]:
+            waves_seen.add(wave)
+    waves_present = [w for w in _WAVE_ORDER if w in waves_seen]
+
+    if not has_any_v1 and not has_any_v2_hi:
+        tier = "generic_pypi"
+        label = "Generic PyPI metaljax (no Ariax Metal ABI)"
+        abi_scope = "none"
+    elif (eff_v1 & ~(CAPS_LEGACY_FBC7_MASK | CAP_RESERVED_BIT10)) == 0 and not has_any_v2_hi:
+        tier = "legacy_fbc7_fine_only"
+        label = "Legacy fbc7 fine-only Ariax Metal kernels"
+        abi_scope = "v1_only"
+    else:
+        tier = "fbc8_fbc9_mpp"
+        if has_m9_to_m11_mpp:
+            label = "fbc8/fbc9 Metal 4 MPP (M1-M11, 64-bit abi_v2)"
+            abi_scope = "v2_64bit"
+        elif has_any_v2_hi:
+            label = "fbc8/fbc9 (64-bit abi_v2)"
+            abi_scope = "v2_64bit"
+        else:
+            label = "fbc8/fbc9 (32-bit abi_v1; query abi_v2 for M8-M11 bits)"
+            abi_scope = "v1_only"
+
+    routed: list[str] = []
+    if decoded["portable"]:
+        routed.extend(["threefry2x32", "haiku_ln", "tri_mul_v1"])
+    if decoded["r2_portable"]:
+        routed.append("tri_mul_pg4")
+    if decoded["nax_flash"]:
+        routed.append("flash_tri_attn_nax")
+    elif decoded["simdgroup_flash"]:
+        routed.append("flash_tri_attn_simdgroup")
+    if decoded["r2_nax"] or decoded["r2_simdgroup_flash"]:
+        routed.append("flash_tri_attn_qkvg_d16")
+    if decoded["super_kernels"]:
+        routed.extend(["tri_mul_pg4_ln", "pair_transition_nax"])
+    if decoded["wave5_kernels"]:
+        routed.append("evo_post_op")
+    if decoded["tri_mul_v2"]:
+        routed.append("tri_mul_v2")
+    if decoded["flash_kv_only"]:
+        routed.append("flash_kv_only")
+    if decoded["lowercache_m7"]:
+        routed.append("lowercache_m7")
+
+    requires_wave1j: list[str] = []
+    if decoded["native_trunk_t0"] or decoded["evo_trunk_grad"] or decoded["governor_trunk"]:
+        requires_wave1j.append("evo_trunk")
+    if decoded["evo_trunk_grad"]:
+        requires_wave1j.append("extra_msa")
+    if decoded["template_stack_m7"]:
+        requires_wave1j.append("template_stack")
+    if decoded["flash_ipa"] or decoded["flash_ipa_fused_ln"] or decoded["ipa_pair_ln_bias"]:
+        requires_wave1j.append("structure_module_flash_ipa")
+    if has_m9_to_m11_mpp:
+        requires_wave1j.append("m9_m11_mpp_kernels")
+
+    unavailable_notes: dict[str, str] = {}
+    if not decoded["reserved_bit10"]:
+        unavailable_notes["reserved_bit10"] = "Bit 10 (0x400) intentionally skipped (legacy fbc7.2.2)."
+    if not decoded["struct_module_m7"]:
+        unavailable_notes["struct_module_m7"] = (
+            "Bit 29 (0x20000000, kCapM7StructModule) is an unavailable stub on fbc8/fbc9."
+        )
+    if not decoded["direct_arena_m7"]:
+        unavailable_notes["direct_arena_m7"] = (
+            "Bit 32 (0x100000000, kCapM7DirectArena) is off/unset on fbc8/fbc9."
+        )
+
+    return {
+        "tier": tier,
+        "label": label,
+        "abi_scope": abi_scope,
+        "caps_v1_hex": hex(eff_v1),
+        "caps_v2_hex": hex(eff_v2),
+        "has_fbc_abi": has_any_v1 or has_any_v2_hi,
+        "has_abi_v2": has_abi_v2,
+        "has_m9_to_m11_mpp": has_m9_to_m11_mpp,
+        "waves_present": waves_present,
+        "supports_fine_ops": has_any_v1,
+        "supports_coarse_trunk_routed": bool(
+            eff_v1 & (CAP_FBC9_NATIVE_TRUNK | CAP_FBC10_EVO_TRUNK_GRAD)
+        ),
+        "standard_plugin_routed": routed,
+        "requires_wave1j_coarse_adapters": requires_wave1j,
+        "unavailable_notes": unavailable_notes,
+    }
+
+
 def _select_flash_family(caps: int, *, simdgroup_mode: str) -> str | None:
     """Choose Flash attention backend family without disturbing M5+ NAX defaults."""
     # Always prefer NAX on M5+ (e.g. fbc4 caps=0x1f or fbc5 caps=0x3f).
@@ -542,14 +944,24 @@ def select_layernorm_policy(
     return LayerNormDecision(True, "haiku_ln")
 
 
-def current_dispatch_policy(*, caps: int = 0, fast_kernels: bool = True) -> dict[str, Any]:
+def current_dispatch_policy(
+    *,
+    caps: int = 0,
+    caps_v2: int | None = None,
+    fast_kernels: bool = True,
+) -> dict[str, Any]:
     """Return parsed env overrides and resolved capability flags for telemetry."""
     fk = bool(fast_kernels) and not _legacy_disabled(LEGACY_FAST_KERNELS)
+    eff_v1 = int(caps) & 0xFFFFFFFF
+    eff_v2 = int(caps) if caps_v2 is None else int(caps_v2)
     simdgroup_mode = parse_mode_env(ENV_SIMDGROUP_FLASH)
-    family = _select_flash_family(caps, simdgroup_mode=simdgroup_mode) if fk else None
+    family = _select_flash_family(eff_v1, simdgroup_mode=simdgroup_mode) if fk else None
+    tier_summary = jax_metal_tier_summary(eff_v1, eff_v2)
     return {
         "fast_kernels": fk,
-        "caps": hex(caps),
+        "caps": hex(eff_v1),
+        "caps_v2": hex(eff_v2),
+        "tier": tier_summary["tier"],
         "flash_mode": parse_mode_env(ENV_FLASH, legacy_disable_env=LEGACY_FLASH),
         "qkvg_mode": parse_mode_env(ENV_QKVG, legacy_disable_env=LEGACY_QKVG),
         "flash_d16_mode": parse_mode_env(ENV_FLASH_D16),
@@ -562,28 +974,53 @@ def current_dispatch_policy(*, caps: int = 0, fast_kernels: bool = True) -> dict
         "pair_trans_nax_mode": parse_mode_env(ENV_PAIR_TRANS_NAX, default="auto"),
         "evo_post_op_mode": parse_mode_env(ENV_EVO_POST_OP, default="auto"),
         "selected_flash_family": family,
-        "has_nax": caps_has_nax(caps),
-        "has_r2_nax": caps_has_r2_nax(caps),
-        "has_simdgroup_flash": caps_has_simdgroup_flash(caps),
-        "has_r2_simdgroup_flash": caps_has_r2_simdgroup_flash(caps),
-        "has_o2_dbias": caps_has_o2_dbias(caps),
-        "has_native_batched_ffi": caps_has_native_batched_ffi(caps),
-        "has_super_kernels": caps_has_super_kernels(caps),
-        "has_wave5_kernels": caps_has_wave5_kernels(caps),
-        "has_drop_res_add_ln": caps_has_drop_res_add_ln(caps),
-        "has_tri_mul_v2": caps_has_tri_mul_v2(caps),
-        "has_pair_trans_addres": caps_has_pair_trans_addres(caps),
-        "has_native_trunk": caps_has_native_trunk(caps),
-        "has_evo_trunk_grad": caps_has_evo_trunk_grad(caps),
-        "has_flash_ipa": caps_has_flash_ipa(caps),
-        "has_flash_kv_only": caps_has_flash_kv_only(caps),
-        "has_governor_trunk": caps_has_governor_trunk(caps),
-        "has_trimul_out_post": caps_has_trimul_out_post(caps),
-        "has_flash_ipa_fused_ln": caps_has_flash_ipa_fused_ln(caps),
-        "has_triattn_out_post": caps_has_triattn_out_post(caps),
-        "has_ipa_pair_ln_bias": caps_has_ipa_pair_ln_bias(caps),
-        "has_portable": caps_has_portable(caps),
-        "has_r2_portable": caps_has_r2_portable(caps),
+        "has_nax": caps_has_nax(eff_v1),
+        "has_r2_nax": caps_has_r2_nax(eff_v1),
+        "has_simdgroup_flash": caps_has_simdgroup_flash(eff_v1),
+        "has_r2_simdgroup_flash": caps_has_r2_simdgroup_flash(eff_v1),
+        "has_o2_dbias": caps_has_o2_dbias(eff_v1),
+        "has_native_batched_ffi": caps_has_native_batched_ffi(eff_v1),
+        "has_super_kernels": caps_has_super_kernels(eff_v1),
+        "has_wave5_kernels": caps_has_wave5_kernels(eff_v1),
+        "has_drop_res_add_ln": caps_has_drop_res_add_ln(eff_v1),
+        "has_tri_mul_v2": caps_has_tri_mul_v2(eff_v1),
+        "has_pair_trans_addres": caps_has_pair_trans_addres(eff_v1),
+        "has_native_trunk": caps_has_native_trunk(eff_v1),
+        "has_evo_trunk_grad": caps_has_evo_trunk_grad(eff_v1),
+        "has_flash_ipa": caps_has_flash_ipa(eff_v1),
+        "has_flash_kv_only": caps_has_flash_kv_only(eff_v1),
+        "has_governor_trunk": caps_has_governor_trunk(eff_v1),
+        "has_trimul_out_post": caps_has_trimul_out_post(eff_v1),
+        "has_flash_ipa_fused_ln": caps_has_flash_ipa_fused_ln(eff_v1),
+        "has_triattn_out_post": caps_has_triattn_out_post(eff_v1),
+        "has_ipa_pair_ln_bias": caps_has_ipa_pair_ln_bias(eff_v1),
+        "has_t25_yt_tape_m6": caps_has_t25_yt_tape(eff_v1),
+        "has_trimul_v3_static_m6": caps_has_trimul_v3_static(eff_v1),
+        "has_triattn_mw_m6": caps_has_triattn_mw(eff_v1),
+        "has_msa_s2_fused_m6": caps_has_msa_s2_fused(eff_v1),
+        "has_monomer_epilogue_m7": caps_has_monomer_epilogue_m7(eff_v1),
+        "has_nreal_compact_m7": caps_has_nreal_compact_m7(eff_v1),
+        "has_struct_module_m7": caps_has_struct_module_m7(eff_v1),
+        "has_template_stack_m7": caps_has_template_stack_m7(eff_v1),
+        "has_abi_v2_ext": caps_has_abi_v2_ext(eff_v1),
+        "has_direct_arena_m7": caps_has_direct_arena_m7(eff_v2),
+        "has_lowercache_m7": caps_has_lowercache_m7(eff_v2),
+        "has_pool_rng_m8": caps_has_pool_rng_m8(eff_v2),
+        "has_triattn_v2_m8": caps_has_triattn_v2_m8(eff_v2),
+        "has_trimul_post_v3_m8": caps_has_trimul_post_v3_m8(eff_v2),
+        "has_prep_tape_m8": caps_has_prep_tape_m8(eff_v2),
+        "has_universal_gov_m9": caps_has_universal_gov_m9(eff_v2),
+        "has_triattn_strided_dkv_sram_m9": caps_has_triattn_strided_dkv_sram_m9(eff_v2),
+        "has_pair_trans_mpp_v2_m9": caps_has_pair_trans_mpp_v2_m9(eff_v2),
+        "has_compact_tpl_budget_m9": caps_has_compact_tpl_budget_m9(eff_v2),
+        "has_triattn_bwd_mpp_m10": caps_has_triattn_bwd_mpp_m10(eff_v2),
+        "has_kv_coop_exact_mpp_m10": caps_has_kv_coop_exact_mpp_m10(eff_v2),
+        "has_trimul_slc_mpp_m10": caps_has_trimul_slc_mpp_m10(eff_v2),
+        "has_postops_v4_mpp_m10": caps_has_postops_v4_mpp_m10(eff_v2),
+        "has_desync_slim_tape_m10": caps_has_desync_slim_tape_m10(eff_v2),
+        "has_m11_wave": caps_has_m11_wave(eff_v2),
+        "has_portable": caps_has_portable(eff_v1),
+        "has_r2_portable": caps_has_r2_portable(eff_v1),
     }
 
 

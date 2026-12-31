@@ -1105,22 +1105,6 @@
             },
             {
               "annotation": null,
-              "default": "False",
-              "has_default": true,
-              "is_required": false,
-              "kind": "POSITIONAL_OR_KEYWORD",
-              "name": "logmd"
-            },
-            {
-              "annotation": null,
-              "default": "None",
-              "has_default": true,
-              "is_required": false,
-              "kind": "POSITIONAL_OR_KEYWORD",
-              "name": "structure"
-            },
-            {
-              "annotation": null,
               "default": null,
               "has_default": false,
               "is_required": false,
@@ -1128,7 +1112,7 @@
               "name": "network_condition_kwargs"
             }
           ],
-          "raw": "(self, atom_mask, num_sampling_steps = None, multiplicity = 1, max_parallel_samples = None, steering_args = None, logmd = False, structure = None, **network_condition_kwargs)",
+          "raw": "(self, atom_mask, num_sampling_steps = None, multiplicity = 1, max_parallel_samples = None, steering_args = None, **network_condition_kwargs)",
           "return_annotation": null
         }
       },
@@ -1349,7 +1333,7 @@
         "return_annotation": null
       },
       "module_path": "boltz.model.modules.diffusionv2",
-      "notes": "Outer diffusion sampler invoking DiffusionModule across denoising steps.",
+      "notes": "Vanilla jwohlwend/boltz AtomDiffusion sampler (no Protein-Hunter logmd/structure kwargs).",
       "plugin": "boltz2",
       "qualname": "AtomDiffusion",
       "source_file": "src/boltz/model/modules/diffusionv2.py"
@@ -1601,7 +1585,7 @@
       "source_file": "src/boltz/model/modules/transformersv2.py"
     }
   ],
-  "commit": "663d5d9",
+  "commit": "b1ebfc46",
   "family": "boltz2",
   "package": "boltz",
   "schema_version": 1,
@@ -1618,6 +1602,6 @@
     "boltz.model.modules.trunk",
     "boltz.model.modules.trunkv2"
   ],
-  "upstream_repo": "boltz",
+  "upstream_repo": "jwohlwend/boltz",
   "version": "2.2.1"
 }

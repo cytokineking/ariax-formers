@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // W5-MR: Zero-cuBLAS, zero-mutex, zero-atomicAdd drop-in MSARowAttentionWithPairBias
 // C-ABI launcher TU exporting tc2_trunk_mr_v2_{warmup,fwd,bwd}.

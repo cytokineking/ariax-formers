@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Ariax Bio, LLC. All rights reserved. */
-/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 */
 #ifndef TC2_TAPE_ABI_H_
 #define TC2_TAPE_ABI_H_
 
@@ -127,7 +127,7 @@ typedef struct Tc2BlockTapeDesc {
   uint32_t tm_l_pad;        /* Padded length used for TriMul tensors. */
   uint32_t ta_s_pad;        /* Padded sequence dim used for TriAttn tensors (SM90A: %8<=256, %64>256). */
   uint32_t tier_effective;  /* Tc2TapePreset assigned to this block. */
-  uint32_t ta_y_cols;       /* 512 by default, 520 for explicit unfused SM80/86/89/120A. */
+  uint32_t ta_y_cols;       /* Always 512 (legacy 520 unfused tape mode retired). */
   uint8_t opm_first;        /* 1 = multimer (pair_in aliases z_bounds[0]), 0 = monomer (distinct). */
   uint8_t db_atomic;        /* SM80/86/89/120A default to atomic db_f32 (1). SM90A family always uses 0. */
   uint8_t tape_fmt_mask;    /* TC2_TAPE_FMT_* bitflags (0 = exact BF16). */
@@ -161,7 +161,7 @@ typedef struct Tc2BlockTapeDesc {
   Tc2TapeSlice ta_o[2];         /* TC2_SAVE_TRIATTN_O_LSE */
   Tc2TapeSlice ta_lse[2];       /* TC2_SAVE_TRIATTN_O_LSE */
   Tc2TapeSlice ta_st_in[2];     /* TC2_SAVE_TRIATTN_O_LSE (SM80-family F32 stats, 0 on SM90A) */
-  Tc2TapeSlice ta_qkvg[2];      /* TC2_SAVE_TA_QKVG (512 or 520 BF16 cols per ta_y_cols) */
+  Tc2TapeSlice ta_qkvg[2];      /* TC2_SAVE_TA_QKVG (512 BF16 cols per ta_y_cols) */
   Tc2TapeSlice ta_bias[2];      /* TC2_SAVE_TA_QKVG */
 
   /* TC2_SAVE_PT_1BIT: 1-bit LSB uint32 packed ReLU mask (64 B/pair for C_z=128). */
@@ -210,7 +210,7 @@ typedef struct Tc2TapePlanRequest {
   uint32_t num_resident_models;
   uint32_t multi_state_count;
   uint8_t opm_first;             /* 1 = multimer (OPM first), 0 = monomer (OPM after MSA). */
-  uint8_t ta_layout_mode;        /* 0 = default 512, 1 = 512, 2 = 520. SM90A family always uses 512. */
+  uint8_t ta_layout_mode;        /* 0 = default 512, 1 = 512 (2 retired; rejected). */
   uint8_t ta_db_atomic_mode;     /* 0 = default atomic, 1 = atomic, 2 = dbp. SM90A family ignores this mode. */
   uint8_t fp8_tape_mode;         /* 0 = BF16 exact default, 1 = HybB+ MXFP8 UE8M0 (132 B/row). */
   uint64_t reserved_jax_bytes;

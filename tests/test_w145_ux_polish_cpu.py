@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU tests for Wave 14.5 UX polish deliverables."""
 from __future__ import annotations
 
@@ -136,17 +136,19 @@ def test_python_api_deactivate_unpatches_and_detaches_hooks(monkeypatch):
     assert "deactivate" in afm.__all__
     afm_hook.remove_lazy_hooks()
 
-    class _FakePairformer:
-        def __call__(self, s, z):
-            return ("stock", s, z)
+    class _FakePairFormerIteration:
+        with_single = True
 
-    orig_call = _FakePairformer.__call__
-    mod_evo = types.ModuleType("alphafold3.model.network.evoformer")
-    mod_evo.PairformerStack = _FakePairformer
+        def __call__(self, act, pair_mask, single_act=None, seq_mask=None):
+            return ("stock", act, single_act)
+
+    orig_call = _FakePairFormerIteration.__call__
+    mod_modules = types.ModuleType("alphafold3.model.network.modules")
+    mod_modules.PairFormerIteration = _FakePairFormerIteration
     monkeypatch.setitem(sys.modules, "alphafold3", types.ModuleType("alphafold3"))
     monkeypatch.setitem(sys.modules, "alphafold3.model", types.ModuleType("alphafold3.model"))
     monkeypatch.setitem(sys.modules, "alphafold3.model.network", types.ModuleType("alphafold3.model.network"))
-    monkeypatch.setitem(sys.modules, "alphafold3.model.network.evoformer", mod_evo)
+    monkeypatch.setitem(sys.modules, "alphafold3.model.network.modules", mod_modules)
 
     for key in ("AFM_DISABLE", "AFM_BACKEND", "AFM_PRECISION", "AFM_AUTO_PATCH_STRICT", "AFM_VERBOSE"):
         monkeypatch.delenv(key, raising=False)
@@ -155,13 +157,13 @@ def test_python_api_deactivate_unpatches_and_detaches_hooks(monkeypatch):
     try:
         res = afm.activate(backend="tpu", precision="exact", targets={"alphafold3"})
         assert res["alphafold3"].active is True
-        assert _FakePairformer.__call__ is not orig_call
+        assert _FakePairFormerIteration.__call__ is not orig_call
         assert any(isinstance(f, afm_hook._AriaxAutoPatchFinder) for f in sys.meta_path)
 
         deact = afm.deactivate()
         assert deact["removed_hooks"] >= 1
         assert deact["unpatched"]["alphafold3"].active is False
-        assert _FakePairformer.__call__ is orig_call
+        assert _FakePairFormerIteration.__call__ is orig_call
         assert not any(isinstance(f, afm_hook._AriaxAutoPatchFinder) for f in sys.meta_path)
         assert "AFM_BACKEND" not in os.environ
         assert "AFM_PRECISION" not in os.environ
@@ -174,10 +176,10 @@ def test_python_api_deactivate_unpatches_and_detaches_hooks(monkeypatch):
         # accelerated() context manager still cleanly restores prior state on exit.
         with pytest.raises(RuntimeError, match="unwind"):
             with afm.accelerated(backend="tpu", precision="exact", targets={"alphafold3"}):
-                assert _FakePairformer.__call__ is not orig_call
+                assert _FakePairFormerIteration.__call__ is not orig_call
                 assert any(isinstance(f, afm_hook._AriaxAutoPatchFinder) for f in sys.meta_path)
                 raise RuntimeError("unwind")
-        assert _FakePairformer.__call__ is orig_call
+        assert _FakePairFormerIteration.__call__ is orig_call
         assert not any(isinstance(f, afm_hook._AriaxAutoPatchFinder) for f in sys.meta_path)
     finally:
         afm.deactivate()

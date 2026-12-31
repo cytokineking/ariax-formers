@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU-only verification for Wave 10-C (OF3 V1 SM120A 0x11 & Boltz-2 < 650 ms bwd).
 
 Covers:
@@ -30,6 +30,7 @@ import textwrap
 
 import numpy as np
 import pytest
+from _cuda_mock_helpers import ENGINE_FP32_LAUNCHER_STUBS_BODY, find_cxx_compilers
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_DIR = ROOT / "csrc"
@@ -324,6 +325,9 @@ def _compile_and_run_mock(tmp_path: Path) -> None:
             int32_t pf_boltzgen_mini_trimul_fwd_launch(const PfBoltzGenMiniTriMulParams&, const void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept {{ return AFM_PF_OK; }}
             int32_t pf_boltzgen_miniformer_stack_fwd_launch(const PfBoltzGenMiniformerLayerParams*, uint32_t, const void*, const void*, void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept {{ return AFM_PF_OK; }}
             int32_t pf_boltzgen_cond_trans_fwd_launch(const PfBoltzGenCondTransParams&, const void*, const void*, const void*, void*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept {{ return AFM_PF_OK; }}
+"""
+            + ENGINE_FP32_LAUNCHER_STUBS_BODY.replace("{", "{{").replace("}", "}}")
+            + rf"""
             void pf_diff_set_cublaslt_tile(int) noexcept {{ }}
             int32_t pf_diff_gemm_nt_bf16_lt(cublasHandle_t, int, cudaStream_t, void*, uint64_t, int, int, int, const void*, int, const void*, int, void*, int, float, float) noexcept {{ return AFM_PF_OK; }}
             int32_t pf_kabsch_align_fwd_launch(const float*, const float*, const float*, float*, uint32_t, uint32_t, cudaStream_t) noexcept {{ return AFM_PF_OK; }}
@@ -1432,7 +1436,7 @@ def test_w10c_fiber_sim_fused_kernels_and_dkv_m2(tmp_path: Path) -> None:
 def test_w10c_5arch_2compiler_werror(tmp_path: Path) -> None:
     """Verify C++20 -Wall -Wextra -Werror across 5 archs x 2 compilers + CUDA hygiene."""
     bwd_src = BWD_TU.read_text(encoding="utf-8")
-    assert "LicenseRef-AriaxBio-SAL-1.1" in bwd_src
+    assert "LicenseRef-AriaxBio-SAL-1.2" in bwd_src
     for forbidden in ("atomicAdd(", "cudaMalloc(", "getenv(", "cudaDeviceSynchronize("):
         assert forbidden not in bwd_src, f"Forbidden token in pairformer_bwd_tu.cu: {forbidden}"
     assert "cudaStreamIsCapturing(" in bwd_src

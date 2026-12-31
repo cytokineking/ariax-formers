@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Zero-patch ProteinMPNN / SolubleMPNN / MembraneMPNN / LigandMPNN plugin.
 
 Targets:
@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum, IntFlag
+import functools
+import inspect
 import itertools
 import math
 import struct
@@ -1103,6 +1105,28 @@ def _build_tied_csr(
     )
 
 
+def _mpnn_mps_ready(op_name: str) -> bool:
+    """Lazy check whether native Metal MPNN MPS op is enabled and registered."""
+    if afm_env.is_disabled():
+        return False
+    try:
+        from ariax_formers.core import backends as afm_backends
+        from ariax_formers.metal import _mps_dispatch
+
+        backend = afm_backends.configured_backend()
+        if backend in ("cuda", "tpu", "cpu"):
+            return False
+        if not _mps_dispatch.is_mps_native_available(
+            auto_build=True,
+            require_experimental_flag=(backend == "auto"),
+        ):
+            return False
+        ext = _mps_dispatch._get_ext(require=False, auto_build=False)
+        return ext is not None and hasattr(ext, op_name)
+    except Exception:
+        return False
+
+
 def sample_mpnn(
     plan: MpnnPlan,
     features: Mapping[str, torch.Tensor],
@@ -1240,6 +1264,94 @@ def sample_mpnn(
         record_decline("mpnn", "mpnn_sample_fwd", "native_op_unavailable")
         return None
 
+    if dev.type == "mps":
+        from ariax_formers.metal import _mps_dispatch
+
+        use_decode = h_V_enc is not None and h_E_enc is not None and E_idx is not None
+        op_name = "mpnn_decode_sample_fwd" if use_decode else "mpnn_full_fwd"
+        if decoding_order is None and not tie_groups:
+            record_decline("mpnn", op_name, "missing_decoding_order")
+            return None
+        if not _mpnn_mps_ready(op_name):
+            record_decline("mpnn", op_name, "native_op_unavailable")
+            return None
+        try:
+            h_dt = torch.bfloat16 if plan.is_bf16 else torch.float32
+            slab_mps = plan.slab if plan.slab.device == dev else plan.slab.to(device=dev)
+            mask_f = mask.to(device=dev, dtype=torch.float32)
+            cm_f = cm.to(device=dev, dtype=torch.float32)
+            s_i32 = s_true.to(device=dev, dtype=torch.int32)
+            order_i32 = decoding_order.to(device=dev, dtype=torch.int32) if decoding_order is not None else None
+            bias_f = bias_per_res.to(device=dev, dtype=torch.float32) if bias_per_res is not None else None
+            temp_f = temp_res.to(device=dev, dtype=torch.float32) if temp_res is not None else None
+            omit_u8 = omit_mask.to(device=dev, dtype=torch.uint8) if omit_mask is not None else None
+            go_i32 = group_offsets.to(device=dev, dtype=torch.int32) if group_offsets is not None else None
+            gn_i32 = group_nodes.to(device=dev, dtype=torch.int32) if group_nodes is not None else None
+            gw_f = group_weights.to(device=dev, dtype=torch.float32) if group_weights is not None else None
+            noise_f = ext_noise.to(device=dev, dtype=torch.float32) if ext_noise is not None else None
+
+            if use_decode:
+                s_out, probs, log_probs, _logits = _mps_dispatch.mpnn_decode_sample(
+                    slab_mps,
+                    h_V_enc.to(device=dev, dtype=h_dt),
+                    h_E_enc.to(device=dev, dtype=h_dt),
+                    E_idx.to(device=dev, dtype=torch.int32),
+                    mask_f,
+                    cm_f,
+                    s_i32,
+                    decoding_order=order_i32,
+                    bias=bias_f,
+                    temperature=temp_f,
+                    omit_aa_mask=omit_u8,
+                    group_offsets=go_i32,
+                    group_nodes=gn_i32,
+                    group_weights=gw_f,
+                    u_or_gumbel=noise_f,
+                    seed=int(seed),
+                    rng_offset=int(rng_offset),
+                    sample_mode=int(sample_mode),
+                    flags=int(flags),
+                    scale=30.0,
+                    eps=1e-5,
+                )
+            else:
+                s_out, probs, log_probs, _logits, _hv, _he, _ei = _mps_dispatch.mpnn_full(
+                    slab_mps,
+                    mask_f,
+                    cm_f,
+                    s_i32,
+                    X_backbone=features["X"].to(device=dev, dtype=torch.float32),
+                    residue_idx=features["R_idx"].to(device=dev, dtype=torch.int32),
+                    chain_labels=features["chain_labels"].to(device=dev, dtype=torch.int32),
+                    decoding_order=order_i32,
+                    bias=bias_f,
+                    temperature=temp_f,
+                    omit_aa_mask=omit_u8,
+                    group_offsets=go_i32,
+                    group_nodes=gn_i32,
+                    group_weights=gw_f,
+                    u_or_gumbel=noise_f,
+                    K=int(k),
+                    seed=int(seed),
+                    rng_offset=int(rng_offset),
+                    sample_mode=int(sample_mode),
+                    flags=int(flags),
+                    scale=30.0,
+                    eps=1e-5,
+                )
+            res_dict = {
+                "S": s_out.long(),
+                "probs": probs,
+                "sampling_probs": probs[:, :, :20],
+                "log_probs": log_probs,
+                "decoding_order": decoding_order.long() if decoding_order is not None else None,
+            }
+            record_dispatch("mpnn", op_name, "mps")
+            return res_dict
+        except Exception:
+            record_decline("mpnn", op_name, "mps_dispatch_error")
+            return None
+
     if not use_ref_on_cpu:
         record_decline("mpnn", "mpnn_sample_fwd", "non_cuda_device")
         return None
@@ -1314,42 +1426,152 @@ def sample_mpnn(
 _STATE_LOCK = threading.RLock()
 
 
-def _is_eligible_module(model: nn.Module) -> bool:
+def _ineligible_module_reason(model: nn.Module) -> str | None:
     if model.training:
-        return False
+        return "ineligible_module"
     feats = getattr(model, "features", None)
     if feats is None:
-        return False
+        return "ineligible_module"
     if float(getattr(feats, "augment_eps", 0.0)) > 0.0:
-        return False
+        return "ineligible_module"
     if bool(getattr(model, "ca_only", False)):
-        return False
-    return True
+        return "ineligible_module"
+    if bool(getattr(model, "embed_diffusion_time", False)) or hasattr(model, "fourier_embedding"):
+        return "embed_diffusion_time_unsupported"
+    if (
+        getattr(model, "time_cond_dim", None) is not None
+        or hasattr(model, "time_block")
+        or bool(getattr(model, "input_S_is_embeddings", False))
+        or any(
+            hasattr(layer, "time_block1") or hasattr(layer, "time_block2") or hasattr(layer, "time_block")
+            for layer in (
+                *tuple(getattr(model, "encoder_layers", ()) or ()),
+                *tuple(getattr(model, "decoder_layers", ()) or ()),
+            )
+        )
+    ):
+        return "noise_conditional_mpnn_unsupported"
+    return None
+
+
+def _is_eligible_module(model: nn.Module) -> bool:
+    return _ineligible_module_reason(model) is None
+
+
+_MPNN_BASE_PARAMS: frozenset[str] = frozenset(
+    {
+        "X",
+        "randn",
+        "S_true",
+        "chain_mask",
+        "chain_encoding_all",
+        "residue_idx",
+        "mask",
+        "temperature",
+        "omit_AAs_np",
+        "bias_AAs_np",
+        "chain_M_pos",
+        "omit_AA_mask",
+        "pssm_coef",
+        "pssm_bias",
+        "pssm_multi",
+        "pssm_log_odds_flag",
+        "pssm_log_odds_mask",
+        "pssm_bias_flag",
+        "bias_by_res",
+    }
+)
+_MPNN_TIED_PARAMS: frozenset[str] = _MPNN_BASE_PARAMS | frozenset({"tied_pos", "tied_beta"})
+_MPNN_INERT_KUHLMAN_PARAMS: frozenset[str] = frozenset({"invert_probs", "bidir", "bidir_table_dir"})
 
 
 def _ligand_mpnn_sample_wrapper(orig_sample: Any) -> Any:
     def wrapped(self: nn.Module, feature_dict: dict[str, Any]) -> dict[str, Any]:
-        if not _is_eligible_module(self):
-            record_decline("mpnn", "ligand_mpnn_sample", "ineligible_module")
+        inelig_reason = _ineligible_module_reason(self)
+        if inelig_reason is not None:
+            record_decline("mpnn", "ligand_mpnn_sample", inelig_reason)
             return orig_sample(self, feature_dict)
-        native_sample = _get_native_op("mpnn_sample_fwd")
-        native_decode = _get_native_op("mpnn_decode_sample_fwd")
+        if not isinstance(feature_dict, Mapping):
+            record_decline("mpnn", "ligand_mpnn_sample", "invalid_feature_dict")
+            return orig_sample(self, feature_dict)
+        if feature_dict.get("structure_noise_level") is not None:
+            record_decline("mpnn", "ligand_mpnn_sample", "embed_diffusion_time_unsupported")
+            return orig_sample(self, feature_dict)
+        if "S" not in feature_dict or not isinstance(feature_dict["S"], torch.Tensor):
+            record_decline("mpnn", "ligand_mpnn_sample", "missing_or_invalid_S")
+            return orig_sample(self, feature_dict)
+        s_true_in = feature_dict["S"]
+        if s_true_in.ndim != 2:
+            record_decline("mpnn", "ligand_mpnn_sample", "shape_out_of_bounds")
+            return orig_sample(self, feature_dict)
+        dev_type = s_true_in.device.type
         model_type = _infer_model_type(self)
         needs_encode = model_type not in ("protein_mpnn", "soluble_mpnn")
-        if (native_decode is None) if needs_encode else (native_sample is None):
-            record_decline("mpnn", "ligand_mpnn_sample", "native_op_unavailable")
-            return orig_sample(self, feature_dict)
-
-        s_true_in = feature_dict["S"]
-        if s_true_in.device.type != "cuda":
+        if dev_type == "cuda":
+            native_sample = _get_native_op("mpnn_sample_fwd")
+            native_decode = _get_native_op("mpnn_decode_sample_fwd")
+            if (native_decode is None) if needs_encode else (native_sample is None):
+                record_decline("mpnn", "ligand_mpnn_sample", "native_op_unavailable")
+                return orig_sample(self, feature_dict)
+        elif dev_type == "mps":
+            needed_op = "mpnn_decode_sample_fwd" if needs_encode else "mpnn_full_fwd"
+            if not _mpnn_mps_ready(needed_op):
+                record_decline("mpnn", "ligand_mpnn_sample", "native_op_unavailable")
+                return orig_sample(self, feature_dict)
+        else:
             record_decline("mpnn", "ligand_mpnn_sample", "non_cuda_device")
             return orig_sample(self, feature_dict)
 
-        b_dec = int(feature_dict["batch_size"])
+        raw_b_dec = feature_dict.get("batch_size")
+        if raw_b_dec is None or isinstance(raw_b_dec, bool):
+            record_decline("mpnn", "ligand_mpnn_sample", "missing_or_invalid_batch_size")
+            return orig_sample(self, feature_dict)
+        try:
+            b_dec = int(raw_b_dec)
+        except Exception:
+            record_decline("mpnn", "ligand_mpnn_sample", "missing_or_invalid_batch_size")
+            return orig_sample(self, feature_dict)
         b_enc, length = int(s_true_in.shape[0]), int(s_true_in.shape[1])
         shared_graph = b_enc == 1
-        if (not shared_graph and b_enc != b_dec) or b_dec > AFM_MPNN_MAX_BATCH or length > AFM_MPNN_MAX_L:
+        if (
+            b_dec <= 0
+            or b_enc <= 0
+            or length <= 0
+            or (not shared_graph and b_enc != b_dec)
+            or b_dec > AFM_MPNN_MAX_BATCH
+            or length > AFM_MPNN_MAX_L
+        ):
             record_decline("mpnn", "ligand_mpnn_sample", "shape_out_of_bounds")
+            return orig_sample(self, feature_dict)
+
+        req_tensor_keys: tuple[str, ...] = (
+            ("mask", "chain_mask", "randn", "bias")
+            if needs_encode
+            else ("mask", "chain_mask", "randn", "bias", "X", "R_idx", "chain_labels")
+        )
+        for req_k in req_tensor_keys:
+            if not isinstance(feature_dict.get(req_k), torch.Tensor):
+                record_decline("mpnn", "ligand_mpnn_sample", f"missing_or_invalid_{req_k}")
+                return orig_sample(self, feature_dict)
+        if feature_dict["bias"].ndim != 3 or int(feature_dict["bias"].shape[0]) <= 0:
+            record_decline("mpnn", "ligand_mpnn_sample", "missing_or_invalid_bias")
+            return orig_sample(self, feature_dict)
+        raw_temp = feature_dict.get("temperature")
+        if raw_temp is None or isinstance(raw_temp, bool):
+            record_decline("mpnn", "ligand_mpnn_sample", "missing_or_invalid_temperature")
+            return orig_sample(self, feature_dict)
+        try:
+            temp_val = float(raw_temp)
+        except Exception:
+            record_decline("mpnn", "ligand_mpnn_sample", "missing_or_invalid_temperature")
+            return orig_sample(self, feature_dict)
+        raw_temp_res = feature_dict.get("temperature_per_residue")
+        if raw_temp_res is not None and (
+            not isinstance(raw_temp_res, torch.Tensor)
+            or raw_temp_res.ndim != 2
+            or int(raw_temp_res.shape[0]) <= 0
+        ):
+            record_decline("mpnn", "ligand_mpnn_sample", "invalid_temperature_per_residue")
             return orig_sample(self, feature_dict)
 
         try:
@@ -1363,8 +1585,7 @@ def _ligand_mpnn_sample_wrapper(orig_sample: Any) -> Any:
         s_true = s_true_in.repeat(b_dec // b_enc, 1)
         randn = feature_dict["randn"]
         decoding_order = torch.argsort((cm_eff + 1e-4) * torch.abs(randn), dim=-1)
-        temp_val = float(feature_dict["temperature"])
-        temp_res = feature_dict.get("temperature_per_residue")
+        temp_res = raw_temp_res
         if temp_res is None:
             temp_res = torch.full((b_dec, length), temp_val, dtype=torch.float32, device=s_true.device)
         else:
@@ -1431,66 +1652,138 @@ def _ligand_mpnn_sample_wrapper(orig_sample: Any) -> Any:
     return wrapped
 
 
+def _pssm_flag_enabled(val: Any) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, (bool, int, float)):
+        return bool(val)
+    if isinstance(val, torch.Tensor) and val.device.type == "cuda":
+        return True
+    try:
+        return bool(val)
+    except Exception:
+        return True
+
+
 def _protein_mpnn_sample_wrapper(orig_sample: Any, *, tied: bool) -> Any:
-    def wrapped(
-        self: nn.Module,
-        X: torch.Tensor,
-        randn: torch.Tensor,
-        S_true: torch.Tensor,
-        chain_mask: torch.Tensor,
-        chain_encoding_all: torch.Tensor,
-        residue_idx: torch.Tensor,
-        mask: torch.Tensor | None = None,
-        temperature: float = 1.0,
-        omit_AAs_np: Any = None,
-        bias_AAs_np: Any = None,
-        chain_M_pos: torch.Tensor | None = None,
-        omit_AA_mask: torch.Tensor | None = None,
-        pssm_coef: Any = None,
-        pssm_bias: Any = None,
-        pssm_multi: Any = None,
-        pssm_log_odds_flag: Any = None,
-        pssm_log_odds_mask: Any = None,
-        pssm_bias_flag: Any = None,
-        bias_by_res: torch.Tensor | None = None,
-        tied_pos: Any = None,
-        tied_beta: Any = None,
-    ) -> dict[str, Any]:
-        has_pssm = any(
-            v is not None and (not isinstance(v, (int, float)) or float(v) != 0.0)
-            for v in (pssm_coef, pssm_bias, pssm_log_odds_flag, pssm_bias_flag)
-        )
-        if (
-            not _is_eligible_module(self)
-            or has_pssm
-            or _get_native_op("mpnn_sample_fwd") is None
-            or X.device.type != "cuda"
-        ):
-            record_decline("mpnn", "protein_mpnn_tied_sample" if tied else "protein_mpnn_sample", "ineligible")
-            if tied:
-                return orig_sample(
-                    self, X, randn, S_true, chain_mask, chain_encoding_all, residue_idx,
-                    mask=mask, temperature=temperature, omit_AAs_np=omit_AAs_np,
-                    bias_AAs_np=bias_AAs_np, chain_M_pos=chain_M_pos, omit_AA_mask=omit_AA_mask,
-                    pssm_coef=pssm_coef, pssm_bias=pssm_bias, pssm_multi=pssm_multi,
-                    pssm_log_odds_flag=pssm_log_odds_flag, pssm_log_odds_mask=pssm_log_odds_mask,
-                    pssm_bias_flag=pssm_bias_flag, bias_by_res=bias_by_res,
-                    tied_pos=tied_pos, tied_beta=tied_beta,
-                )
-            return orig_sample(
-                self, X, randn, S_true, chain_mask, chain_encoding_all, residue_idx,
-                mask=mask, temperature=temperature, omit_AAs_np=omit_AAs_np,
-                bias_AAs_np=bias_AAs_np, chain_M_pos=chain_M_pos, omit_AA_mask=omit_AA_mask,
-                pssm_coef=pssm_coef, pssm_bias=pssm_bias, pssm_multi=pssm_multi,
-                pssm_log_odds_flag=pssm_log_odds_flag, pssm_log_odds_mask=pssm_log_odds_mask,
-                pssm_bias_flag=pssm_bias_flag, bias_by_res=bias_by_res,
-            )
+    op_name = "protein_mpnn_tied_sample" if tied else "protein_mpnn_sample"
+    try:
+        orig_sig: inspect.Signature | None = inspect.signature(orig_sample)
+    except (TypeError, ValueError):
+        orig_sig = None
+    params_list = list(orig_sig.parameters.values()) if orig_sig is not None else []
+    self_param = params_list[0].name if params_list else None
+    known_params = _MPNN_TIED_PARAMS if tied else _MPNN_BASE_PARAMS
+
+    def wrapped(self: nn.Module, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        def _fallback(reason: str) -> Any:
+            record_decline("mpnn", op_name, reason)
+            return orig_sample(self, *args, **kwargs)
+
+        if orig_sig is None:
+            return _fallback("signature_unavailable")
+        try:
+            bound = orig_sig.bind(self, *args, **kwargs)
+        except TypeError:
+            return _fallback("signature_bind_error")
+        bound.apply_defaults()
+        ba = bound.arguments
+
+        for p in params_list:
+            if p.kind == inspect.Parameter.VAR_POSITIONAL and ba.get(p.name):
+                return _fallback("unsupported_var_positional")
+            if p.kind == inspect.Parameter.VAR_KEYWORD and ba.get(p.name):
+                return _fallback("unsupported_var_keyword")
+
+        inelig_reason = _ineligible_module_reason(self)
+        if inelig_reason is not None:
+            return _fallback(inelig_reason)
+
+        if "invert_probs" in ba and ba["invert_probs"] is not False and ba["invert_probs"] is not None:
+            return _fallback("invert_probs_unsupported")
+        if "bidir" in ba and ba["bidir"] is not False and ba["bidir"] is not None:
+            return _fallback("bidir_unsupported")
+        if "bidir_table_dir" in ba and ba["bidir_table_dir"] is not None:
+            return _fallback("bidir_unsupported")
+
+        for p_name, val in ba.items():
+            if p_name == self_param or p_name in known_params or p_name in _MPNN_INERT_KUHLMAN_PARAMS:
+                continue
+            if val is not False and val is not None:
+                return _fallback(f"unknown_param:{p_name}")
+
+        for req in ("X", "randn", "S_true", "chain_mask", "chain_encoding_all", "residue_idx"):
+            if req not in ba:
+                return _fallback(f"missing_arg:{req}")
+
+        X = ba["X"]
+        randn = ba["randn"]
+        S_true = ba["S_true"]
+        chain_mask = ba["chain_mask"]
+        chain_encoding_all = ba["chain_encoding_all"]
+        residue_idx = ba["residue_idx"]
+        mask = ba.get("mask")
+        temperature = ba.get("temperature", 1.0)
+        omit_AAs_np = ba.get("omit_AAs_np")
+        bias_AAs_np = ba.get("bias_AAs_np")
+        chain_M_pos = ba.get("chain_M_pos")
+        omit_AA_mask = ba.get("omit_AA_mask")
+        pssm_coef = ba.get("pssm_coef")
+        pssm_bias = ba.get("pssm_bias")
+        pssm_log_odds_flag = ba.get("pssm_log_odds_flag")
+        pssm_bias_flag = ba.get("pssm_bias_flag")
+        bias_by_res = ba.get("bias_by_res")
+        tied_pos = ba.get("tied_pos") if tied else None
+        tied_beta = ba.get("tied_beta") if tied else None
+
+        has_pssm = _pssm_flag_enabled(pssm_bias_flag) or _pssm_flag_enabled(pssm_log_odds_flag)
+        if has_pssm:
+            return _fallback("pssm_unsupported")
+        dev_type = getattr(getattr(X, "device", None), "type", None)
+        if dev_type == "cuda":
+            if _get_native_op("mpnn_sample_fwd") is None:
+                return _fallback("native_op_unavailable")
+        elif dev_type == "mps":
+            if not _mpnn_mps_ready("mpnn_full_fwd"):
+                return _fallback("native_op_unavailable")
+        else:
+            return _fallback("non_cuda_device")
 
         bsz, length = int(X.shape[0]), int(X.shape[1])
         m = mask.float() if mask is not None else torch.ones((bsz, length), dtype=torch.float32, device=X.device)
         cm = chain_mask.float() * m
         if chain_M_pos is not None:
             cm = cm * chain_M_pos.float()
+
+        nonempty_tied_groups: list[Any] = []
+        if tied:
+            if tied_pos is not None:
+                try:
+                    nonempty_tied_groups = [grp for grp in tied_pos if len(grp) > 0]
+                except TypeError:
+                    return _fallback("tied_pos_invalid")
+            if not nonempty_tied_groups:
+                if bsz > 1:
+                    return _fallback("tied_empty_pos_order")
+            else:
+                # Upstream tied_sample overwrites the entire group with the final member's
+                # fixed S_true choice and leaves all_probs non-zero on fixed unmasked rows;
+                # decline any tied group containing a fixed/masked position.
+                cm_cpu = cm.detach().cpu()
+                for grp in nonempty_tied_groups:
+                    try:
+                        members = list(grp)
+                    except TypeError:
+                        return _fallback("tied_pos_invalid")
+                    for idx in members:
+                        try:
+                            i_idx = int(idx)
+                        except (TypeError, ValueError):
+                            return _fallback("tied_pos_invalid")
+                        if i_idx < 0 or i_idx >= length:
+                            return _fallback("tied_group_out_of_bounds")
+                        if bool((cm_cpu[:, i_idx] == 0).any()):
+                            return _fallback("tied_group_contains_fixed_position")
 
         shared_graph = (
             bsz > 1
@@ -1502,16 +1795,7 @@ def _protein_mpnn_sample_wrapper(orig_sample: Any, *, tied: bool) -> Any:
         try:
             plan = prepare_mpnn(self, model_type="protein_mpnn", device=X.device)
         except Exception:
-            record_decline("mpnn", "protein_mpnn_tied_sample" if tied else "protein_mpnn_sample", "prepare_error")
-            return orig_sample(
-                self, X, randn, S_true, chain_mask, chain_encoding_all, residue_idx,
-                mask=mask, temperature=temperature, omit_AAs_np=omit_AAs_np,
-                bias_AAs_np=bias_AAs_np, chain_M_pos=chain_M_pos, omit_AA_mask=omit_AA_mask,
-                pssm_coef=pssm_coef, pssm_bias=pssm_bias, pssm_multi=pssm_multi,
-                pssm_log_odds_flag=pssm_log_odds_flag, pssm_log_odds_mask=pssm_log_odds_mask,
-                pssm_bias_flag=pssm_bias_flag, bias_by_res=bias_by_res,
-                **({"tied_pos": tied_pos, "tied_beta": tied_beta} if tied else {}),
-            )
+            return _fallback("prepare_error")
 
         decoding_order = torch.argsort((cm + 1e-4) * torch.abs(randn), dim=-1)
         omit_t = torch.zeros((bsz, length, 21), dtype=torch.uint8, device=X.device)
@@ -1528,17 +1812,19 @@ def _protein_mpnn_sample_wrapper(orig_sample: Any, *, tied: bool) -> Any:
             bias_t = bias_t + bias_by_res.to(dtype=torch.float32, device=X.device)
 
         g_off = g_nod = g_wt = None
-        is_tied = bool(tied and tied_pos)
+        is_tied = bool(tied and nonempty_tied_groups)
         if is_tied:
             g_off, g_nod, g_wt, flat_order = _build_tied_csr(
                 decoding_order[0].detach().cpu().tolist(),
-                tied_pos,
+                nonempty_tied_groups,
                 tied_beta,
                 length,
                 divide_by_group_size=True,
                 device=X.device,
             )
             decoding_order = flat_order.unsqueeze(0).repeat(bsz, 1)
+        elif tied:
+            decoding_order = decoding_order[:1].repeat(bsz, 1)
 
         seed = int(torch.randint(0, (1 << 63) - 1, (1,), device="cpu").item())
         feats = {
@@ -1565,22 +1851,17 @@ def _protein_mpnn_sample_wrapper(orig_sample: Any, *, tied: bool) -> Any:
             shared_graph=shared_graph,
         )
         if out is None:
-            return orig_sample(
-                self, X, randn, S_true, chain_mask, chain_encoding_all, residue_idx,
-                mask=mask, temperature=temperature, omit_AAs_np=omit_AAs_np,
-                bias_AAs_np=bias_AAs_np, chain_M_pos=chain_M_pos, omit_AA_mask=omit_AA_mask,
-                pssm_coef=pssm_coef, pssm_bias=pssm_bias, pssm_multi=pssm_multi,
-                pssm_log_odds_flag=pssm_log_odds_flag, pssm_log_odds_mask=pssm_log_odds_mask,
-                pssm_bias_flag=pssm_bias_flag, bias_by_res=bias_by_res,
-                **({"tied_pos": tied_pos, "tied_beta": tied_beta} if tied else {}),
-            )
+            return orig_sample(self, *args, **kwargs)
         return {
             "S": out["S"],
             "probs": out["probs"],
-            "log_probs": out["log_probs"],
             "decoding_order": out["decoding_order"],
         }
 
+    try:
+        functools.update_wrapper(wrapped, orig_sample)
+    except Exception:
+        pass
     wrapped.__afm_mpnn_orig__ = orig_sample  # type: ignore[attr-defined]
     return wrapped
 
@@ -1626,7 +1907,14 @@ class MpnnPlugin(UpstreamPlugin):
     """Zero-patch Layer-2 plugin for ``dauparas/LigandMPNN`` and ``dauparas/ProteinMPNN``."""
 
     name = "mpnn"
-    trigger_modules = ("protein_mpnn_utils", "LigandMPNN.model_utils")
+    trigger_modules = (
+        "protein_mpnn_utils",
+        "LigandMPNN.model_utils",
+        "pxdbench.tools.protmpnn.protein_mpnn_utils",
+        "rfantibody.proteinmpnn.model.protein_mpnn_utils",
+        "protpardelle.integrations.protein_mpnn",
+        "protein_mpnn.protein_mpnn_utils",
+    )
     layer = 2
 
     def patch(self, *, strict: bool = False) -> PatchResult:
@@ -1658,6 +1946,10 @@ class MpnnPlugin(UpstreamPlugin):
         for mod_name, flavor in (
             ("LigandMPNN.model_utils", "ligand_mpnn"),
             ("protein_mpnn_utils", "protein_mpnn"),
+            ("pxdbench.tools.protmpnn.protein_mpnn_utils", "protein_mpnn"),
+            ("rfantibody.proteinmpnn.model.protein_mpnn_utils", "protein_mpnn"),
+            ("protpardelle.integrations.protein_mpnn", "protein_mpnn"),
+            ("protein_mpnn.protein_mpnn_utils", "protein_mpnn"),
         ):
             if afm_env.package_uses_explicit_api(mod_name):
                 saw_explicit_api = True

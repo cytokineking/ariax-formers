@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Wave 16-A real production-grade CUDA kernels for frozen-weight backward of:
 //   - LoRA low-rank adapter hook (dA = scale*(dY@B)^T@X, dB = scale*dY^T@(X@A))

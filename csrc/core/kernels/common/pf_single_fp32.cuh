@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Native fused FP32 single-sequence track for afm_pf_pairformer_fwd:
 //   - AFM_PF_OP_SINGLE_SEQ_FP32 (bit 38): BF16 pair track (z) + IEEE FP32

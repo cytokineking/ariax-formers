@@ -1,0 +1,3125 @@
+{
+  "classes": [
+    {
+      "attributes": {
+        "dropout": "dropout",
+        "num_blocks": "num_blocks",
+        "token_z": "token_z"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "[PairMixerLayer(token_s, token_z, dropout, trimul_variant=trimul_variant, trimul_tile_size=trimul_tile_size, transition_chunk_size=transition_chunk_size, trimul_matmul_precision=trimul_matmul_precision) for _ in range(num_blocks)]"
+          ],
+          "name": "layers",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "PairMixerModule",
+      "contract_key": "bioemu2.PairMixerModule.forward",
+      "disposition": "native_candidate",
+      "expected_op": "pair_only_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          }
+        ],
+        "raw": "(self, s: torch.Tensor, z: torch.Tensor, pair_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]",
+        "return_annotation": "tuple[torch.Tensor, torch.Tensor]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "token_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "token_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_blocks"
+          },
+          {
+            "annotation": "float",
+            "default": "0.25",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dropout"
+          },
+          {
+            "annotation": "TriMulVariant | str",
+            "default": "TriMulVariant.CUEQ",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "trimul_variant"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "trimul_tile_size"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "transition_chunk_size"
+          },
+          {
+            "annotation": "str | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "trimul_matmul_precision"
+          }
+        ],
+        "raw": "(self, token_s: int, token_z: int, num_blocks: int, dropout: float = 0.25, trimul_variant: TriMulVariant | str = TriMulVariant.CUEQ, trimul_tile_size: int | None = None, transition_chunk_size: int | None = None, trimul_matmul_precision: str | None = None) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "bioemu2.biomoa.modules.pairmixer",
+      "notes": "Wave 2 Layer-2 adapter: C_z=256 SKIP_TRIATTN pair_only_fwd, B=1 and B=5..16 batched sampling with 65,536/130,000 range guard and IEEE matmul precision check.",
+      "plugin": "bioemu2",
+      "qualname": "PairMixerModule",
+      "source_commit": "c87387a6",
+      "source_file": "src/bioemu2/biomoa/modules/pairmixer.py",
+      "source_repo": "microsoft/bioemu2"
+    },
+    {
+      "attributes": {
+        "dropout": "dropout",
+        "token_z": "token_z",
+        "tri_mul_in": "make(TRIMUL_REGISTRY, trimul_variant, dim=token_z, mode='incoming', tile_size=trimul_tile_size, matmul_precision=trimul_matmul_precision)",
+        "tri_mul_out": "make(TRIMUL_REGISTRY, trimul_variant, dim=token_z, mode='outgoing', tile_size=trimul_tile_size, matmul_precision=trimul_matmul_precision)"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "kwargs": {
+            "chunk_size": "transition_chunk_size",
+            "dim": "token_z",
+            "hidden": "token_z * 4"
+          },
+          "name": "transition_z",
+          "type": "Transition"
+        }
+      ],
+      "class_name": "PairMixerLayer",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "pair_only_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          }
+        ],
+        "raw": "(self, s: torch.Tensor, z: torch.Tensor, pair_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]",
+        "return_annotation": "tuple[torch.Tensor, torch.Tensor]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "token_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "token_z"
+          },
+          {
+            "annotation": "float",
+            "default": "0.25",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dropout"
+          },
+          {
+            "annotation": "TriMulVariant | str",
+            "default": "TriMulVariant.CUEQ",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "trimul_variant"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "trimul_tile_size"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "transition_chunk_size"
+          },
+          {
+            "annotation": "str | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "trimul_matmul_precision"
+          }
+        ],
+        "raw": "(self, token_s: int, token_z: int, dropout: float = 0.25, trimul_variant: TriMulVariant | str = TriMulVariant.CUEQ, trimul_tile_size: int | None = None, transition_chunk_size: int | None = None, trimul_matmul_precision: str | None = None) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "bioemu2.biomoa.modules.pairmixer",
+      "plugin": "bioemu2",
+      "qualname": "PairMixerLayer",
+      "source_commit": "c87387a6",
+      "source_file": "src/bioemu2/biomoa/modules/pairmixer.py",
+      "source_repo": "microsoft/bioemu2"
+    },
+    {
+      "attributes": {
+        "atoms_per_window_keys": "atoms_per_window_keys",
+        "atoms_per_window_queries": "atoms_per_window_queries",
+        "sigma_data": "sigma_data",
+        "use_dynamics_conditioning": "use_dynamics_conditioning"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "kwargs": {
+            "atom_s": "atom_s",
+            "atom_z": "atom_z",
+            "atoms_per_window_keys": "atoms_per_window_keys",
+            "atoms_per_window_queries": "atoms_per_window_queries",
+            "downscale_condition_contrib": "downscale_condition_contrib",
+            "dt_embed_num_timescales": "dt_embed_num_timescales",
+            "structure_prediction": "True",
+            "token_s": "token_s",
+            "token_z": "token_z",
+            "use_atom_encoder": "False",
+            "use_atom_to_token_aggregation": "False",
+            "use_dynamics_conditioning": "use_dynamics_conditioning"
+          },
+          "name": "atom_feature_embedder",
+          "type": "AtomAttentionEncoder"
+        },
+        {
+          "args": [
+            "[DualStreamDiffusionLayer(a_s=a_s, a_z=a_z, atom_s=atom_s, atom_z=atom_z, atoms_per_window_queries=atoms_per_window_queries, atoms_per_window_keys=atoms_per_window_keys, atom_attention_heads=atom_attention_heads, token_attention_heads=token_attention_heads, attn_pair_bias_tile_size=attn_pair_bias_tile_size, layer_index=i, use_lns=use_lns, coupling_transition_expansion_factor=coupling_transition_expansion_factor) for i in range(num_layers)]"
+          ],
+          "name": "layers",
+          "type": "nn.ModuleList"
+        },
+        {
+          "kwargs": {
+            "a_z": "a_z",
+            "dim_token_rel_pos_feats": "token_z",
+            "num_transitions": "conditioning_transition_layers",
+            "token_z": "token_z",
+            "transition_chunk_size": "transition_chunk_size"
+          },
+          "name": "pairwise_conditioner",
+          "type": "PairwiseConditioning"
+        },
+        {
+          "args": [
+            "3",
+            "a_s"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "r_token_to_a",
+          "type": "LinearNoBias"
+        },
+        {
+          "kwargs": {
+            "atom_s": "atom_s",
+            "token_s": "a_s"
+          },
+          "name": "readout",
+          "type": "ReadoutSuperposition"
+        },
+        {
+          "args": [
+            "nn.LayerNorm(token_s)",
+            "LinearNoBias(token_s, a_s)"
+          ],
+          "name": "s_trunk_to_a",
+          "type": "nn.Sequential"
+        },
+        {
+          "kwargs": {
+            "a_s": "a_s",
+            "dim_fourier": "dim_fourier",
+            "dt_embed_num_timescales": "dt_embed_num_timescales",
+            "num_transitions": "conditioning_transition_layers",
+            "s_input_dim": "s_input_dim",
+            "sigma_data": "sigma_data",
+            "token_s": "token_s",
+            "use_dt_conditioning": "use_dynamics_conditioning"
+          },
+          "name": "single_conditioner",
+          "type": "SingleConditioning"
+        }
+      ],
+      "class_name": "DualStreamDiffusionModule",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "none",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s_inputs"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s_trunk"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z_trunk"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "r_noisy"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "times"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "relative_position_encoding"
+          },
+          {
+            "annotation": "dict[str, Tensor]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "feats"
+          },
+          {
+            "annotation": "int",
+            "default": "1",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "multiplicity"
+          }
+        ],
+        "raw": "(self, s_inputs: Tensor, s_trunk: Tensor, z_trunk: Tensor, r_noisy: Tensor, times: Tensor, relative_position_encoding: Tensor, feats: dict[str, Tensor], multiplicity: int = 1) -> dict[str, Tensor]",
+        "return_annotation": "dict[str, Tensor]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "token_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "token_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s_input_dim"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "a_s"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "a_z"
+          },
+          {
+            "annotation": "int",
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_layers"
+          },
+          {
+            "annotation": "int",
+            "default": "32",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atoms_per_window_queries"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atoms_per_window_keys"
+          },
+          {
+            "annotation": "float",
+            "default": "16.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "sigma_data"
+          },
+          {
+            "annotation": "int",
+            "default": "256",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dim_fourier"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "atom_attention_heads"
+          },
+          {
+            "annotation": "int",
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "token_attention_heads"
+          },
+          {
+            "annotation": "int",
+            "default": "2",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "conditioning_transition_layers"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attn_pair_bias_tile_size"
+          },
+          {
+            "annotation": "int",
+            "default": "2",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "coupling_transition_expansion_factor"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "transition_chunk_size"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_lns"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_dynamics_conditioning"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "downscale_condition_contrib"
+          },
+          {
+            "annotation": "int",
+            "default": "32",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dt_embed_num_timescales"
+          }
+        ],
+        "raw": "(self, token_s: int, token_z: int, atom_s: int, atom_z: int, s_input_dim: int, a_s: int | None = None, a_z: int | None = None, num_layers: int = 16, atoms_per_window_queries: int = 32, atoms_per_window_keys: int = 128, sigma_data: float = 16.0, dim_fourier: int = 256, atom_attention_heads: int = 4, token_attention_heads: int = 16, conditioning_transition_layers: int = 2, attn_pair_bias_tile_size: int | None = None, coupling_transition_expansion_factor: int = 2, transition_chunk_size: int | None = None, use_lns: bool = True, use_dynamics_conditioning: bool = False, downscale_condition_contrib: bool = False, dt_embed_num_timescales: int = 32) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "bioemu2.biomoa.modules.diffusion",
+      "plugin": "bioemu2",
+      "qualname": "DualStreamDiffusionModule",
+      "source_commit": "c87387a6",
+      "source_file": "src/bioemu2/biomoa/modules/diffusion.py",
+      "source_repo": "microsoft/bioemu2"
+    },
+    {
+      "attributes": {
+        "bf16_state": "bf16_state",
+        "checkpoint_group_size": "checkpoint_group_size"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "(PairformerLayer(token_z, fp32_state=not bf16_state, fused_residual=fused_residual, fused_triangle_epilogue=fused_triangle_epilogue) for _ in range(num_blocks))"
+          ],
+          "name": "layers",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "PairformerModule",
+      "contract_key": "promera2.PairformerModule.forward",
+      "disposition": "native_candidate",
+      "expected_op": "pair_only_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          }
+        ],
+        "raw": "(self, z: Tensor, pair_mask: Tensor) -> Tensor",
+        "return_annotation": "Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "token_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_blocks"
+          },
+          {
+            "annotation": "bool",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "bf16_state"
+          },
+          {
+            "annotation": "bool",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "fused_residual"
+          },
+          {
+            "annotation": "bool",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "fused_triangle_epilogue"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "checkpoint_group_size"
+          }
+        ],
+        "raw": "(self, token_z: int, num_blocks: int, bf16_state: bool, fused_residual: bool, fused_triangle_epilogue: bool, checkpoint_group_size: int | None = None) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "promera2.model.trunk",
+      "notes": "Wave 2 Layer-2 adapter: pair-only C_z=256 SKIP_TRIATTN pair_only_fwd taking (z, pair_mask) with packed gate-first fc12/fc3 fused_silu_mul SwiGLU.",
+      "plugin": "promera2",
+      "qualname": "PairformerModule",
+      "source_commit": "7fecf765",
+      "source_file": "promera2/model/trunk.py",
+      "source_repo": "DivergenceLabs/promera2"
+    },
+    {
+      "attributes": {},
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "(checkpoint_wrapper(MSALayer(msa_s, token_z)) for _ in range(msa_blocks))"
+          ],
+          "name": "layers",
+          "type": "nn.ModuleList"
+        },
+        {
+          "args": [
+            "_ntoks + 2",
+            "msa_s"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "msa_proj",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "s_input_dim",
+            "msa_s"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "s_proj",
+          "type": "nn.Linear"
+        }
+      ],
+      "class_name": "MSAModule",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "msa_module_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "emb"
+          },
+          {
+            "annotation": "Dict[str, Tensor]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "feats"
+          }
+        ],
+        "raw": "(self, z: Tensor, emb: Tensor, feats: Dict[str, Tensor]) -> Tensor",
+        "return_annotation": "Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "token_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s_input_dim"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_blocks"
+          }
+        ],
+        "raw": "(self, msa_s: int, token_z: int, s_input_dim: int, msa_blocks: int) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "promera2.model.trunk",
+      "plugin": "promera2",
+      "qualname": "MSAModule",
+      "source_commit": "7fecf765",
+      "source_file": "promera2/model/trunk.py",
+      "source_repo": "DivergenceLabs/promera2"
+    },
+    {
+      "attributes": {},
+      "bases": [
+        "Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "(checkpoint_wrapper(DiffusionTransformerLayer(heads, dim, dim_single_cond, dim_pairwise, packed_projection=packed_projection)) for _ in range(depth))"
+          ],
+          "name": "layers",
+          "type": "ModuleList"
+        }
+      ],
+      "class_name": "DiffusionTransformer",
+      "contract_key": "promera2.DiffusionTransformer.forward",
+      "disposition": "decline_verified",
+      "expected_op": "diff_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "a"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "rope"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "multiplicity"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "model_cache"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "to_keys"
+          },
+          {
+            "annotation": null,
+            "default": "1",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "windows"
+          }
+        ],
+        "raw": "(self, a, s, z, mask, rope, multiplicity, model_cache, to_keys = None, windows = 1)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "depth"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "heads"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dim"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dim_single_cond"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dim_pairwise"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "packed_projection"
+          }
+        ],
+        "raw": "(self, depth, heads, dim, dim_single_cond, dim_pairwise, packed_projection = False)",
+        "return_annotation": null
+      },
+      "module_path": "promera2.model.transformers",
+      "plugin": "promera2",
+      "qualname": "DiffusionTransformer",
+      "source_commit": "7fecf765",
+      "source_file": "promera2/model/transformers.py",
+      "source_repo": "DivergenceLabs/promera2"
+    },
+    {
+      "attributes": {
+        "attn_window_keys": "attn_window_keys",
+        "attn_window_queries": "attn_window_queries"
+      },
+      "bases": [
+        "Module"
+      ],
+      "child_modules": [
+        {
+          "kwargs": {
+            "depth": "depth",
+            "dim": "dim",
+            "dim_pairwise": "dim_pairwise",
+            "dim_single_cond": "dim_single_cond",
+            "heads": "heads"
+          },
+          "name": "diffusion_transformer",
+          "type": "DiffusionTransformer"
+        }
+      ],
+      "class_name": "AtomTransformer",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "atom_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "q"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "p"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "to_keys"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "rope"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "multiplicity"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "model_cache"
+          }
+        ],
+        "raw": "(self, q, c, p, to_keys, mask, rope, multiplicity, model_cache)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attn_window_queries"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attn_window_keys"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "depth"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "heads"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dim"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dim_single_cond"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dim_pairwise"
+          }
+        ],
+        "raw": "(self, attn_window_queries, attn_window_keys, depth, heads, dim, dim_single_cond, dim_pairwise)",
+        "return_annotation": null
+      },
+      "module_path": "promera2.model.transformers",
+      "plugin": "promera2",
+      "qualname": "AtomTransformer",
+      "source_commit": "7fecf765",
+      "source_file": "promera2/model/transformers.py",
+      "source_repo": "DivergenceLabs/promera2"
+    },
+    {
+      "attributes": {
+        "cfg": "cfg"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "layers",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "PairformerModule",
+      "contract_key": "promera.PairformerModule.forward",
+      "disposition": "decline_verified",
+      "expected_op": "pairformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          },
+          {
+            "annotation": "int",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size_tri_attn"
+          }
+        ],
+        "raw": "(self, s: Tensor, z: Tensor, mask: Tensor, pair_mask: Tensor, chunk_size_tri_attn: int = None) -> Tuple[Tensor, Tensor]",
+        "return_annotation": "Tuple[Tensor, Tensor]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "cfg"
+          }
+        ],
+        "raw": "(self, cfg)",
+        "return_annotation": null
+      },
+      "module_path": "promera.model.trunk",
+      "plugin": "promera2",
+      "qualname": "PairformerModule",
+      "source_commit": "0840973a",
+      "source_file": "promera/model/trunk.py",
+      "source_repo": "bjing2016/promera"
+    },
+    {
+      "attributes": {
+        "msa_blocks": "msa_blocks",
+        "msa_dropout": "msa_dropout",
+        "use_paired_feature": "use_paired_feature",
+        "z_dropout": "z_dropout"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "layers",
+          "type": "nn.ModuleList"
+        },
+        {
+          "args": [
+            "_ntoks + 2 + int(use_paired_feature)",
+            "msa_s"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "msa_proj",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "s_input_dim",
+            "msa_s"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "s_proj",
+          "type": "nn.Linear"
+        }
+      ],
+      "class_name": "MSAModule",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "msa_module_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "emb"
+          },
+          {
+            "annotation": "Dict[str, Tensor]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "feats"
+          }
+        ],
+        "raw": "(self, z: Tensor, emb: Tensor, feats: Dict[str, Tensor]) -> Tensor",
+        "return_annotation": "Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": true,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "token_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s_input_dim"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_blocks"
+          },
+          {
+            "annotation": "float",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_dropout"
+          },
+          {
+            "annotation": "float",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z_dropout"
+          },
+          {
+            "annotation": "int",
+            "default": "32",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pairwise_head_width"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pairwise_num_heads"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "activation_checkpointing"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_paired_feature"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "offload_to_cpu"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "VAR_KEYWORD",
+            "name": "kwargs"
+          }
+        ],
+        "raw": "(self, msa_s: int, token_z: int, s_input_dim: int, msa_blocks: int, msa_dropout: float, z_dropout: float, pairwise_head_width: int = 32, pairwise_num_heads: int = 4, activation_checkpointing: bool = False, use_paired_feature: bool = False, offload_to_cpu: bool = False, **kwargs) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "promera.model.trunk",
+      "plugin": "promera2",
+      "qualname": "MSAModule",
+      "source_commit": "0840973a",
+      "source_file": "promera/model/trunk.py",
+      "source_repo": "bjing2016/promera"
+    },
+    {
+      "attributes": {
+        "activation_checkpointing": "activation_checkpointing"
+      },
+      "bases": [
+        "Module"
+      ],
+      "child_modules": [
+        {
+          "name": "layers",
+          "type": "ModuleList"
+        }
+      ],
+      "class_name": "DiffusionTransformer",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "diff_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "a"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "to_keys"
+          },
+          {
+            "annotation": null,
+            "default": "1",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "multiplicity"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "model_cache"
+          }
+        ],
+        "raw": "(self, a, s, z, mask = None, to_keys = None, multiplicity = 1, model_cache = None)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "depth"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "heads"
+          },
+          {
+            "annotation": null,
+            "default": "384",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dim"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dim_single_cond"
+          },
+          {
+            "annotation": null,
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dim_pairwise"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "activation_checkpointing"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "offload_to_cpu"
+          }
+        ],
+        "raw": "(self, depth, heads, dim = 384, dim_single_cond = None, dim_pairwise = 128, activation_checkpointing = False, offload_to_cpu = False)",
+        "return_annotation": null
+      },
+      "module_path": "promera.model.transformers",
+      "plugin": "promera2",
+      "qualname": "DiffusionTransformer",
+      "source_commit": "0840973a",
+      "source_file": "promera/model/transformers.py",
+      "source_repo": "bjing2016/promera"
+    },
+    {
+      "attributes": {
+        "attn_window_keys": "attn_window_keys",
+        "attn_window_queries": "attn_window_queries"
+      },
+      "bases": [
+        "Module"
+      ],
+      "child_modules": [
+        {
+          "name": "diffusion_transformer",
+          "type": "DiffusionTransformer"
+        }
+      ],
+      "class_name": "AtomTransformer",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "atom_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "q"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "p"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "to_keys"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask"
+          },
+          {
+            "annotation": null,
+            "default": "1",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "multiplicity"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "model_cache"
+          }
+        ],
+        "raw": "(self, q, c, p, to_keys = None, mask = None, multiplicity = 1, model_cache = None)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": true,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attn_window_queries"
+          },
+          {
+            "annotation": null,
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attn_window_keys"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "VAR_KEYWORD",
+            "name": "diffusion_transformer_kwargs"
+          }
+        ],
+        "raw": "(self, attn_window_queries = None, attn_window_keys = None, **diffusion_transformer_kwargs)",
+        "return_annotation": null
+      },
+      "module_path": "promera.model.transformers",
+      "plugin": "promera2",
+      "qualname": "AtomTransformer",
+      "source_commit": "0840973a",
+      "source_file": "promera/model/transformers.py",
+      "source_repo": "bjing2016/promera"
+    },
+    {
+      "attributes": {
+        "pair_adapter": "LinearNoBias(c_z_in, c_z_out) if c_z_in != c_z_out else nn.Identity()"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [],
+      "class_name": "PairformerWidthAdapter",
+      "contract_key": "mol1.PairformerWidthAdapter.forward",
+      "disposition": "decline_verified",
+      "expected_op": "none",
+      "forward_signature": {
+        "has_var_keyword": true,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Optional[torch.Tensor]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "Any",
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "VAR_KEYWORD",
+            "name": "_"
+          }
+        ],
+        "raw": "(self, s: Optional[torch.Tensor], z: torch.Tensor, **_: Any) -> tuple[Optional[torch.Tensor], torch.Tensor]",
+        "return_annotation": "tuple[Optional[torch.Tensor], torch.Tensor]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z_in"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z_out"
+          }
+        ],
+        "raw": "(self, c_z_in: int, c_z_out: int) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "mol.model.modules.pairformer",
+      "notes": "External heterogeneous pair width adapter invoked unmodified between Stage 1 (C_z=448) and Stage 2 (C_z=320) and after Stage 2 ('after_blocks').",
+      "plugin": "mol1",
+      "qualname": "PairformerWidthAdapter",
+      "source_commit": "442a4df5",
+      "source_file": "mol/model/modules/pairformer.py",
+      "source_repo": "molence/Mol-1"
+    },
+    {
+      "attributes": {
+        "_output_adapter_name": "'after_blocks'",
+        "blocks_per_ckpt": "blocks_per_ckpt",
+        "c_s": "c_s",
+        "c_z": "c_z",
+        "c_z_pairformer": "pairformer_c_z",
+        "c_z_pairmixer": "pairmixer_c_z",
+        "n_blocks": "n_blocks",
+        "n_heads": "n_heads",
+        "n_pairformer_blocks": "n_blocks - n_pairmixer_blocks",
+        "n_pairmixer_blocks": "n_pairmixer_blocks"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "adapters",
+          "type": "nn.ModuleDict"
+        },
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "PairformerStack",
+      "contract_key": "mol1.PairformerStack.forward",
+      "disposition": "native_candidate",
+      "expected_op": "pairformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          },
+          {
+            "annotation": "str",
+            "default": "'torch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "triangle_multiplicative"
+          },
+          {
+            "annotation": "str",
+            "default": "'torch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "triangle_attention"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pairmixer_transition_chunk_size"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pairformer_transition_chunk_size"
+          }
+        ],
+        "raw": "(self, s: torch.Tensor, z: torch.Tensor, pair_mask: torch.Tensor, triangle_multiplicative: str = 'torch', triangle_attention: str = 'torch', inplace_safe: bool = False, chunk_size: Optional[int] = None, pairmixer_transition_chunk_size: Optional[int] = None, pairformer_transition_chunk_size: Optional[int] = None) -> tuple[torch.Tensor, torch.Tensor]",
+        "return_annotation": "tuple[torch.Tensor, torch.Tensor]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "48",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": "384",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_intermediate_factor"
+          },
+          {
+            "annotation": "float",
+            "default": "0.25",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "dropout"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "hidden_scale_up"
+          },
+          {
+            "annotation": "int",
+            "default": "0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_pairmixer_blocks"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z_pairmixer"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z_pairformer"
+          }
+        ],
+        "raw": "(self, n_blocks: int = 48, n_heads: int = 16, c_z: int = 128, c_s: int = 384, num_intermediate_factor: int = 4, dropout: float = 0.25, blocks_per_ckpt: Optional[int] = None, hidden_scale_up: bool = False, n_pairmixer_blocks: int = 0, c_z_pairmixer: Optional[int] = None, c_z_pairformer: Optional[int] = None) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "mol.model.modules.pairformer",
+      "notes": "Wave 2 split-trunk Layer-2 adapter: Stage 1 (C_z=448 SKIP_TRIATTN) -> before_block_{k} adapter -> Stage 2 (C_z=320 pairformer_fwd, 300,000 FP32 single-track guard) -> after_blocks adapter.",
+      "plugin": "mol1",
+      "qualname": "PairformerStack",
+      "source_commit": "442a4df5",
+      "source_file": "mol/model/modules/pairformer.py",
+      "source_repo": "molence/Mol-1"
+    },
+    {
+      "attributes": {
+        "blocks_per_ckpt": "blocks_per_ckpt",
+        "c_m": "c_m",
+        "c_s_inputs": "c_s_inputs",
+        "input_feature": "{'msa': 32, 'has_deletion': 1, 'deletion_value': 1}",
+        "msa_chunk_size": "msa_chunk_size",
+        "msa_max_size": "msa_max_size",
+        "n_blocks": "n_blocks"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        },
+        {
+          "kwargs": {
+            "in_features": "32 + 1 + 1",
+            "out_features": "self.c_m"
+          },
+          "name": "linear_no_bias_m",
+          "type": "LinearNoBias"
+        },
+        {
+          "kwargs": {
+            "in_features": "self.c_s_inputs",
+            "out_features": "self.c_m"
+          },
+          "name": "linear_no_bias_s",
+          "type": "LinearNoBias"
+        }
+      ],
+      "class_name": "MSAModule",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "msa_module_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "dict[str, Any]",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "input_feature_dict"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s_inputs"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          },
+          {
+            "annotation": "str",
+            "default": "'torch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "triangle_multiplicative"
+          },
+          {
+            "annotation": "str",
+            "default": "'torch'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "triangle_attention"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_chunk_size"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_transition_chunk_size"
+          }
+        ],
+        "raw": "(self, input_feature_dict: dict[str, Any], z: torch.Tensor, s_inputs: torch.Tensor, pair_mask: torch.Tensor, triangle_multiplicative: str = 'torch', triangle_attention: str = 'torch', inplace_safe: bool = False, chunk_size: Optional[int] = None, msa_chunk_size: Optional[int] = None, pair_transition_chunk_size: Optional[int] = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": "64",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_m"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": "449",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s_inputs"
+          },
+          {
+            "annotation": "float",
+            "default": "0.15",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_dropout"
+          },
+          {
+            "annotation": "float",
+            "default": "0.25",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_dropout"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "1",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "2048",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_chunk_size"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "16384",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_max_size"
+          },
+          {
+            "annotation": "Optional[dict[str, Any]]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_configs"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "hidden_scale_up"
+          }
+        ],
+        "raw": "(self, n_blocks: int = 4, c_m: int = 64, c_z: int = 128, c_s_inputs: int = 449, msa_dropout: float = 0.15, pair_dropout: float = 0.25, blocks_per_ckpt: Optional[int] = 1, msa_chunk_size: Optional[int] = 2048, msa_max_size: Optional[int] = 16384, msa_configs: Optional[dict[str, Any]] = None, hidden_scale_up: bool = False) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "mol.model.modules.pairformer",
+      "plugin": "mol1",
+      "qualname": "MSAModule",
+      "source_commit": "442a4df5",
+      "source_file": "mol/model/modules/pairformer.py",
+      "source_repo": "molence/Mol-1"
+    },
+    {
+      "attributes": {
+        "blocks_per_ckpt": "blocks_per_ckpt",
+        "c_a": "c_a",
+        "c_s": "c_s",
+        "c_z": "c_z",
+        "n_blocks": "n_blocks",
+        "n_heads": "n_heads"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "DiffusionTransformer",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "diff_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "a"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_queries"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_keys"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "enable_efficient_fusion"
+          },
+          {
+            "annotation": "Optional[ProjectedPairBiases]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "projected_pair_biases"
+          }
+        ],
+        "raw": "(self, a: torch.Tensor, s: torch.Tensor, z: torch.Tensor, n_queries: Optional[int] = None, n_keys: Optional[int] = None, inplace_safe: bool = False, chunk_size: Optional[int] = None, enable_efficient_fusion: bool = False, projected_pair_biases: Optional[ProjectedPairBiases] = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_a"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "cross_attention_mode"
+          },
+          {
+            "annotation": "float",
+            "default": "0.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "drop_path_rate"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          }
+        ],
+        "raw": "(self, c_a: int, c_s: int, c_z: int, n_blocks: int, n_heads: int, cross_attention_mode: bool = False, drop_path_rate: float = 0.0, blocks_per_ckpt: Optional[int] = None) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "mol.model.modules.transformer",
+      "plugin": "mol1",
+      "qualname": "DiffusionTransformer",
+      "source_commit": "442a4df5",
+      "source_file": "mol/model/modules/transformer.py",
+      "source_repo": "molence/Mol-1"
+    },
+    {
+      "attributes": {
+        "c_atom": "c_atom",
+        "c_atompair": "c_atompair",
+        "n_blocks": "n_blocks",
+        "n_heads": "n_heads",
+        "n_keys": "n_keys",
+        "n_queries": "n_queries"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "kwargs": {
+            "blocks_per_ckpt": "blocks_per_ckpt",
+            "c_a": "c_atom",
+            "c_s": "c_atom",
+            "c_z": "c_atompair",
+            "cross_attention_mode": "True",
+            "n_blocks": "n_blocks",
+            "n_heads": "n_heads"
+          },
+          "name": "diffusion_transformer",
+          "type": "DiffusionTransformer"
+        }
+      ],
+      "class_name": "AtomTransformer",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "atom_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "q"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "p"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          }
+        ],
+        "raw": "(self, q: torch.Tensor, c: torch.Tensor, p: torch.Tensor, inplace_safe: bool = False, chunk_size: Optional[int] = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_atom"
+          },
+          {
+            "annotation": "int",
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_atompair"
+          },
+          {
+            "annotation": "int",
+            "default": "3",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "int",
+            "default": "32",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_queries"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_keys"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          }
+        ],
+        "raw": "(self, c_atom: int = 128, c_atompair: int = 16, n_blocks: int = 3, n_heads: int = 4, n_queries: int = 32, n_keys: int = 128, blocks_per_ckpt: Optional[int] = None) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "mol.model.modules.transformer",
+      "plugin": "mol1",
+      "qualname": "AtomTransformer",
+      "source_commit": "442a4df5",
+      "source_file": "mol/model/modules/transformer.py",
+      "source_repo": "molence/Mol-1"
+    },
+    {
+      "attributes": {
+        "jit_module": "jit_module"
+      },
+      "bases": [],
+      "child_modules": [],
+      "class_name": "ModuleWrapper",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "none",
+      "forward_signature": {
+        "has_var_keyword": true,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "crop_size"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "KEYWORD_ONLY",
+            "name": "return_on_cpu"
+          },
+          {
+            "annotation": "torch.device | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "KEYWORD_ONLY",
+            "name": "move_to_device"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "VAR_KEYWORD",
+            "name": "kw"
+          }
+        ],
+        "raw": "(self, crop_size: int, return_on_cpu = False, move_to_device: torch.device | None = None, **kw)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "jit_module"
+          }
+        ],
+        "raw": "(self, jit_module)",
+        "return_annotation": null
+      },
+      "module_path": "chai_lab.chai1",
+      "notes": "Wraps TorchScript jit_module in chai_lab.chai1; eager PyTorch modules are not exposed directly.",
+      "plugin": "chai1_eager",
+      "qualname": "ModuleWrapper",
+      "source_commit": "27e6055b",
+      "source_file": "chai_lab/chai1.py",
+      "source_repo": "chaidiscovery/chai-lab"
+    },
+    {
+      "attributes": {
+        "args": "args",
+        "decoder": "decoder",
+        "encoder": "encoder"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [],
+      "class_name": "GVPTransformerModel",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "none",
+      "extra_methods": {
+        "sample": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "coords"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "partial_seq"
+            },
+            {
+              "annotation": null,
+              "default": "1.0",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "temperature"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "confidence"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "device"
+            }
+          ],
+          "raw": "(self, coords, partial_seq = None, temperature = 1.0, confidence = None, device = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "coords"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "padding_mask"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "confidence"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "prev_output_tokens"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "return_all_hiddens"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "features_only"
+          }
+        ],
+        "raw": "(self, coords, padding_mask, confidence, prev_output_tokens, return_all_hiddens: bool = False, features_only: bool = False)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "args"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "alphabet"
+          }
+        ],
+        "raw": "(self, args, alphabet)",
+        "return_annotation": null
+      },
+      "module_path": "antifold.esm.inverse_folding.gvp_transformer",
+      "notes": "ESM-IF GVPTransformerModel (antifold.models.attention does not exist upstream).",
+      "plugin": "sparse_models",
+      "qualname": "GVPTransformerModel",
+      "source_commit": "99183440",
+      "source_file": "antifold/esm/inverse_folding/gvp_transformer.py",
+      "source_repo": "oxpig/AntiFold"
+    }
+  ],
+  "commit": "multi",
+  "family": "bioemu2_promera_mol1",
+  "package": "bioemu2_promera_mol1",
+  "schema_version": 1,
+  "source_commits": {
+    "DivergenceLabs/promera2": "7fecf765",
+    "bjing2016/promera": "0840973a",
+    "chaidiscovery/chai-lab": "27e6055b",
+    "microsoft/bioemu2": "c87387a6",
+    "molence/Mol-1": "442a4df5",
+    "oxpig/AntiFold": "99183440"
+  },
+  "source_kind": "source_ast",
+  "trigger_modules": [
+    "bioemu2.biomoa.modules.pairmixer",
+    "bioemu2.biomoa.modules.diffusion",
+    "promera2.model.trunk",
+    "promera2.model.transformers",
+    "promera.model.trunk",
+    "promera.model.transformers",
+    "mol.model.modules.pairformer",
+    "mol.model.modules.transformer",
+    "chai_lab.chai1",
+    "antifold.esm.inverse_folding.gvp_transformer"
+  ],
+  "upstream_repo": "microsoft/bioemu2+DivergenceLabs/promera2+bjing2016/promera+molence/Mol-1+chaidiscovery/chai-lab+oxpig/AntiFold",
+  "version": "multi"
+}

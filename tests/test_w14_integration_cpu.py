@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave 14 Track W14-I integration tests: C-ABI exports, bridge, schemas, triggers & parity."""
 from __future__ import annotations
 
@@ -424,10 +424,15 @@ def test_w14_registry_triggers_and_lazy_import_hygiene() -> None:
     assert static["LigandMPNN.model_utils"] == ("mpnn",)
     assert static["protein_mpnn_utils"] == ("mpnn",)
     assert static["openfold.model.structure_module"] == ("ipa_models",)
-    assert static["bioemu.denoiser"] == ("ipa_models",)
-    assert static["rf3.models.attention"] == ("sparse_models",)
-    assert static["rfd3.models.attention"] == ("sparse_models",)
-    assert static["antifold.models.attention"] == ("sparse_models",)
+    assert static["bioemu.structure_module"] == ("ipa_models",)
+    for dead_sparse in (
+        "rf3.models.attention",
+        "rfd3.models.attention",
+        "promera.models.attention",
+        "proteina.models.attention",
+        "antifold.models.attention",
+    ):
+        assert dead_sparse not in static, dead_sparse
     for forbidden in ("model", "utils", "attention", "model_utils"):
         assert forbidden not in static
 

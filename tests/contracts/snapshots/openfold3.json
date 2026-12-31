@@ -1,0 +1,1281 @@
+{
+  "classes": [
+    {
+      "attributes": {
+        "blocks_per_ckpt": "blocks_per_ckpt",
+        "chunk_size_tuner": "None",
+        "clear_cache_between_blocks": "clear_cache_between_blocks",
+        "tune_chunk_size": "tune_chunk_size",
+        "use_reentrant": "use_reentrant"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        },
+        {
+          "name": "chunk_size_tuner",
+          "type": "ChunkSizeTuner"
+        }
+      ],
+      "class_name": "PairFormerStack",
+      "contract_key": "openfold3.PairFormerStack.forward",
+      "disposition": "native_candidate",
+      "expected_op": "pairformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "single_mask"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_deepspeed_evo_attention"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_cueq_triangle_kernels"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_triton_triangle_kernels"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_lma"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "_mask_trans"
+          }
+        ],
+        "raw": "(self, s: torch.Tensor, z: torch.Tensor, single_mask: torch.Tensor, pair_mask: torch.Tensor, chunk_size: int | None = None, use_deepspeed_evo_attention: bool = False, use_cueq_triangle_kernels: bool = False, use_triton_triangle_kernels: bool = False, use_lma: bool = False, inplace_safe: bool = False, _mask_trans: bool = True) -> tuple[torch.Tensor, torch.Tensor]",
+        "return_annotation": "tuple[torch.Tensor, torch.Tensor]"
+      },
+      "init_signature": {
+        "has_var_keyword": true,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden_pair_bias"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_heads_pair_bias"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden_mul"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden_pair_att"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_heads_pair"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_blocks"
+          },
+          {
+            "annotation": "str",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "transition_type"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "transition_n"
+          },
+          {
+            "annotation": "float",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_dropout"
+          },
+          {
+            "annotation": "bool",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "fuse_projection_weights"
+          },
+          {
+            "annotation": "int | None",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          },
+          {
+            "annotation": "float",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inf"
+          },
+          {
+            "annotation": "ConfigDict",
+            "default": "lin_init.pairformer_init",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "linear_init_params"
+          },
+          {
+            "annotation": "bool | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_reentrant"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "clear_cache_between_blocks"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "tune_chunk_size"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "VAR_KEYWORD",
+            "name": "kwargs"
+          }
+        ],
+        "raw": "(self, c_s: int, c_z: int, c_hidden_pair_bias: int, no_heads_pair_bias: int, c_hidden_mul: int, c_hidden_pair_att: int, no_heads_pair: int, no_blocks: int, transition_type: str, transition_n: int, pair_dropout: float, fuse_projection_weights: bool, blocks_per_ckpt: int | None, inf: float, linear_init_params: ConfigDict = lin_init.pairformer_init, use_reentrant: bool | None = None, clear_cache_between_blocks: bool = False, tune_chunk_size: bool = False, **kwargs)",
+        "return_annotation": null
+      },
+      "module_path": "openfold3.core.model.latent.pairformer",
+      "notes": "Uses capital F PairFormerStack; use_cueq_triangle_kernels/use_triton_triangle_kernels True remain guarded.",
+      "plugin": "openfold3",
+      "qualname": "PairFormerStack",
+      "source_file": "openfold3/core/model/latent/pairformer.py"
+    },
+    {
+      "attributes": {
+        "blocks_per_ckpt": "blocks_per_ckpt",
+        "chunk_size_tuner": "None",
+        "clear_cache_between_blocks": "clear_cache_between_blocks",
+        "tune_chunk_size": "tune_chunk_size",
+        "use_reentrant": "use_reentrant"
+      },
+      "bases": [
+        "nn.Module",
+        "ABC"
+      ],
+      "child_modules": [
+        {
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        },
+        {
+          "name": "chunk_size_tuner",
+          "type": "ChunkSizeTuner"
+        }
+      ],
+      "class_name": "MSAStack",
+      "contract_key": "openfold3.MSAModuleStack.forward",
+      "disposition": "native_candidate",
+      "expected_op": "msa_module_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "m"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_mask"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "transition_ckpt_chunk_size"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_deepspeed_evo_attention"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_cueq_triangle_kernels"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_triton_triangle_kernels"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_lma"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "_mask_trans"
+          }
+        ],
+        "raw": "(self, m: torch.Tensor, z: torch.Tensor, msa_mask: torch.Tensor, pair_mask: torch.Tensor, chunk_size: int | None = None, transition_ckpt_chunk_size: int | None = None, use_deepspeed_evo_attention: bool = False, use_cueq_triangle_kernels: bool = False, use_triton_triangle_kernels: bool = False, use_lma: bool = False, inplace_safe: bool = False, _mask_trans: bool = True)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": true,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int | None",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          },
+          {
+            "annotation": "bool | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_reentrant"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "clear_cache_between_blocks"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "tune_chunk_size"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "VAR_KEYWORD",
+            "name": "kwargs"
+          }
+        ],
+        "raw": "(self, blocks_per_ckpt: int | None, use_reentrant: bool | None = None, clear_cache_between_blocks: bool = False, tune_chunk_size: bool = False, **kwargs)",
+        "return_annotation": null
+      },
+      "module_path": "openfold3.core.model.latent.base_stacks",
+      "notes": "Base class defining forward(..., transition_ckpt_chunk_size=None, _mask_trans=True) inherited by MSAModuleStack.",
+      "plugin": "openfold3",
+      "qualname": "MSAStack",
+      "source_file": "openfold3/core/model/latent/base_stacks.py"
+    },
+    {
+      "attributes": {
+        "forward_inherited_from": "MSAStack"
+      },
+      "bases": [
+        "MSAStack"
+      ],
+      "child_modules": [],
+      "class_name": "MSAModuleStack",
+      "contract_key": "openfold3.MSAModuleStack.forward",
+      "disposition": "native_candidate",
+      "expected_op": "msa_module_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "m"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_mask"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_mask"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "chunk_size"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "transition_ckpt_chunk_size"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_deepspeed_evo_attention"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_cueq_triangle_kernels"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_triton_triangle_kernels"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_lma"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "_mask_trans"
+          }
+        ],
+        "raw": "(self, m: torch.Tensor, z: torch.Tensor, msa_mask: torch.Tensor, pair_mask: torch.Tensor, chunk_size: int | None = None, transition_ckpt_chunk_size: int | None = None, use_deepspeed_evo_attention: bool = False, use_cueq_triangle_kernels: bool = False, use_triton_triangle_kernels: bool = False, use_lma: bool = False, inplace_safe: bool = False, _mask_trans: bool = True)",
+        "return_annotation": null
+      },
+      "init_signature": {
+        "has_var_keyword": true,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_m"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden_msa_att"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden_opm"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden_mul"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden_pair_att"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_heads_msa"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_heads_pair"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_blocks"
+          },
+          {
+            "annotation": "str",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "transition_type"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "transition_n"
+          },
+          {
+            "annotation": "float",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_dropout"
+          },
+          {
+            "annotation": "float",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_dropout"
+          },
+          {
+            "annotation": "bool",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "opm_first"
+          },
+          {
+            "annotation": "bool",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "fuse_projection_weights"
+          },
+          {
+            "annotation": "int | None",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          },
+          {
+            "annotation": "float",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inf"
+          },
+          {
+            "annotation": "float",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "eps"
+          },
+          {
+            "annotation": "ConfigDict",
+            "default": "lin_init.msa_module_init",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "linear_init_params"
+          },
+          {
+            "annotation": "bool | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_reentrant"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "clear_cache_between_blocks"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "tune_chunk_size"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "VAR_KEYWORD",
+            "name": "kwargs"
+          }
+        ],
+        "raw": "(self, c_m: int, c_z: int, c_hidden_msa_att: int, c_hidden_opm: int, c_hidden_mul: int, c_hidden_pair_att: int, no_heads_msa: int, no_heads_pair: int, no_blocks: int, transition_type: str, transition_n: int, msa_dropout: float, pair_dropout: float, opm_first: bool, fuse_projection_weights: bool, blocks_per_ckpt: int | None, inf: float, eps: float, linear_init_params: ConfigDict = lin_init.msa_module_init, use_reentrant: bool | None = None, clear_cache_between_blocks: bool = False, tune_chunk_size: bool = False, **kwargs)",
+        "return_annotation": null
+      },
+      "module_path": "openfold3.core.model.latent.msa_module",
+      "notes": "Inherits forward from base_stacks.MSAStack; transition_ckpt_chunk_size non-None declines.",
+      "plugin": "openfold3",
+      "qualname": "MSAModuleStack",
+      "source_file": "openfold3/core/model/latent/msa_module.py"
+    },
+    {
+      "attributes": {
+        "blocks_per_ckpt": "blocks_per_ckpt",
+        "inf": "inf",
+        "use_reentrant": "use_reentrant"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "[DiffusionTransformerBlock(c_a=c_a, c_s=c_s, c_z=c_z, c_hidden=c_hidden, no_heads=no_heads, n_transition=n_transition, n_query=n_query, n_key=n_key, inf=inf, linear_init_params=linear_init_params) for _ in range(no_blocks)]"
+          ],
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        },
+        {
+          "args": [
+            "c_z"
+          ],
+          "kwargs": {
+            "create_offset": "False"
+          },
+          "name": "layer_norm_z",
+          "type": "LayerNorm"
+        }
+      ],
+      "class_name": "DiffusionTransformer",
+      "contract_key": "DiffusionTransformer.forward",
+      "disposition": "native_candidate",
+      "expected_op": "diff_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "a"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_deepspeed_evo_attention"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_cueq_triangle_kernels"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_triton_triangle_kernels"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_lma"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_high_precision_attention"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "_mask_trans"
+          },
+          {
+            "annotation": "list[torch.Tensor] | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_bias_cache"
+          }
+        ],
+        "raw": "(self, a: torch.Tensor, s: torch.Tensor, z: torch.Tensor, mask: torch.Tensor | None = None, use_deepspeed_evo_attention: bool = False, use_cueq_triangle_kernels: bool = False, use_triton_triangle_kernels: bool = False, use_lma: bool = False, use_high_precision_attention: bool = False, _mask_trans: bool = True, pair_bias_cache: list[torch.Tensor] | None = None) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_a"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_s"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_heads"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "no_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_transition"
+          },
+          {
+            "annotation": "int | None",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_query"
+          },
+          {
+            "annotation": "int | None",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_key"
+          },
+          {
+            "annotation": "float",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inf"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "blocks_per_ckpt"
+          },
+          {
+            "annotation": "ConfigDict",
+            "default": "lin_init.diffusion_transformer_init",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "linear_init_params"
+          },
+          {
+            "annotation": "bool | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_reentrant"
+          }
+        ],
+        "raw": "(self, c_a: int, c_s: int, c_z: int, c_hidden: int, no_heads: int, no_blocks: int, n_transition: int, n_query: int | None, n_key: int | None, inf: float, blocks_per_ckpt: int | None = None, linear_init_params: ConfigDict = lin_init.diffusion_transformer_init, use_reentrant: bool | None = None)",
+        "return_annotation": null
+      },
+      "module_path": "openfold3.core.model.layers.diffusion_transformer",
+      "notes": "Declares _mask_trans=True, pair_bias_cache=None, use_cueq_triangle_kernels, use_triton_triangle_kernels, use_high_precision_attention.",
+      "plugin": "openfold3",
+      "qualname": "DiffusionTransformer",
+      "source_file": "openfold3/core/model/layers/diffusion_transformer.py"
+    },
+    {
+      "attributes": {},
+      "bases": [
+        "BaseTriangleMultiplicativeUpdate"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "self.c_z",
+            "self.c_hidden"
+          ],
+          "name": "linear_a_g",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_z",
+            "self.c_hidden"
+          ],
+          "name": "linear_a_p",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_z",
+            "self.c_hidden"
+          ],
+          "name": "linear_b_g",
+          "type": "Linear"
+        },
+        {
+          "args": [
+            "self.c_z",
+            "self.c_hidden"
+          ],
+          "name": "linear_b_p",
+          "type": "Linear"
+        }
+      ],
+      "class_name": "TriangleMultiplicativeUpdate",
+      "contract_key": "openfold3.TriangleMultiplicativeUpdate.forward",
+      "disposition": "structural_component",
+      "expected_op": "tri_mul_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "torch.Tensor | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "mask"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace_safe"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_cueq_triangle_kernels"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_triton_triangle_kernels"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "_add_with_inplace"
+          },
+          {
+            "annotation": "int | None",
+            "default": "256",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "_inplace_chunk_size"
+          }
+        ],
+        "raw": "(self, z: torch.Tensor, mask: torch.Tensor | None = None, inplace_safe: bool = False, use_cueq_triangle_kernels: bool = False, use_triton_triangle_kernels: bool = False, _add_with_inplace: bool = False, _inplace_chunk_size: int | None = 256) -> torch.Tensor",
+        "return_annotation": "torch.Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_z"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_hidden"
+          },
+          {
+            "annotation": null,
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "_outgoing"
+          },
+          {
+            "annotation": null,
+            "default": "lin_init.tri_mul_init",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "linear_init_params"
+          }
+        ],
+        "raw": "(self, c_z, c_hidden, _outgoing = True, linear_init_params = lin_init.tri_mul_init)",
+        "return_annotation": null
+      },
+      "module_path": "openfold3.core.model.layers.triangular_multiplicative_update",
+      "plugin": "openfold3",
+      "qualname": "TriangleMultiplicativeUpdate",
+      "source_file": "openfold3/core/model/layers/triangular_multiplicative_update.py"
+    }
+  ],
+  "commit": "914f5877",
+  "family": "openfold3",
+  "package": "openfold3",
+  "schema_version": 1,
+  "source_kind": "source_ast",
+  "trigger_modules": [
+    "openfold3.core.model.latent.pairformer",
+    "openfold3.core.model.latent.base_stacks",
+    "openfold3.core.model.latent.msa_module",
+    "openfold3.core.model.layers.diffusion_transformer",
+    "openfold3.core.model.layers.triangular_multiplicative_update"
+  ],
+  "upstream_repo": "aqlaboratory/openfold-3",
+  "version": "0.5.1"
+}

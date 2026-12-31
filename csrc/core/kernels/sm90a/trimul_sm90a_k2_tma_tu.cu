@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND Apache-2.0
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Standalone isolated device TU for W10C Hopper sm_90a TMA-3D WGMMA
 // TriMul K2 forward & Joint dA+dB 16-ch L2-reuse grouped B2 backward contractions.

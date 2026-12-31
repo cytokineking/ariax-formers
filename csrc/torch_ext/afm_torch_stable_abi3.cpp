@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Ariax Bio, LLC. All rights reserved. */
-/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 */
 /*
  * True PyTorch Stable ABI (torch/csrc/stable) + Python Limited API (ABI3) bridge.
  *

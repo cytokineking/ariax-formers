@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Tests for Track 1: Unified Multi-Backend Router & Zero-Patch UX."""
 from __future__ import annotations
 
@@ -328,12 +328,42 @@ def test_doctor_live_probe_handles_mocked_metal_and_tpu_devices(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(afm_backends.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(afm_backends, "_dist_version", lambda *names: "0.1.1" if "jax-metal" in names else None)
+    # Without PyTorch MPS, unavailable metaljax falls back to CPU and recommends [metal].
+    monkeypatch.setattr(afm_backends, "_safe_find_spec", lambda name: name == "jax")
     probe_mac = afm_backends.probe_accelerators()
     assert probe_mac["active_backend"] == "cpu"
     metal_row = next(r for r in probe_mac["accelerators"] if r["kind"] == "metal")
     assert metal_row["available"] is False
     assert "metaljax" in metal_row["details"]
     assert any('pip install "ariax-formers[metal]"' in rec for rec in probe_mac["recommendations"])
+
+    # With PyTorch MPS available (no JAX, no metaljax), Apple Silicon defaults ON to metal.
+    fake_mps_torch = types.ModuleType("torch")
+    fake_mps_torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: True))
+    monkeypatch.setitem(sys.modules, "torch", fake_mps_torch)
+    monkeypatch.setattr(afm_backends, "_safe_find_spec", lambda name: name in ("torch", "boltz"))
+    monkeypatch.delenv("AFM_MPS", raising=False)
+    monkeypatch.delenv("AFM_MPS_EXPERIMENTAL", raising=False)
+    probe_mps = afm_backends.probe_accelerators()
+    assert probe_mps["active_backend"] == "metal"
+    mps_row = next(r for r in probe_mps["accelerators"] if r["kind"] == "metal")
+    assert mps_row["available"] is True
+    assert mps_row["capabilities"]["mps_enabled"] is True
+    assert "PyTorch MPS ready" in mps_row["details"]
+    assert probe_mps["recommendations"] == []
+    tools_mps = {r["tool"]: r for r in afm_backends.discover_tools("metal", torch_mps_ready=True)}
+    assert tools_mps["boltz"]["accelerated"] is True
+    assert tools_mps["boltz"]["mode"] == "native Metal MPS"
+
+    # Opt-out via AFM_MPS=0 or AFM_BACKEND=cpu cleanly disables MPS in doctor.
+    monkeypatch.setenv("AFM_MPS", "0")
+    probe_mps_off = afm_backends.probe_accelerators()
+    assert probe_mps_off["active_backend"] == "cpu"
+    monkeypatch.delenv("AFM_MPS", raising=False)
+    monkeypatch.setenv("AFM_BACKEND", "cpu")
+    probe_cpu_pin = afm_backends.probe_accelerators()
+    assert probe_cpu_pin["active_backend"] == "cpu"
+    monkeypatch.delenv("AFM_BACKEND", raising=False)
 
 
 def test_ariax_accel_cli_env_propagation(capsys):
@@ -385,17 +415,19 @@ def test_activate_accelerated_context_and_banner_dedup(monkeypatch, capsys):
     afm_hook.remove_lazy_hooks()
 
     # Fake alphafold3 module to confirm patch + automatic unpatch on exit (even on exception).
-    class _FakePairformer:
-        def __call__(self, s, z):
-            return ("stock", s, z)
+    class _FakePairFormerIteration:
+        with_single = True
 
-    orig_call = _FakePairformer.__call__
-    mod_evo = types.ModuleType("alphafold3.model.network.evoformer")
-    mod_evo.PairformerStack = _FakePairformer
+        def __call__(self, act, pair_mask, single_act=None, seq_mask=None):
+            return ("stock", act, single_act)
+
+    orig_call = _FakePairFormerIteration.__call__
+    mod_modules = types.ModuleType("alphafold3.model.network.modules")
+    mod_modules.PairFormerIteration = _FakePairFormerIteration
     monkeypatch.setitem(sys.modules, "alphafold3", types.ModuleType("alphafold3"))
     monkeypatch.setitem(sys.modules, "alphafold3.model", types.ModuleType("alphafold3.model"))
     monkeypatch.setitem(sys.modules, "alphafold3.model.network", types.ModuleType("alphafold3.model.network"))
-    monkeypatch.setitem(sys.modules, "alphafold3.model.network.evoformer", mod_evo)
+    monkeypatch.setitem(sys.modules, "alphafold3.model.network.modules", mod_modules)
 
     af3_plugin.unpatch_alphafold3()
     try:
@@ -404,7 +436,7 @@ def test_activate_accelerated_context_and_banner_dedup(monkeypatch, capsys):
                 assert os.environ["AFM_BACKEND"] == "metal"
                 assert os.environ["AFM_PRECISION"] == "exact"
                 assert os.environ["AFM_VERBOSE"] == "1"
-                assert _FakePairformer.__call__ is not orig_call
+                assert _FakePairFormerIteration.__call__ is not orig_call
                 assert any(isinstance(f, afm_hook._AriaxAutoPatchFinder) for f in sys.meta_path)
                 raise RuntimeError("boom")
 
@@ -413,7 +445,7 @@ def test_activate_accelerated_context_and_banner_dedup(monkeypatch, capsys):
         assert "AFM_PRECISION" not in os.environ
         assert "AFM_VERBOSE" not in os.environ
         assert "AFM_AUTO_PATCH_STRICT" not in os.environ
-        assert _FakePairformer.__call__ is orig_call
+        assert _FakePairFormerIteration.__call__ is orig_call
         assert not any(isinstance(f, afm_hook._AriaxAutoPatchFinder) for f in sys.meta_path)
 
         # activate() is idempotent and respects AFM_DISABLE=1 (cleanly restored via monkeypatch).
@@ -448,7 +480,7 @@ def test_activate_accelerated_context_and_banner_dedup(monkeypatch, capsys):
 
     monkeypatch.setenv("AFM_DISABLE", "1")
     assert afm.activate(backend="cuda", targets={"alphafold3"}) == {}
-    assert _FakePairformer.__call__ is orig_call
+    assert _FakePairFormerIteration.__call__ is orig_call
     monkeypatch.delenv("AFM_DISABLE", raising=False)
 
     # Banner exact format & deduplication per (tool, backend).
@@ -557,7 +589,7 @@ def test_af2_router_coarse_vs_fine_backends_and_af3_alt_hooks(monkeypatch):
             }
 
         def get_af3_ops(self) -> dict[str, Any]:
-            return {"PairformerStack": lambda cname, inst, s, z: ("metal_af3", cname, s, z)}
+            return {"PairformerIteration": lambda cname, inst, s, z, **_kw: (("metal_af3_s", cname, s), ("metal_af3_z", z))}
 
     class _MockTpuBackend:
         name = "tpu"
@@ -606,7 +638,7 @@ def test_af2_router_coarse_vs_fine_backends_and_af3_alt_hooks(monkeypatch):
             }
 
         def get_af3_ops(self) -> dict[str, Any]:
-            return {"PairformerStack": lambda cname, inst, s, z: ("tpu_af3", cname, s, z)}
+            return {"PairformerIteration": lambda cname, inst, s, z, **_kw: (("tpu_af3_s", cname, s), ("tpu_af3_z", z))}
 
     def _sentinel_remat(fn):
         return fn
@@ -694,16 +726,18 @@ def test_af2_router_coarse_vs_fine_backends_and_af3_alt_hooks(monkeypatch):
     assert _FakeTM()("z") == ("stock_tm", "z")
 
     # 3. AlphaFold3 optional TPU/Metal hook consultation (falls back on CPU).
-    class _FakeAF3PF:
-        def __call__(self, s, z):
-            return ("stock_af3", s, z)
+    class _FakeAF3PFI:
+        with_single = True
 
-    mod_af3 = types.ModuleType("alphafold3.model.network.evoformer")
-    mod_af3.PairformerStack = _FakeAF3PF
+        def __call__(self, act, pair_mask, single_act=None, seq_mask=None):
+            return ("stock_af3", act, single_act)
+
+    mod_af3 = types.ModuleType("alphafold3.model.network.modules")
+    mod_af3.PairFormerIteration = _FakeAF3PFI
     monkeypatch.setitem(sys.modules, "alphafold3", types.ModuleType("alphafold3"))
     monkeypatch.setitem(sys.modules, "alphafold3.model", types.ModuleType("alphafold3.model"))
     monkeypatch.setitem(sys.modules, "alphafold3.model.network", types.ModuleType("alphafold3.model.network"))
-    monkeypatch.setitem(sys.modules, "alphafold3.model.network.evoformer", mod_af3)
+    monkeypatch.setitem(sys.modules, "alphafold3.model.network.modules", mod_af3)
 
     saved_explicit = af3_plugin._AF3_FFI_EXPLICIT
     saved_backend = af3_plugin._AF3_FFI_BACKEND
@@ -714,14 +748,14 @@ def test_af2_router_coarse_vs_fine_backends_and_af3_alt_hooks(monkeypatch):
         p = af3_plugin.patch_alphafold3()
         assert p.active is True
         monkeypatch.setenv("AFM_BACKEND", "tpu")
-        assert _FakeAF3PF()("s0", "z0") == ("tpu_af3", "PairformerStack", "s0", "z0")
+        assert _FakeAF3PFI()("z0", "pm0", "s0", "sm0") == (("tpu_af3_z", "z0"), ("tpu_af3_s", "PairformerIteration", "s0"))
         monkeypatch.setenv("AFM_BACKEND", "metal")
-        assert _FakeAF3PF()("s0", "z0") == ("metal_af3", "PairformerStack", "s0", "z0")
+        assert _FakeAF3PFI()("z0", "pm0", "s0", "sm0") == (("metal_af3_z", "z0"), ("metal_af3_s", "PairformerIteration", "s0"))
         # Unavailable pinned backend falls back cleanly to stock upstream.
         monkeypatch.setitem(sys.modules, "ariax_formers.tpu.backend", None)
         monkeypatch.setenv("AFM_BACKEND", "tpu")
         assert af2_common.default_af2_backend() is afm_backends.DISABLED_BACKEND
-        assert _FakeAF3PF()("s0", "z0") == ("stock_af3", "s0", "z0")
+        assert _FakeAF3PFI()("z0", "pm0", "s0", "sm0") == ("stock_af3", "z0", "s0")
     finally:
         af3_plugin.unpatch_alphafold3()
         af3_plugin._AF3_FFI_EXPLICIT = saved_explicit
@@ -748,7 +782,7 @@ def test_zero_bindcraft_imports_and_spdx_headers():
         "python/ariax_formers/_hook/sitecustomize.py",
     ):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "LicenseRef-AriaxBio-SAL-1.1" in text, f"Missing SPDX header in {rel}"
+        assert "LicenseRef-AriaxBio-SAL-1.2" in text, f"Missing SPDX header in {rel}"
 
 
 # ---------------------------------------------------------------------------
@@ -845,16 +879,18 @@ def test_audit_1_2_coarse_guards_with_minimal_non_cuda_adapters(monkeypatch):
 
 
 def test_audit_5_af3_never_registers_or_calls_cuda_ffi_when_non_cuda_pinned(monkeypatch):
-    class _FakePF:
-        def __call__(self, s, z):
-            return ("stock_af3", s, z)
+    class _FakePFI:
+        with_single = True
 
-    mod_evo = types.ModuleType("alphafold3.model.network.evoformer")
-    mod_evo.PairformerStack = _FakePF
+        def __call__(self, act, pair_mask, single_act=None, seq_mask=None):
+            return ("stock_af3", act, single_act)
+
+    mod_modules = types.ModuleType("alphafold3.model.network.modules")
+    mod_modules.PairFormerIteration = _FakePFI
     monkeypatch.setitem(sys.modules, "alphafold3", types.ModuleType("alphafold3"))
     monkeypatch.setitem(sys.modules, "alphafold3.model", types.ModuleType("alphafold3.model"))
     monkeypatch.setitem(sys.modules, "alphafold3.model.network", types.ModuleType("alphafold3.model.network"))
-    monkeypatch.setitem(sys.modules, "alphafold3.model.network.evoformer", mod_evo)
+    monkeypatch.setitem(sys.modules, "alphafold3.model.network.modules", mod_modules)
 
     cuda_calls: list[str] = []
     fake_pf_ops = types.ModuleType("ariax_formers.jax.pairformer_ops")
@@ -879,10 +915,10 @@ def test_audit_5_af3_never_registers_or_calls_cuda_ffi_when_non_cuda_pinned(monk
             af3_plugin._AF3_FFI_BACKEND = af3_plugin._lazy_af3_ffi_backend
             af3_plugin._AF3_FFI_REGISTERED = False
             assert af3_plugin.patch_alphafold3().active is True
-            assert _FakePF()("s", "z") == ("stock_af3", "s", "z")
+            assert _FakePFI()("z", "pm", "s", "sm") == ("stock_af3", "z", "s")
             # Even with an explicitly injected CUDA FFI backend, pinning non-CUDA blocks it.
             af3_plugin.set_af3_ffi_backend(lambda *a, **kw: cuda_calls.append("explicit_cuda") or ("bad",))
-            assert _FakePF()("s", "z") == ("stock_af3", "s", "z")
+            assert _FakePFI()("z", "pm", "s", "sm") == ("stock_af3", "z", "s")
             af3_plugin.unpatch_alphafold3()
         assert cuda_calls == []
 
@@ -898,7 +934,11 @@ def test_audit_5_af3_never_registers_or_calls_cuda_ffi_when_non_cuda_pinned(monk
                 return True
 
             def get_af3_ops(self) -> dict[str, Any]:
-                return {"dispatch": lambda cname, inst, s, z: None if s == "decline" else ("tpu_disp", cname, s, z)}
+                return {
+                    "dispatch": lambda cname, inst, s, z, **_kw: None
+                    if s == "decline"
+                    else (("tpu_disp_s", cname, s), ("tpu_disp_z", z))
+                }
 
         tpu_mod = types.ModuleType("ariax_formers.tpu.backend")
         tpu_mod.get_tpu_af2_backend = lambda: _DispatchTpu()
@@ -907,8 +947,8 @@ def test_audit_5_af3_never_registers_or_calls_cuda_ffi_when_non_cuda_pinned(monk
         af3_plugin._AF3_FFI_EXPLICIT = False
         af3_plugin._AF3_FFI_BACKEND = af3_plugin._lazy_af3_ffi_backend
         assert af3_plugin.patch_alphafold3().active is True
-        assert _FakePF()("s1", "z1") == ("tpu_disp", "PairformerStack", "s1", "z1")
-        assert _FakePF()("decline", "z1") == ("stock_af3", "decline", "z1")
+        assert _FakePFI()("z1", "pm", "s1", "sm") == (("tpu_disp_z", "z1"), ("tpu_disp_s", "PairformerIteration", "s1"))
+        assert _FakePFI()("z1", "pm", "decline", "sm") == ("stock_af3", "z1", "decline")
         assert cuda_calls == []
     finally:
         af3_plugin.unpatch_alphafold3()
@@ -958,6 +998,7 @@ def test_audit_6_pyproject_declares_metaljax_and_doctor_trusts_adapter(monkeypat
     monkeypatch.setitem(sys.modules, "ariax_formers.metal.backend", metal_mod)
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(afm_backends.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(afm_backends, "_safe_find_spec", lambda name: name == "jax")
 
     probe = afm_backends.probe_accelerators()
     metal_row = next(r for r in probe["accelerators"] if r["kind"] == "metal")
@@ -1349,16 +1390,18 @@ def test_reaudit_honest_af3_doctor_and_strict_cuda_gating(monkeypatch):
     fake_pf_ops.af3_ffi_backend = lambda *a, **kw: cuda_bridge_calls.append("ffi") or ("bad",)
     monkeypatch.setitem(sys.modules, "ariax_formers.jax.pairformer_ops", fake_pf_ops)
 
-    class _FakeAF3PF:
-        def __call__(self, s, z):
-            return ("stock_af3", s, z)
+    class _FakeAF3PFI:
+        with_single = True
 
-    mod_evo = types.ModuleType("alphafold3.model.network.evoformer")
-    mod_evo.PairformerStack = _FakeAF3PF
+        def __call__(self, act, pair_mask, single_act=None, seq_mask=None):
+            return ("stock_af3", act, single_act)
+
+    mod_modules = types.ModuleType("alphafold3.model.network.modules")
+    mod_modules.PairFormerIteration = _FakeAF3PFI
     monkeypatch.setitem(sys.modules, "alphafold3", types.ModuleType("alphafold3"))
     monkeypatch.setitem(sys.modules, "alphafold3.model", types.ModuleType("alphafold3.model"))
     monkeypatch.setitem(sys.modules, "alphafold3.model.network", types.ModuleType("alphafold3.model.network"))
-    monkeypatch.setitem(sys.modules, "alphafold3.model.network.evoformer", mod_evo)
+    monkeypatch.setitem(sys.modules, "alphafold3.model.network.modules", mod_modules)
 
     saved_explicit = af3_plugin._AF3_FFI_EXPLICIT
     saved_backend = af3_plugin._AF3_FFI_BACKEND
@@ -1373,7 +1416,7 @@ def test_reaudit_honest_af3_doctor_and_strict_cuda_gating(monkeypatch):
             af3_plugin._AF3_FFI_BACKEND = af3_plugin._lazy_af3_ffi_backend
             af3_plugin._AF3_FFI_REGISTERED = False
             assert af3_plugin.patch_alphafold3().active is True
-            assert _FakeAF3PF()("s", "z") == ("stock_af3", "s", "z")
+            assert _FakeAF3PFI()("z", "pm", "s", "sm") == ("stock_af3", "z", "s")
             af3_plugin.unpatch_alphafold3()
         assert cuda_bridge_calls == []
     finally:
@@ -1535,25 +1578,32 @@ def test_reaudit_direct_patch_eligibility_and_boltz2_big_precision(monkeypatch):
     from ariax_formers import plugins as afm_plugins
     from ariax_formers.plugins import boltz2 as boltz2_plugin
 
-    cuda_only = (
+    mps_capable = (
         "boltz2",
         "boltzgen",
         "protenix",
         "openfold3",
         "esmfold2",
         "hf_esmfold",
+        "mpnn",
+        "sparse_models",
     )
-    for backend in ("metal", "tpu"):
-        monkeypatch.setenv("AFM_BACKEND", backend)
-        monkeypatch.setenv("AFM_PRECISION", "exact")
-        expected_reason = f"cuda_only_plugin_on_{backend}"
+    cuda_only: tuple[str, ...] = ()
+    monkeypatch.setenv("AFM_PRECISION", "exact")
+    monkeypatch.setenv("AFM_BACKEND", "metal")
+    for name in mps_capable:
+        assert afm_plugins.check_plugin_backend_eligibility(name, strict=True) is None
 
-        assert boltz2_plugin.patch_boltz2().active is False
-        assert boltz2_plugin.patch_boltz2().reason == expected_reason
-        assert afm.patch_boltz2().reason == expected_reason
-        assert afm_plugins.patch_target("boltz2").reason == expected_reason
-        assert afm_plugins.patch_all(set(cuda_only))["boltz2"].reason == expected_reason
-        for name in cuda_only:
+    for backend, blocked in (("metal", cuda_only), ("tpu", mps_capable)):
+        monkeypatch.setenv("AFM_BACKEND", backend)
+        expected_reason = f"cuda_only_plugin_on_{backend}"
+        if backend == "tpu":
+            assert boltz2_plugin.patch_boltz2().reason == expected_reason
+            assert afm.patch_boltz2().reason == expected_reason
+        results = afm_plugins.patch_all(set(blocked))
+        for name in blocked:
+            assert results[name].reason == expected_reason
+            assert afm_plugins.patch_target(name).reason == expected_reason
             res = afm_plugins.get_plugin(name).patch()
             assert res.active is False and res.reason == expected_reason, (backend, name, res)
             with pytest.raises(RuntimeError, match=expected_reason):
@@ -1569,7 +1619,6 @@ def test_reaudit_direct_patch_eligibility_and_boltz2_big_precision(monkeypatch):
             return True
 
     monkeypatch.setattr(afm_backends, "_CUDA_BACKEND_FACTORY", lambda: _AvailCuda())
-    monkeypatch.setenv("AFM_BACKEND", "cuda")
 
     fake_pf_mod = types.ModuleType("boltz.model.layers.pairformer")
 
@@ -1585,6 +1634,13 @@ def test_reaudit_direct_patch_eligibility_and_boltz2_big_precision(monkeypatch):
 
     boltz2_plugin.unpatch_boltz2()
     try:
+        monkeypatch.setenv("AFM_BACKEND", "metal")
+        assert boltz2_plugin.patch_boltz2(strict=True).active
+        assert afm.patch_boltz2(strict=True).active
+        assert afm_plugins.patch_all({"boltz2"})["boltz2"].active
+        boltz2_plugin.unpatch_boltz2()
+
+        monkeypatch.setenv("AFM_BACKEND", "cuda")
         monkeypatch.setenv("AFM_PRECISION", "big")
         r_big = afm.activate(backend="cuda", precision="big", targets={"boltz2"})
         assert r_big["boltz2"].active is True

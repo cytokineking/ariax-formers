@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Regression tests for Wave 2-4 audit fixes P1-16, P1-17, and P1-18
 (AlphaFold 3 JAX / XLA FFI bindings, native sizing & packing, masks, and ref math).
 """

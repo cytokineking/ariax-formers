@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """GAP-1 regression tests: lane-exact mma.sync.m16n8k16 CPU simulation of
 Tensor-Core deterministic TriAttn backward kernels + static/ABI/routing checks.
 """
@@ -23,12 +23,11 @@ BWD_TU = REPO_ROOT / "csrc/core/kernels/common/pairformer_bwd_tu.cu"
 ENG_CPP = REPO_ROOT / "csrc/core/engine/pairformer_engine.cpp"
 
 
+from _cuda_mock_helpers import find_cxx
+
+
 def _find_cxx() -> str:
-    for cand in ("/usr/bin/clang++", "/opt/homebrew/bin/g++-16", "clang++", "g++"):
-        path = shutil.which(cand) if not pathlib.Path(cand).is_absolute() else (cand if pathlib.Path(cand).exists() else None)
-        if path:
-            return path
-    pytest.skip("No C++17 compiler found")
+    return find_cxx()
 
 
 def _extract_block(src: str, anchor: str) -> str:
@@ -73,9 +72,10 @@ def _build_sim_lib(tmp_path: pathlib.Path) -> pathlib.Path:
         _extract_block(tu_src, "__global__ void __launch_bounds__(256) mask_zero_pair_bf16_kernel("),
         _extract_block(tu_src, "__global__ void __launch_bounds__(256) mask_invalid_lse_kernel("),
         _extract_block(tu_src, "__global__ void __launch_bounds__(128) attn_gate_bwd_delta_dense_kernel("),
-        _extract_block(tu_src, "void __launch_bounds__(128, 4) triattn_o_lse_tc_kernel("),
+        _extract_block(tu_src, "void __launch_bounds__(128, D_VAL == 64 ? 2 : 4) triattn_o_lse_tc_kernel("),
         _extract_block(tu_src, "void __launch_bounds__(128, 3) triattn_bwd_dq_db_tc_kernel("),
         _extract_block(tu_src, "__global__ void __launch_bounds__(256) triattn_bwd_reduce_db_det_kernel("),
+        _extract_block(tu_src, "__device__ __forceinline__ int ta_swz_b_dkv_p("),
         _extract_block(tu_src, "void __launch_bounds__(128, 3) triattn_bwd_dkv_tc_kernel("),
         _extract_block(tu_src, "__global__ void __launch_bounds__(256) transpose_llh_to_hll_kernel("),
     ]
@@ -520,7 +520,11 @@ def _build_sim_lib(tmp_path: pathlib.Path) -> pathlib.Path:
                       dq_f32, dq_p, db_partial, L, H, o_chunk, scale, scale_log2);
                 });
                 launch_cta_grid(rgrid, dim3(32, 8), [&]() {
-                  triattn_bwd_reduce_db_det_kernel(db_partial, db_p, L, H, n_split_eff);
+                  if (H <= 8u) {
+                    triattn_bwd_reduce_db_det_kernel<9>(db_partial, db_p, L, H, n_split_eff);
+                  } else {
+                    triattn_bwd_reduce_db_det_kernel<17>(db_partial, db_p, L, H, n_split_eff);
+                  }
                 });
                 launch_cta_grid(agrid, dim3(128), [&]() {
                   triattn_bwd_dkv_tc_kernel<DV, TR>(
@@ -606,7 +610,11 @@ def _build_sim_lib(tmp_path: pathlib.Path) -> pathlib.Path:
                       o_f32, dq_p, db_partial, L, H, o_chunk, scale, scale_log2);
                 });
                 launch_cta_grid(rgrid, dim3(32, 8), [&]() {
-                  triattn_bwd_reduce_db_det_kernel(db_partial, db_p, L, H, n_split_eff);
+                  if (H <= 8u) {
+                    triattn_bwd_reduce_db_det_kernel<9>(db_partial, db_p, L, H, n_split_eff);
+                  } else {
+                    triattn_bwd_reduce_db_det_kernel<17>(db_partial, db_p, L, H, n_split_eff);
+                  }
                 });
                 launch_cta_grid(agrid, dim3(128), [&]() {
                   triattn_bwd_dkv_tc_kernel<DV, TR>(
@@ -724,7 +732,11 @@ def _build_sim_lib(tmp_path: pathlib.Path) -> pathlib.Path:
                       dq_f32, dq_p, db_partial, L, H, o_chunk, scale, scale_log2);
                 });
                 launch_cta_grid(rgrid, dim3(32, 8), [&]() {
-                  triattn_bwd_reduce_db_det_kernel(db_partial, db_p, L, H, n_split_eff);
+                  if (H <= 8u) {
+                    triattn_bwd_reduce_db_det_kernel<9>(db_partial, db_p, L, H, n_split_eff);
+                  } else {
+                    triattn_bwd_reduce_db_det_kernel<17>(db_partial, db_p, L, H, n_split_eff);
+                  }
                 });
                 launch_cta_grid(agrid, dim3(128), [&]() {
                   triattn_bwd_dkv_tc_kernel<DV, TR>(

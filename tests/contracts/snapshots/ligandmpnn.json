@@ -161,6 +161,30 @@
       "disposition": "native_candidate",
       "expected_op": "mpnn_sample_fwd",
       "extra_methods": {
+        "encode": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "feature_dict"
+            }
+          ],
+          "raw": "(self, feature_dict)",
+          "return_annotation": null
+        },
         "sample": {
           "has_var_keyword": false,
           "has_var_positional": false,
@@ -183,6 +207,38 @@
             }
           ],
           "raw": "(self, feature_dict)",
+          "return_annotation": null
+        },
+        "score": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "feature_dict"
+            },
+            {
+              "annotation": "bool",
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "use_sequence"
+            }
+          ],
+          "raw": "(self, feature_dict, use_sequence: bool)",
           "return_annotation": null
         }
       },
@@ -430,6 +486,48 @@
       "contract_key": "sparse_models.ligandmpnn_features",
       "disposition": "native_candidate",
       "expected_op": "edge_knn_build",
+      "extra_methods": {
+        "_dist": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "X"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "mask"
+            },
+            {
+              "annotation": null,
+              "default": "1e-06",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "eps"
+            }
+          ],
+          "raw": "(self, X, mask, eps = 1e-06)",
+          "return_annotation": null
+        }
+      },
       "forward_signature": {
         "has_var_keyword": false,
         "has_var_positional": false,
@@ -998,7 +1096,7 @@
       "source_file": "model_utils.py"
     }
   ],
-  "commit": "663d5d9",
+  "commit": "26ec57ac",
   "family": "ligandmpnn",
   "package": "ligandmpnn",
   "schema_version": 1,
@@ -1007,6 +1105,6 @@
     "LigandMPNN.model_utils",
     "protein_mpnn_utils"
   ],
-  "upstream_repo": "LigandMPNN",
+  "upstream_repo": "dauparas/LigandMPNN",
   "version": "0.0.0"
 }

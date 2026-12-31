@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave 8.5 CPU regression tests: non-separable 2D mask fail-open & OpenFold3 probe/diag."""
 from __future__ import annotations
 
@@ -230,8 +230,6 @@ def _make_mock_boltz2_pf_small(c_z: int = 128, c_s: int = 384, h_tri: int = 4, d
 
 def test_w85_non_separable_mask_fail_open_convert_fwd_and_bwd(monkeypatch: pytest.MonkeyPatch):
     boltz2_plugin.clear_mask_provenance_cache()
-    with torch_convert._GLOBAL_VERIFIED_LOCK:
-        torch_convert._GLOBAL_VERIFIED_KEYS.clear()
     torch.manual_seed(7)
     mod = _make_mock_boltz2_pf_small()
     s = torch.randn((1, 8, 384))

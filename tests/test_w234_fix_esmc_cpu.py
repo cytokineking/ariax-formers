@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Regression tests for Wave 2-4 audit fixes (ESMC & esmfold2-pipeline):
   - P0-02: exact 4-lane active mask in ESMC FlashAttention warp shuffles
   - P1-02: post-broadcast __syncthreads() in block_sum2_256 / block_sum4_256
@@ -64,102 +64,6 @@ def _make_esmc_weights(
             )
         )
     return out
-
-
-class _MockHfEsmcBlock(nn.Module):
-    def __init__(self, d: int = 64, ff: int = 128, n_layers: int = 2) -> None:
-        super().__init__()
-        self.residue_scaling_factor = math.sqrt(n_layers / 36.0)
-        self.attn = nn.Module()
-        self.attn.layernorm_qkv = nn.LayerNorm(d)
-        self.attn.qkv_proj = nn.Linear(d, 3 * d, bias=False)
-        self.attn.q_ln = nn.LayerNorm(d, bias=False)
-        self.attn.k_ln = nn.LayerNorm(d, bias=False)
-        self.attn.out_proj = nn.Linear(d, d, bias=False)
-        self.ffn = nn.Module()
-        self.ffn.layer_norm_weight = nn.Parameter(torch.ones(d))
-        self.ffn.layer_norm_bias = nn.Parameter(torch.zeros(d))
-        self.ffn.fc1_weight = nn.Parameter(torch.randn(2 * ff, d) * 0.05)
-        self.ffn.fc2_weight = nn.Parameter(torch.randn(d, ff) * 0.05)
-        self.geom_attn = None
-
-
-class _MockHfEsmcStack(nn.Module):
-    def __init__(
-        self,
-        n_layers: int = 2,
-        d: int = 64,
-        ff: int = 128,
-        return_style: str = "pair",
-    ) -> None:
-        super().__init__()
-        self.blocks = nn.ModuleList([_MockHfEsmcBlock(d, ff, n_layers) for _ in range(n_layers)])
-        self.norm = nn.LayerNorm(d, bias=False)
-        self._afm_return_style = return_style
-        self.fallback_calls = 0
-
-    def forward(self, x: torch.Tensor, sequence_id: torch.Tensor | None = None, **kwargs):
-        self.fallback_calls += 1
-        h = self.norm(x)
-        if self._afm_return_style == "triple":
-            return h, x, [x] * len(self.blocks)
-        if self._afm_return_style == "pair":
-            return h, [x] * (len(self.blocks) + 1)
-        return h
-
-
-class _MockTriMul(nn.Module):
-    def __init__(self, c_z: int = 256, c_mid: int = 128) -> None:
-        super().__init__()
-        self.norm_in = nn.LayerNorm(c_z)
-        self.norm_out = nn.LayerNorm(c_mid)
-        self.proj_a_in = nn.Linear(c_z, c_mid, bias=False)
-        self.proj_a_gate = nn.Linear(c_z, c_mid, bias=False)
-        self.proj_b_in = nn.Linear(c_z, c_mid, bias=False)
-        self.proj_b_gate = nn.Linear(c_z, c_mid, bias=False)
-        self.proj_out = nn.Linear(c_mid, c_z, bias=False)
-        self.proj_out_gate = nn.Linear(c_z, c_z, bias=False)
-
-
-class _MockSwiGLUTrans(nn.Module):
-    def __init__(self, c: int = 256, tf: int = 4) -> None:
-        super().__init__()
-        self.norm = nn.LayerNorm(c)
-        self.fc1 = nn.Linear(c, c * tf, bias=False)
-        self.fc2 = nn.Linear(c, c * tf, bias=False)
-        self.fc3 = nn.Linear(c * tf, c, bias=False)
-
-
-class _MockFoldingTrunk(nn.Module):
-    def __init__(self, n_blocks: int = 1, c_z: int = 256) -> None:
-        super().__init__()
-        blk = nn.Module()
-        blk.tri_mul_out = _MockTriMul(c_z, 128)
-        blk.tri_mul_in = _MockTriMul(c_z, 128)
-        blk.transition_z = _MockSwiGLUTrans(c_z, 4)
-        self.layers = nn.ModuleList([blk for _ in range(n_blocks)])
-        self.orig_called = 0
-
-    def forward(self, z: torch.Tensor, pair_mask: torch.Tensor | None = None) -> torch.Tensor:
-        self.orig_called += 1
-        return z * 2.0
-
-
-def _install_mock_module(
-    monkeypatch: pytest.MonkeyPatch, name: str, attrs: dict[str, object]
-) -> types.ModuleType:
-    parts = name.split(".")
-    for i in range(1, len(parts)):
-        parent = ".".join(parts[:i])
-        if parent not in sys.modules:
-            pkg = types.ModuleType(parent)
-            pkg.__path__ = []  # type: ignore[attr-defined]
-            monkeypatch.setitem(sys.modules, parent, pkg)
-    mod = types.ModuleType(name)
-    for k, v in attrs.items():
-        setattr(mod, k, v)
-    monkeypatch.setitem(sys.modules, name, mod)
-    return mod
 
 
 # ---------------------------------------------------------------------------

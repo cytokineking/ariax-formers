@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Lightweight Layer-2 zero-patch plugin for **OpenDDE**.
 
 Hooks OpenDDE's ``PairformerStack``, ``MSAModule``, ``TemplateEmbedder``,
@@ -56,6 +56,8 @@ _CONVERTED_INSTANCES: weakref.WeakSet[Any] = weakref.WeakSet()
 _DIFF_PATCHED_INSTANCES: weakref.WeakSet[Any] = weakref.WeakSet()
 _ORIGINAL_INST_FORWARDS: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 _DIFF_GRAPH_RUNNERS: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+_KABSCH_ALIAS_MODULES: tuple[str, ...] = ("opendde.runner.finetune", "runner.finetune")
+_KABSCH_WRAPPED_PAIRS: list[tuple[Any, Any]] = []
 
 
 def _opendde_diff_graph_enabled() -> bool:
@@ -402,6 +404,7 @@ class OpenDDEPlugin(UpstreamPlugin):
         "opendde.model.modules.diffusion",
         "opendde.model.opendde",
         "opendde.model.utils",
+        "opendde.metrics.rmsd",
     )
 
     def patch(self, *, strict: bool = False) -> PatchResult:
@@ -412,6 +415,7 @@ class OpenDDEPlugin(UpstreamPlugin):
             return inelig
 
         patched: list[str] = []
+        new_kabsch_pairs: list[tuple[Any, Any]] = []
         seen_classes: set[int] = set()
         found_any = False
 
@@ -539,19 +543,37 @@ class OpenDDEPlugin(UpstreamPlugin):
             try:
                 from ariax_formers.plugins import boltz2 as _b2
 
+                pre_rmsd_mod = sys.modules.get("opendde.metrics.rmsd")
+                pre_rmsd_wra = (
+                    getattr(pre_rmsd_mod, "weighted_rigid_align", None)
+                    if pre_rmsd_mod is not None
+                    else None
+                )
                 kabsch_added = _b2._patch_weighted_rigid_align_symbols(
                     self.name,
-                    (
-                        ("opendde.model.utils", "weighted_rigid_align"),
-                        ("opendde.model.modules.diffusion", "weighted_rigid_align"),
-                    ),
+                    (("opendde.metrics.rmsd", "weighted_rigid_align"),),
                     self._patched_symbols,
                 )
+                rmsd_mod = sys.modules.get("opendde.metrics.rmsd")
+                rmsd_wra = getattr(rmsd_mod, "weighted_rigid_align", None) if rmsd_mod is not None else None
+                if (
+                    "opendde.metrics.rmsd.weighted_rigid_align" in kabsch_added
+                    and callable(rmsd_wra)
+                ):
+                    orig_rmsd_wra = (
+                        pre_rmsd_wra if callable(pre_rmsd_wra) else getattr(rmsd_wra, "__wrapped__", None)
+                    )
+                    if callable(orig_rmsd_wra) and orig_rmsd_wra is not rmsd_wra:
+                        new_kabsch_pairs.append((orig_rmsd_wra, rmsd_wra))
                 if kabsch_added:
                     found_any = True
                     patched.extend(kabsch_added)
             except Exception:
                 pass
+
+        if new_kabsch_pairs:
+            with _STATE_LOCK:
+                _KABSCH_WRAPPED_PAIRS.extend(new_kabsch_pairs)
 
         if patched:
             self._patched_symbols.extend(s for s in patched if s not in self._patched_symbols)
@@ -605,6 +627,18 @@ class OpenDDEPlugin(UpstreamPlugin):
             except Exception:
                 pass
         PATCH_MANAGER.unpatch_plugin(self.name)
+        with _STATE_LOCK:
+            kabsch_pairs = list(_KABSCH_WRAPPED_PAIRS)
+            _KABSCH_WRAPPED_PAIRS.clear()
+        for alias_mod_name in _KABSCH_ALIAS_MODULES:
+            alias_mod = sys.modules.get(alias_mod_name)
+            if alias_mod is None:
+                continue
+            cur_wra = getattr(alias_mod, "weighted_rigid_align", None)
+            for orig_fn, wrapper_fn in reversed(kabsch_pairs):
+                if cur_wra is wrapper_fn:
+                    setattr(alias_mod, "weighted_rigid_align", orig_fn)
+                    break
         self._patched_symbols.clear()
         self._active = False
         return PatchResult(self.name, active=False, reason="unpatched")

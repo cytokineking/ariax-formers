@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave 12 Polish Track P1 CPU verification suite (core CUDA / C++ bridge / ops.py)."""
 from __future__ import annotations
 
@@ -56,10 +56,6 @@ def _cxx() -> str:
     if not cxx:
         pytest.skip("C++ compiler unavailable")
     return cxx
-
-
-def _align256(n: int) -> int:
-    return (n + 255) & ~255
 
 
 def _write_cuda_stub_header(inc_dir: Path) -> None:

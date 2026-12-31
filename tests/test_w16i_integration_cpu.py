@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification tests for Track W16-I central ABI, build, bridge, and router integration."""
 from __future__ import annotations
 
@@ -150,6 +150,7 @@ def test_env_getters_and_exact_defaults(monkeypatch: pytest.MonkeyPatch) -> None
         "AFM_TPU_MSA_FWD",
         "AFM_TPU_TRIMUL_S2_MXU256",
         "AFM_TPU_TORCH_XLA",
+        "AFM_MPS",
         "AFM_MPS_EXPERIMENTAL",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -167,7 +168,13 @@ def test_env_getters_and_exact_defaults(monkeypatch: pytest.MonkeyPatch) -> None
     assert afm_env.tpu_msa_fwd_mode() == "auto"
     assert afm_env.tpu_trimul_s2_mxu256_mode() == "auto"
     assert afm_env.tpu_torch_xla_enabled() is True
-    assert afm_env.mps_experimental_enabled() is False
+    assert afm_env.mps_enabled() is True
+    assert afm_env.mps_experimental_enabled() is True
+    for opt_out in ("AFM_MPS", "AFM_MPS_EXPERIMENTAL"):
+        monkeypatch.setenv(opt_out, "0")
+        assert afm_env.mps_enabled() is False
+        assert afm_env.mps_experimental_enabled() is False
+        monkeypatch.delenv(opt_out)
 
     monkeypatch.setenv("AFM_WIDE_BWD_TC", "off")
     monkeypatch.setenv("AFM_PF_SEGMENT_BLOCKS", "4")
@@ -301,7 +308,8 @@ def test_convert_wide_h16_and_xla_mps_routing(monkeypatch: pytest.MonkeyPatch) -
     from ariax_formers.metal import _mps_dispatch
 
     seen_flags: list[tuple[bool, bool]] = []
-    monkeypatch.delenv("AFM_BACKEND", raising=False)
+    for var in ("AFM_BACKEND", "AFM_DISABLE", "AFM_MPS", "AFM_MPS_EXPERIMENTAL"):
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(
         _mps_dispatch,
         "is_mps_native_available",
@@ -319,7 +327,15 @@ def test_convert_wide_h16_and_xla_mps_routing(monkeypatch: pytest.MonkeyPatch) -
         primary_t=_FakeTensor("mps"), grad_on=False,
     )
     assert ok is False and rsn == "mps_memory_limit_exceeded"
+    assert seen_flags[-1] == (True, True)
+
+    monkeypatch.setenv("AFM_MPS", "0")
+    afm_convert._try_non_cuda_device_dispatch(
+        fake_state, "pairformer", fake_mod, {"z": "z"},
+        primary_t=_FakeTensor("mps"), grad_on=False,
+    )
     assert seen_flags[-1] == (False, True)
+    monkeypatch.delenv("AFM_MPS")
 
     monkeypatch.setenv("AFM_BACKEND", "metal")
     monkeypatch.setattr(_mps_dispatch, "check_memory_fit", lambda _n: {"fits": True})

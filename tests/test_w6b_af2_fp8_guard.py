@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU/contract tests for W6B-Worker-3: AFM_FP8 BWD guard, weight packing & FP32 oracle."""
 
 from __future__ import annotations

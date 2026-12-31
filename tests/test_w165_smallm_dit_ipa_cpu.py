@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU structural, policy, SMEM, host-stub, and numerical contract tests for Track W165-C:
   1. Small-M (B=1, L=128..384) TokenDiT & SingleAPB cuBLASLt tile/split-K caching,
      small-Q FlashAttention (BQ=16/32), and small-M AdaLN/residual SM saturation.

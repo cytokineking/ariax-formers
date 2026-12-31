@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification suite for Track W165-B:
   1. Boltz-2 Issue 2a: AtomDiffusion.preconditioned_network_forward capture in
      DiffusionGraphRunner (scalar sigma promotion, semi-static conditional copy-in

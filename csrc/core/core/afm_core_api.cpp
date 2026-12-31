@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Framework-agnostic C-ABI implementation for libariax_formers_core_*.so.
 // Houses ALL non-FFI core orchestration extracted from trunk_ffi_upstream.cpp.ref:
@@ -1101,11 +1101,10 @@ AFM_EXPORT Tc2Status afm_core_warmup_dev(int dev) {
   if (dev != orig_dev && cudaSetDevice(dev) != cudaSuccess) return TC2_ERR_CUDA;
   Tc2Status st = TC2_OK;
 #if TC2_ARCH_ID == 90 || TC2_ARCH_ID == 100
-  st = tc2::trunk::tc2_sm90a_warmup_all();
+  st = tc2::trunk::tc2_sm90a_warmup_all(dev);
   if (st == TC2_OK) st = tc2::trunk::tc2_w5_warmup_arch_device(dev, nullptr);
 #else
-  st = tc2::trunk::tc2_sm120a_trimul_warmup();
-  if (st == TC2_OK) st = tc2::trunk::tc2_sm120a_triattn_warmup();
+  st = tc2::trunk::tc2_sm120a_triattn_warmup(dev);
   if (st == TC2_OK) st = tc2::trunk::tc2_w5_warmup_arch_device(dev, nullptr);
 #endif
   if (st == TC2_OK && tc2::trunk::fp8_env_enabled()) {
@@ -1129,10 +1128,11 @@ AFM_EXPORT Tc2Status afm_core_warmup_blas(
     if (fp8_st != TC2_OK) return fp8_st;
   }
 #if !(TC2_ARCH_ID == 90 || TC2_ARCH_ID == 100)
-  return tc2::trunk::tc2_sm120a_trimul_warmup_blas(cublas_ws, cublas_ws_bytes, stream);
+  if (!stream) return TC2_ERR_INVALID_ARG;
+  return tc2::trunk::tc2_w5_warmup_blas_device(cublas_ws, cublas_ws_bytes, stream);
 #else
   (void)stream;
-  return TC2_OK;
+  return tc2_trunk_msa_opm_warmup(tc2::trunk::current_device_ordinal());
 #endif
 #else
   (void)stream;

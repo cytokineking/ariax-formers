@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU regression tests for real-world E2E folding plugin & convert fixes:
   1. P0-BOLTZ2-MSA: real boltz==2.2.1 MSAModule PWA ``proj_m`` + nested ``pairformer_layer`` + dict feats.
   2. P0-BOLTZ2-ACC: real boltz==2.2.1 PairformerModule FP32 ``s`` return dtype + ``AFM_BOLTZ2_FP32_SEQ=1``.

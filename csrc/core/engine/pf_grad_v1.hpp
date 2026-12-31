@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Internal engine declarations for the additive frozen-weight all-atom backward
 // ABI (afm_pf_grad_v1). Zero XLA, JAX, PyTorch, or pybind11 headers permitted.

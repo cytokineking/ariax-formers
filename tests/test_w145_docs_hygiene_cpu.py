@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Documentation hygiene, accuracy, visual asset, and hardware-matrix consistency checks."""
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ DOCS_DIR = REPO_ROOT / "docs"
 EXPECTED_DOC_NAMES = frozenset(
     {
         "ADVANCED_USAGE.md",
+        "AI_POLICY_RATIONALE.md",
         "ARCHITECTURE.md",
         "BENCHMARKS_AND_FIDELITY.md",
         "CASE_STUDY_PROTEIN-HUNTER.md",
@@ -134,7 +135,7 @@ def test_readme_is_crisp_visual_and_leads_with_activate_quickstart() -> None:
     i_deact = qs_block.index("ariax-formers deactivate")
     assert i_pip < i_act < i_dis < i_deact
 
-    # Low-level/advanced details stay out of README.md and live in dedicated docs.
+    # Low-level/advanced details and disruptive disclaimers stay out of README.md.
     for keep_out in (
         "LOCAL:0",
         "static stack frame",
@@ -142,6 +143,8 @@ def test_readme_is_crisp_visual_and_leads_with_activate_quickstart() -> None:
         "ariax-formers serve",
         "ariax-formers prebuild",
         "libariax_formers_core_sm",
+        "AFM_MPS_EXPERIMENTAL",
+        "Capability scope",
     ):
         assert keep_out not in readme, f"keep low-level detail {keep_out!r} out of README.md"
 
@@ -266,6 +269,7 @@ def test_detailed_metrics_present_in_benchmarks_and_advanced_docs() -> None:
         "ariax-formers prebuild",
         "ariax-formers cache",
         "ariax-accel",
+        "AFM_MPS",
         "AFM_MPS_EXPERIMENTAL",
     ):
         assert token in adv, f"ADVANCED_USAGE.md missing {token!r}"
@@ -514,7 +518,7 @@ def test_kernel_api_reference_symbols_exist_and_importable() -> None:
             "pack_mpnn_weights", "build_tied_csr", "mpnn_sample_fwd",
         ),
         "ariax_formers.metal": (
-            "mps_experimental_enabled", "is_mps_native_available", "check_memory_fit",
+            "mps_enabled", "mps_experimental_enabled", "is_mps_native_available", "check_memory_fit",
             "get_metal_af2_backend", "metal_ops",
             "metal_tri_mul_forward", "metal_attention_forward", "metal_transition_forward",
             "metal_flash_ipa", "metal_evo_trunk_grad", "metal_template_pair_stack",

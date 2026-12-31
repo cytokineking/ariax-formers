@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 AND MIT
 //
 // Wave 5-BW-TA: Exact 16-bit BF16 Blackwell sm_120a TriAttn v6 translation unit.
 //

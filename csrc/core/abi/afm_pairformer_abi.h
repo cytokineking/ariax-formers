@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Ariax Bio, LLC. All rights reserved. */
-/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 */
 /*
  * Framework-agnostic C-ABI v2 for Pairformer, FoldingTrunk, MSAModule,
  * TemplateV2, and DiffusionTransformer trunks (ZERO XLA / JAX / Torch headers).

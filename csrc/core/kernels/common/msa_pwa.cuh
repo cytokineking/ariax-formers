@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Standalone AF3 Alg. 9 OuterProductMean (explicit bias-after-mean W(P/n)+b
 // vs (WP+b)/n, optional seq_weights_f32, 2D-tiled Factorization-B for N_msa<=5120)

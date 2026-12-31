@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Track H1 tests: CallContract, PatchManager, hook protocol, Metal bootstrap, and CLI --strict."""
 from __future__ import annotations
 
@@ -727,17 +727,18 @@ def test_cli_verify_and_strict_enforcement(tmp_path: Path, capsys):
         "alphafold3/model/network/__init__.py",
     ):
         (pkg / rel).write_text("", encoding="utf-8")
-    (pkg / "alphafold3/model/network/evoformer.py").write_text(
-        "class PairformerStack:\n"
-        "    def __call__(self, s, z):\n"
-        "        return ('stock', s, z)\n",
+    (pkg / "alphafold3/model/network/modules.py").write_text(
+        "class PairFormerIteration:\n"
+        "    with_single = True\n"
+        "    def __call__(self, act, pair_mask, single_act=None, seq_mask=None):\n"
+        "        return ('stock', act, single_act)\n",
         encoding="utf-8",
     )
     child_env = _clean_env()
     child_env["PYTHONPATH"] = os.pathsep.join([str(pkg), child_env["PYTHONPATH"]])
     wrapper_hit = (
         "from ariax_formers.cli import accel_main; "
-        f"raise SystemExit(accel_main(['--strict', '--targets', 'alphafold3', '--', {sys.executable!r}, '-B', '-c', 'import alphafold3.model.network.evoformer; print(\"activated\")']))"
+        f"raise SystemExit(accel_main(['--strict', '--targets', 'alphafold3', '--', {sys.executable!r}, '-B', '-c', 'import alphafold3.model.network.modules; print(\"activated\")']))"
     )
     proc_hit = subprocess.run(
         [sys.executable, "-B", "-c", wrapper_hit],

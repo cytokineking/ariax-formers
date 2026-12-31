@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU regression suite verifying all 24 Wave 16 Astra Seat B (python/) fixes."""
 from __future__ import annotations
 
@@ -674,12 +674,22 @@ def test_p1_17_metal_dispatch_converted_module_and_cached_load(
     src_bridge = fake_src / "afm_torch_mps_bridge.mm"
     for p in (src_core, src_msl, src_bridge):
         p.write_text("// stub\n", encoding="utf-8")
-    files_map = {"core_mm": src_core, "kernels_metal": src_msl, "torch_mps_mm": src_bridge}
+    files_map = {"core_mm": src_core, "kernels_metal": src_msl, "bridge_mm": src_bridge}
     monkeypatch.setattr(mps_build, "metal_source_files", lambda: files_map)
     import platform as _plat
 
-    shader_mode = "metallib" if mps_build.probe_metal_toolchain().get("aot_metallib_supported") else "source"
-    digest = mps_build._compute_build_digest(files_map, str(torch.__version__), shader_mode)
+    toolchain = mps_build.probe_metal_toolchain()
+    shader_mode = "metallib" if toolchain["aot_metallib_supported"] else "source"
+    build_settings = {
+        "compiler_path": toolchain["clangxx"] or "",
+        "compiler_version": toolchain["clangxx_version"],
+        "mac_version": toolchain["mac_version"],
+        "sdk_version": toolchain["sdk_version"],
+        "compile_flags": list(mps_build._core_compile_flags(werror=True)),
+    }
+    digest = mps_build._compute_build_digest(
+        files_map, str(torch.__version__), shader_mode, **build_settings
+    )
     cache_dir = tmp_path / "metal_mps" / f"m{mps_build.AFM_METAL_ABI_VERSION}_{digest}"
     cache_dir.mkdir(parents=True)
     fake_ext_so = cache_dir / mps_build._TORCH_EXT_NAME
@@ -698,6 +708,7 @@ def test_p1_17_metal_dispatch_converted_module_and_cached_load(
                 "sys_platform": sys.platform,
                 "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
                 "os_release": _plat.release(),
+                **build_settings,
             }
         ),
         encoding="utf-8",
@@ -795,7 +806,7 @@ def test_p1_20_upstream_linux_targets_and_trigger_sync() -> None:
     assert ("rfd3.model.RFD3", "RFD3") in rf3_rfd3._TARGET_CLASSES
     assert ("rf3.model.layers.pairformer_layers", "PairformerBlock") in rf3_rfd3._TARGET_CLASSES
     assert ("rfd3.model.layers.pairformer_layers", "PairformerBlock") in rf3_rfd3._TARGET_CLASSES
-    assert ("rf3.model.layers.af3_diffusion_transformer", "AF3DiffusionTransformer") in rf3_rfd3._TARGET_CLASSES
+    assert ("rf3.model.layers.af3_diffusion_transformer", "DiffusionTransformer") in rf3_rfd3._TARGET_CLASSES
     assert ("rfproteina.nn.local_latents_transformer", "LocalLatentsTransformer") in rfd4_proteina._TARGET_CLASSES
     assert "rfproteina.nn.local_latents_transformer" in afm_hook._STATIC_TRIGGER_NAMES
     assert "rf3.model.RF3" in ordered_trigger_map()
@@ -809,12 +820,12 @@ def test_p1_20_upstream_linux_targets_and_trigger_sync() -> None:
 @pytest.mark.parametrize(
     ("plugin_mod", "mod_name", "cls_name"),
     [
-        (promera2, "promera2.model.promera2", "ProMera2"),
-        (rf3_rfd3, "rf3.model.rf3", "RF3"),
-        (rfd4_proteina, "rfd4.model.trunk", "RFD4Trunk"),
-        (mol1, "mol1.model.trunk", "Mol1Trunk"),
-        (bioemu2, "bioemu2.model.bioemu2", "BioEmu2"),
-        (chai1_eager, "chai_lab.model.chai1", "Chai1"),
+        (promera2, "promera2.model.model", "Promera2"),
+        (rf3_rfd3, "rf3.model.RF3", "RF3"),
+        (rfd4_proteina, "rfproteina.nn.local_latents_transformer", "LocalLatentsTransformer"),
+        (mol1, "mol.model.modules.pairformer", "PairformerStack"),
+        (bioemu2, "bioemu2.biomoa.modules.pairmixer", "PairMixerModule"),
+        (chai1_eager, "chai_lab.chai1", "ModuleWrapper"),
     ],
 )
 def test_p1_21_explicit_api_opt_out_on_all_6_ecosystem_plugins(

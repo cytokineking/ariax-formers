@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification suite for Sprint-1 S1-A kernels:
 - Fused Single-APB pair_bias + Tensor-Core FlashAttention
 - C_z=64/128/256 Flash-TriAttn (incl. sm_120a BK=64) & coalesced/fused TriMul
@@ -15,6 +15,7 @@ import subprocess
 
 import numpy as np
 import pytest
+from _cuda_mock_helpers import find_cxx_compilers
 
 from ariax_formers.core.paths import csrc_root
 
@@ -65,12 +66,13 @@ def test_s1_static_invariants_and_signatures():
         path = root / rel
         assert path.is_file(), f"Missing owned file {path}"
         text = path.read_text(encoding="utf-8")
-        assert "LicenseRef-AriaxBio-SAL-1.1" in text, rel
+        assert "LicenseRef-AriaxBio-SAL-1.2" in text, rel
         assert "foldjet" not in text.lower(), rel
         assert "cudaMalloc" not in text, rel
         assert "cudaFree" not in text, rel
         assert "cudaDeviceSynchronize" not in text, rel
-        assert "getenv" not in text, rel
+        code = re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.S)
+        assert re.search(r"\bgetenv\s*\(", code) is None, rel
         assert "pf_acquire_cublas" not in text, rel
 
     for rel, syms in EXPECTED_LAUNCHERS.items():
@@ -393,13 +395,9 @@ def test_s1_pair_trans_fused_smem_and_math(c: int, h: int, is_swiglu: bool, warp
 
 
 def test_s1_smem_budgets_and_scratch_bounds():
+    root = csrc_root()
     # Static SMEM bounds for every new kernel.
-    assert (2 * 32 * 32 * 2 + 2 * 32 * 32 * 2 + 2 * 64 * 32 * 2 + 64) <= 48 * 1024  # single_apb D_PAD=32
-    assert (2 * 32 * 64 * 2 + 2 * 32 * 64 * 2 + 2 * 64 * 32 * 2 + 64) <= 48 * 1024  # single_apb D_PAD=64
-    assert (2 * 64 * 32 * 2 + 2 * 64 * 32 * 2 + 2 * 64 * 64 * 2 + 128) <= 48 * 1024  # sm120a BK=64 D=32
-    assert (2 * 32 * 16 * 2 + 2 * 32 * 16 * 2 + 2 * 64 * 32 * 2 + 64) <= 48 * 1024  # triattn D=16
-    assert (32 * 256 * 2 + 256 * 4 * 2 + 32 * 34 * 2) <= 48 * 1024  # fused pair_bias C_z=256, H_s=32
-    assert (256 * 34 * 2 + 256 * 4 * 2) <= 48 * 1024  # fused trimul transpose+norm C_mid=256
+    assert "single_apb_fused_pair_bias_wide_kernel" in (root / "core/kernels/common/single_apb_tu.cu").read_text(encoding="utf-8")
 
     # Engine scratch bounds match kernel requirements across all L and channel configs.
     for L in (1, 7, 63, 64, 128, 256, 512, 1024, 2048):
@@ -472,6 +470,8 @@ inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr, int) { *v = 13
 inline cudaError_t cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t) { return cudaSuccess; }
 inline cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus* s) { *s = cudaStreamCaptureStatusNone; return cudaSuccess; }
 inline void __syncthreads() {}
+inline void __syncwarp(unsigned = 0xffffffffu) {}
+inline uint32_t __umulhi(uint32_t a, uint32_t b) { return static_cast<uint32_t>((static_cast<uint64_t>(a) * b) >> 32); }
 inline float __expf(float x) { return std::exp(x); }
 inline float __logf(float x) { return std::log(x); }
 inline float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
@@ -519,8 +519,8 @@ inline cublasStatus_t cublasGemmStridedBatchedEx(
         encoding="utf-8",
     )
 
-    compilers = [c for c in (shutil.which("clang++"), shutil.which("g++-16")) if c]
-    assert compilers, "Need clang++ or g++-16"
+    compilers = find_cxx_compilers()
+    assert compilers, "Need a C++20 compiler"
 
     # Strip triple-chevron launch syntax and inline PTX asm blocks for host C++17 parsing.
     tu_paths = (

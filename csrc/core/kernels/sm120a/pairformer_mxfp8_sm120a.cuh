@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Wave-2 (W2-MEGA-MXFP8) Native sm_120a Block-Scaled MXFP8 (UE8M0) +
 // Overflow-Proof FP8-f16 (qmax=22, BK=64) + Bet-3 Register-Decoded E4M3/UE8M0

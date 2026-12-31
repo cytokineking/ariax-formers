@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """CPU verification for W16-D Cloud TPU polish: MSAModule L>=512 fwd, v6e 256x256
 MXU tiling, B=5 Diffusion sharing, plugins/alphafold3.py, and torch_xla_bridge.py.
@@ -545,7 +545,7 @@ def test_zero_eager_heavy_imports_and_headers() -> None:
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
         ast.parse(text, filename=rel)
         assert "Copyright (c) 2026 Ariax Bio, LLC. All rights reserved." in text[:300]
-        assert "LicenseRef-AriaxBio-SAL-1.1" in text[:300]
+        assert "LicenseRef-AriaxBio-SAL-1.2" in text[:300]
 
 
 def test_opm_functions_use_bf16_mxu_and_zero_singleton_broadcasts() -> None:
@@ -972,35 +972,35 @@ def test_diffusion_b5_shared_adaln_and_bias_sample_loop_parity(monkeypatch: pyte
 
 
 def test_alphafold3_plugin_tpu_cuda_explicit_api_and_unpatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    class _FakePF:
-        def __call__(self, s: Any, z: Any, is_training: Any = False, is_inference: Any = False) -> Any:
-            return ("stock_pf", s, z, is_training, is_inference)
+    class _FakePFI:
+        with_single = True
 
-    class _FakeMSA:
-        def __call__(self, m: Any, z: Any, is_training: Any = False, is_inference: Any = False) -> Any:
-            return ("stock_msa", m, z)
+        def __call__(self, act: Any, pair_mask: Any, single_act: Any = None, seq_mask: Any = None, is_training: Any = False, is_inference: Any = False) -> Any:
+            return ("stock_pf", act, single_act, pair_mask, seq_mask, is_training, is_inference)
 
-    class _FakeDiff:
-        def __call__(self, a: Any, s_cond: Any, z: Any = None, pair_bias: Any = None, is_training: Any = False, is_inference: Any = False) -> Any:
-            return ("stock_diff", a, s_cond, z, pair_bias)
+    class _FakeEvoIter:
+        def __call__(self, activations: Any, masks: Any, is_training: Any = False, is_inference: Any = False) -> Any:
+            return {"msa": ("stock_msa", activations["msa"]), "pair": ("stock_pair", activations["pair"])}
+
+    class _FakeTransformer:
+        def __call__(self, act: Any, mask: Any, single_cond: Any, pair_cond: Any, is_training: Any = False, is_inference: Any = False) -> Any:
+            return ("stock_diff", act, mask, single_cond, pair_cond)
 
     root = types.ModuleType("alphafold3")
-    mod_evo = types.ModuleType("alphafold3.model.network.evoformer")
-    mod_evo.PairformerStack = _FakePF
-    mod_msa = types.ModuleType("alphafold3.model.network.msa_module")
-    mod_msa.MsaModule = _FakeMSA
+    mod_modules = types.ModuleType("alphafold3.model.network.modules")
+    mod_modules.PairFormerIteration = _FakePFI
+    mod_modules.EvoformerIteration = _FakeEvoIter
     mod_diff = types.ModuleType("alphafold3.model.network.diffusion_transformer")
-    mod_diff.DiffusionTransformer = _FakeDiff
+    mod_diff.Transformer = _FakeTransformer
     monkeypatch.setitem(sys.modules, "alphafold3", root)
     monkeypatch.setitem(sys.modules, "alphafold3.model", types.ModuleType("alphafold3.model"))
     monkeypatch.setitem(sys.modules, "alphafold3.model.network", types.ModuleType("alphafold3.model.network"))
-    monkeypatch.setitem(sys.modules, "alphafold3.model.network.evoformer", mod_evo)
-    monkeypatch.setitem(sys.modules, "alphafold3.model.network.msa_module", mod_msa)
+    monkeypatch.setitem(sys.modules, "alphafold3.model.network.modules", mod_modules)
     monkeypatch.setitem(sys.modules, "alphafold3.model.network.diffusion_transformer", mod_diff)
 
-    orig_pf_call = _FakePF.__call__
-    orig_msa_call = _FakeMSA.__call__
-    orig_diff_call = _FakeDiff.__call__
+    orig_pf_call = _FakePFI.__call__
+    orig_evo_call = _FakeEvoIter.__call__
+    orig_diff_call = _FakeTransformer.__call__
 
     saved = (af3_plugin._AF3_FFI_EXPLICIT, af3_plugin._AF3_FFI_BACKEND, af3_plugin._AF3_FFI_REGISTERED)
     af3_plugin.unpatch_alphafold3()
@@ -1010,7 +1010,7 @@ def test_alphafold3_plugin_tpu_cuda_explicit_api_and_unpatch(monkeypatch: pytest
         assert af3_plugin.patch_alphafold3().reason == "explicit_api"
         del root.__ariax_formers_explicit_api__
 
-        # 2) TPU dispatch handles PairformerStack, MsaModule, and DiffusionTransformer.
+        # 2) TPU dispatch handles PairFormerIteration, EvoformerIteration, and Transformer.
         tpu_seen: list[tuple[str, dict[str, Any]]] = []
 
         class _MockTpuBackend:
@@ -1026,10 +1026,14 @@ def test_alphafold3_plugin_tpu_cuda_explicit_api_and_unpatch(monkeypatch: pytest
             def get_af3_ops(self) -> dict[str, Any]:
                 def _disp(cname: str, inst: Any, *args: Any, **kw: Any) -> Any:
                     tpu_seen.append((cname, dict(kw)))
-                    return ("tpu_ok", cname, kw.get("is_inference"))
+                    if cname == "PairformerIteration":
+                        return (("tpu_s", cname, kw.get("is_inference")), ("tpu_z", cname))
+                    if cname == "MsaModule":
+                        return (("tpu_m", cname, kw.get("is_inference")), ("tpu_z", cname))
+                    return f"tpu_ok:{cname}:{kw.get('is_inference')}"
 
                 return {
-                    "PairformerStack": _disp,
+                    "PairformerIteration": _disp,
                     "MsaModule": _disp,
                     "DiffusionTransformer": _disp,
                 }
@@ -1043,22 +1047,32 @@ def test_alphafold3_plugin_tpu_cuda_explicit_api_and_unpatch(monkeypatch: pytest
 
         res = af3_plugin.patch_alphafold3()
         assert res.active is True
-        assert "alphafold3.model.network.msa_module.MsaModule.__call__" in res.patched_symbols
-        assert _FakePF()("s", "z", is_inference=True) == ("tpu_ok", "PairformerStack", True)
-        assert _FakeMSA()("m", "z", is_inference=True) == ("tpu_ok", "MsaModule", True)
-        assert _FakeDiff()("a", "sc", pair_bias="pb", is_inference=True) == ("tpu_ok", "DiffusionTransformer", True)
-        assert tpu_seen[2][1]["pair_bias_in"] == "pb"
+        assert "alphafold3.model.network.modules.PairFormerIteration.__call__" in res.patched_symbols
+        assert "alphafold3.model.network.modules.EvoformerIteration.__call__" in res.patched_symbols
+        assert "alphafold3.model.network.diffusion_transformer.Transformer.__call__" in res.patched_symbols
+        # Pair-first return (z_out, s_out) for PairFormerIteration(with_single=True).
+        assert _FakePFI()("z", "pm", "s", "sm", is_inference=True) == (("tpu_z", "PairformerIteration"), ("tpu_s", "PairformerIteration", True))
+        # Dict return {'msa', 'pair'} for EvoformerIteration.
+        assert _FakeEvoIter()({"msa": "m", "pair": "z"}, {"msa": "mm", "pair": "pm"}, is_inference=True) == {
+            "msa": ("tpu_m", "MsaModule", True),
+            "pair": ("tpu_z", "MsaModule"),
+        }
+        assert _FakeTransformer()("a", "sm", "sc", "pc", is_inference=True) == "tpu_ok:DiffusionTransformer:True"
+        assert tpu_seen[2][1]["seq_mask"] == "sm"
+        assert tpu_seen[2][1]["z_in"] == "pc"
 
         # Training mode passes through cleanly.
-        assert _FakePF()("s", "z", is_training=True)[0] == "stock_pf"
+        assert _FakePFI()("z", "pm", "s", "sm", is_training=True)[0] == "stock_pf"
         # Runtime __ariax_formers_explicit_api__ opt-out passes through cleanly.
         root.__ariax_formers_explicit_api__ = 1
-        assert _FakePF()("s", "z")[0] == "stock_pf"
+        assert _FakePFI()("z", "pm", "s", "sm")[0] == "stock_pf"
         del root.__ariax_formers_explicit_api__
 
         # Explicit CUDA backend blocked under AFM_BACKEND=tpu, metal, cpu and AFM_DISABLE=1.
         cuda_calls: list[str] = []
-        af3_plugin.set_af3_ffi_backend(lambda cname, *a, **kw: (cuda_calls.append(cname), ("cuda_ok", cname))[1])
+        af3_plugin.set_af3_ffi_backend(
+            lambda cname, *a, **kw: (cuda_calls.append(cname), (("cuda_s", cname), ("cuda_z", cname)))[1]
+        )
         for blocked in ("tpu", "metal", "cpu"):
             monkeypatch.setenv("AFM_BACKEND", blocked)
             assert af3_plugin._explicit_af3_backend_allowed() is False
@@ -1068,18 +1082,18 @@ def test_alphafold3_plugin_tpu_cuda_explicit_api_and_unpatch(monkeypatch: pytest
         monkeypatch.delenv("AFM_DISABLE", raising=False)
         assert af3_plugin._explicit_af3_backend_allowed() is True
 
-        # CUDA dispatch fires on bf16 activations when allowed.
+        # CUDA dispatch fires on bf16 activations when allowed (pair-first return).
         bf16_s = types.SimpleNamespace(shape=(16, 16), ndim=2, dtype=_FAKE_BF16)
         bf16_z = types.SimpleNamespace(shape=(16, 16, 16), ndim=3, dtype=_FAKE_BF16)
-        assert _FakePF()(bf16_s, bf16_z) == ("cuda_ok", "PairformerStack")
-        assert cuda_calls == ["PairformerStack"]
+        assert _FakePFI()(bf16_z, "pm", bf16_s, "sm") == (("cuda_z", "PairformerIteration"), ("cuda_s", "PairformerIteration"))
+        assert cuda_calls == ["PairformerIteration"]
 
         # Clean unpatch restores original __call__ methods.
         u = af3_plugin.unpatch_alphafold3()
         assert u.active is False and u.reason == "unpatched"
-        assert _FakePF.__call__ is orig_pf_call
-        assert _FakeMSA.__call__ is orig_msa_call
-        assert _FakeDiff.__call__ is orig_diff_call
+        assert _FakePFI.__call__ is orig_pf_call
+        assert _FakeEvoIter.__call__ is orig_evo_call
+        assert _FakeTransformer.__call__ is orig_diff_call
     finally:
         af3_plugin.unpatch_alphafold3()
         af3_plugin._AF3_FFI_EXPLICIT, af3_plugin._AF3_FFI_BACKEND, af3_plugin._AF3_FFI_REGISTERED = saved

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Wave-2 (W2-MEGA-MXFP8) Translation Unit for Blackwell sm_120a Pairformer
 // Cross-Sublayer Megafusion launchers:

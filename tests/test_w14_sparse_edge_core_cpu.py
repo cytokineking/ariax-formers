@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU C11/C++20/CUDA-stub compile & ctypes runtime parity tests for Wave 14 Track W14-B.
 
 Covers `afm_sparse_edge_api.h`, `sparse_edge_engine.{hpp,cpp}`, and `sparse_edge_tu.cu`:

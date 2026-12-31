@@ -1,10 +1,13 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 // Standalone benchmark & verification TU for W8-H100-TA-R4 exact-16-bit Hopper TriAttn.
 // Zero cudaMalloc, CMDBUF=1 capture-safe after tc2_w8_ta_warmup().
 #include "afm_env.hpp"
 #include "triattn_sm90a_w8.cuh"
+#include "../../core/afm_cuda_runtime.cuh"
 #include "../../core/tc2_l2_pdl.cuh"
+#include "../../core/tc2_trunk_internal.hpp"
+#include "../../core/tc2_weight_layout.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -1035,7 +1038,7 @@ extern "C" TC2_W8_EXPORT int tc2_w8_ta_fwd(
   const bool use_w14_wopin =
       w8_v2_enabled() && w8_v2_f2f3_enabled() && w14_fwd_ws_enabled() &&
       !emit_bias && (add_res != 0) && ((bias_ld & 7) == 0) &&
-      L >= 128 && L <= kMaxL &&
+      L >= 128 && L <= 2048 &&
       aligned16(q_buf) && aligned16(k_buf) && aligned16(v_buf) && aligned16(g_buf) &&
       aligned16(bias_src) && aligned16(x) && aligned16(out) &&
       aligned16(w4) && aligned16(wo) &&
@@ -1535,3 +1538,630 @@ extern "C" TC2_W8_EXPORT int tc2_w8_ta_bwd(
     e3 = add_dz ? run_b1(w8_b1_flat_p_kernel<false, true, false>) : run_b1(w8_b1_flat_p_kernel<false, false, false>);
   return (e3 == cudaSuccess) ? 0 : 6;
 }
+
+namespace tc2::trunk {
+namespace {
+
+using sm90_bf = __nv_bfloat16;
+
+constexpr uint64_t sm90_ta_align256(uint64_t n) noexcept {
+  return (n + 255ULL) & ~255ULL;
+}
+
+inline bool sm90_ta_is_aligned(const void* p, uint64_t align) noexcept {
+  return p != nullptr && (reinterpret_cast<uintptr_t>(p) & (align - 1ULL)) == 0ULL;
+}
+
+inline bool sm90_ta_range_valid(const void* p, uint64_t bytes) noexcept {
+  if (bytes == 0ULL) return true;
+  if (!p) return false;
+  return bytes <= (UINT64_MAX - static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)));
+}
+
+inline bool sm90_ta_ranges_overlap(
+    const void* a, uint64_t ab, const void* b, uint64_t bb) noexcept {
+  if (!a || !b || ab == 0ULL || bb == 0ULL) return false;
+  const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+  const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+  if (pa <= pb) return static_cast<uint64_t>(pb - pa) < ab;
+  return static_cast<uint64_t>(pa - pb) < bb;
+}
+
+struct Sm90TaLiveRange {
+  const void* ptr;
+  uint64_t bytes;
+  bool writable;
+};
+
+inline bool sm90_ta_validate_live_ranges(const Sm90TaLiveRange* rs, int n) noexcept {
+  for (int i = 0; i < n; ++i) {
+    if (!sm90_ta_range_valid(rs[i].ptr, rs[i].bytes)) return false;
+  }
+  for (int i = 0; i < n; ++i) {
+    for (int j = i + 1; j < n; ++j) {
+      if ((rs[i].writable || rs[j].writable) &&
+          sm90_ta_ranges_overlap(rs[i].ptr, rs[i].bytes, rs[j].ptr, rs[j].bytes)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+struct Sm90TaScratchBump {
+  uint8_t* base = nullptr;
+  uint64_t cap = 0;
+  uint64_t cur = 0;
+
+  template <typename T>
+  T* take(uint64_t count) noexcept {
+    if (count == 0ULL) return nullptr;
+    if (count > UINT64_MAX / sizeof(T)) return nullptr;
+    const uint64_t bytes = count * sizeof(T);
+    const uint64_t start = sm90_ta_align256(cur);
+    if (start < cur || start > cap || bytes > cap - start) return nullptr;
+    if (!base) return nullptr;
+    cur = start + bytes;
+    return reinterpret_cast<T*>(base + start);
+  }
+};
+
+inline bool sm90_ta_pair_view_ok(const Tc2TensorView& v, uint64_t T) noexcept {
+  return v.ptr != nullptr && sm90_ta_is_aligned(v.ptr, 16ULL) &&
+         v.dtype == TC2_DTYPE_BF16 && v.rows >= T && v.cols == 128ULL && v.ld == 128ULL;
+}
+
+inline bool sm90_ta_pair_view_ok(const Tc2ConstTensorView& v, uint64_t T) noexcept {
+  return v.ptr != nullptr && sm90_ta_is_aligned(v.ptr, 16ULL) &&
+         v.dtype == TC2_DTYPE_BF16 && v.rows >= T && v.cols == 128ULL && v.ld == 128ULL;
+}
+
+inline bool sm90_ta_extract_seq_mask(
+    const Tc2MaskViews* masks, uint32_t L, const uint8_t** out_mask) noexcept {
+  *out_mask = nullptr;
+  if (!masks || masks->L != L) return false;
+  if ((masks->mask_flags & TC2_MASK_PHYSICAL_PAD) != 0u && masks->seq_mask_u8 == nullptr) {
+    return false;
+  }
+  *out_mask = masks->seq_mask_u8;
+  return true;
+}
+
+inline bool sm90_ta_slice_ok(
+    const Tc2ExecContext* ctx, const Tc2TapeSlice& s, uint64_t need_bytes) noexcept {
+  if (!ctx || !ctx->tape_base || s.bytes < need_bytes) return false;
+  if ((s.offset & (TC2_CACHE_ALIGN - 1ULL)) != 0ULL) return false;
+  if (s.offset > ctx->tape_bytes || s.bytes > ctx->tape_bytes - s.offset) return false;
+  return sm90_ta_range_valid(static_cast<const uint8_t*>(ctx->tape_base) + s.offset, s.bytes);
+}
+
+inline bool sm90_ta_pad_slice_ok(
+    const Tc2ExecContext* ctx, const Tc2TapeSlice& s,
+    const void* scratch_ptr, uint64_t scratch_used) noexcept {
+  if (s.bytes == 0ULL) return true;
+  if (!ctx || !ctx->tape_base) return false;
+  if (s.offset > ctx->tape_bytes || s.bytes > ctx->tape_bytes - s.offset) return false;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(ctx->tape_base);
+  if (s.offset > UINTPTR_MAX - base) return false;
+  const void* ptr = static_cast<const uint8_t*>(ctx->tape_base) + s.offset;
+  if (!sm90_ta_range_valid(ptr, s.bytes)) return false;
+  return !sm90_ta_ranges_overlap(scratch_ptr, scratch_used, ptr, s.bytes);
+}
+
+inline bool sm90_ta_pad_weights_ok(
+    const Tc2ExecContext* ctx, const Tc2SublayerWeightDesc* w,
+    const void* scratch_ptr, uint64_t scratch_used) noexcept {
+  if (!ctx || !ctx->weight_slab_base || !w || w->bytes == 0ULL) return true;
+  const uint64_t k_min = TriAttnSm90Layout::kTotalBytes;
+  const uint64_t w_bytes = (w->bytes > k_min) ? w->bytes : k_min;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(ctx->weight_slab_base);
+  if (w->offset > UINTPTR_MAX - base) return false;
+  const void* ptr = static_cast<const uint8_t*>(ctx->weight_slab_base) + w->offset;
+  if (!sm90_ta_range_valid(ptr, w_bytes)) return false;
+  return !sm90_ta_ranges_overlap(scratch_ptr, scratch_used, ptr, w_bytes);
+}
+
+inline bool sm90_ta_unpack_weights(
+    const Tc2ExecContext* ctx, const Tc2Dims* dims, const Tc2SublayerWeightDesc* wdesc,
+    int ending, const uint8_t** out_base, uint64_t* out_total_slab) noexcept {
+  if (!ctx || !ctx->weight_slab_base || !dims || !wdesc || !out_base) return false;
+  if (!wl_is_sm90_family(ctx->arch_id) ||
+      dims->N_blocks == 0u || dims->N_blocks > TC2_MAX_EVOFORMER_BLOCKS) {
+    return false;
+  }
+  if (!sm90_ta_is_aligned(ctx->weight_slab_base, TC2_WEIGHT_SLAB_ALIGN)) return false;
+  const uint32_t arch_id = ctx->arch_id;
+  const bool raw_blk = (wdesc->flags & TC2_WFLAG_RAW_BLOCK_PAYLOAD) != 0u;
+  if (raw_blk && dims->N_blocks != 1u) return false;
+  const uint64_t data_off = raw_blk ? 0ULL : wl_data_offset(dims->N_blocks);
+  const uint64_t blk_b = wl_block_bytes(arch_id);
+  const uint64_t total_slab = raw_blk ? blk_b : wl_total_slab_bytes(arch_id, dims->N_blocks);
+  if ((wdesc->offset % TC2_WEIGHT_SLAB_ALIGN) != 0ULL || wdesc->offset < data_off ||
+      wdesc->offset > total_slab || wdesc->bytes > total_slab - wdesc->offset) {
+    return false;
+  }
+  const uint64_t blk_idx = raw_blk ? 0ULL : ((wdesc->offset - data_off) / blk_b);
+  if (blk_idx >= dims->N_blocks) return false;
+  const Tc2BlockWeightOffsets eb =
+      raw_blk ? wl_compute_raw_block_offsets(arch_id)
+              : wl_compute_block_offsets(arch_id, dims->N_blocks, static_cast<uint32_t>(blk_idx));
+  const Tc2SublayerWeightDesc& exp = ending ? eb.triattn_end : eb.triattn_start;
+  if (wdesc->offset != exp.offset || wdesc->bytes != exp.bytes ||
+      wdesc->layout_kind != exp.layout_kind || exp.layout_kind != TC2_WLAYOUT_SM90_TRIATTN_BF16 ||
+      (raw_blk && wdesc->flags != exp.flags)) {
+    return false;
+  }
+  *out_base = static_cast<const uint8_t*>(ctx->weight_slab_base) + wdesc->offset;
+  if (out_total_slab) *out_total_slab = total_slab;
+  return true;
+}
+
+inline Tc2Status sm90_ta_map_w8_rc(int rc) noexcept {
+  if (rc == 0) return TC2_OK;
+  if (rc == 1) return TC2_ERR_INVALID_ARG;
+  return TC2_ERR_CUDA;
+}
+
+__global__ void __launch_bounds__(256) sm90_ta_pad_pair_kernel(
+    const sm90_bf* __restrict__ src, sm90_bf* __restrict__ dst, int L, int Lp) {
+  constexpr size_t D = 128u;
+  const size_t total = static_cast<size_t>(Lp) * static_cast<size_t>(Lp);
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * 256u + threadIdx.x;
+       idx < total; idx += static_cast<size_t>(gridDim.x) * 256u) {
+    const size_t i = idx / static_cast<size_t>(Lp);
+    const size_t j = idx - i * static_cast<size_t>(Lp);
+    uint4* dp = reinterpret_cast<uint4*>(dst + idx * D);
+    if (i < static_cast<size_t>(L) && j < static_cast<size_t>(L)) {
+      const uint4* sp = reinterpret_cast<const uint4*>(
+          src + (i * static_cast<size_t>(L) + j) * D);
+#pragma unroll
+      for (size_t c = 0; c < D / 8u; ++c) dp[c] = sp[c];
+    } else {
+      const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+      for (size_t c = 0; c < D / 8u; ++c) dp[c] = z;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256) sm90_ta_unpad_pair_kernel(
+    const sm90_bf* __restrict__ src, sm90_bf* __restrict__ dst, int L, int Lp) {
+  constexpr size_t D = 128u;
+  const size_t total = static_cast<size_t>(L) * static_cast<size_t>(L);
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * 256u + threadIdx.x;
+       idx < total; idx += static_cast<size_t>(gridDim.x) * 256u) {
+    const size_t i = idx / static_cast<size_t>(L);
+    const size_t j = idx - i * static_cast<size_t>(L);
+    const uint4* sp = reinterpret_cast<const uint4*>(
+        src + (i * static_cast<size_t>(Lp) + j) * D);
+    uint4* dp = reinterpret_cast<uint4*>(dst + idx * D);
+#pragma unroll
+    for (size_t c = 0; c < D / 8u; ++c) dp[c] = sp[c];
+  }
+}
+
+__global__ void sm90_ta_pad_mask_keep_kernel(
+    const uint8_t* __restrict__ m_in, uint8_t* __restrict__ m_out,
+    const uint8_t* __restrict__ k_in, uint8_t* __restrict__ k_out,
+    int L, int Lp) {
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < Lp) {
+    m_out[i] = (i < L) ? (m_in ? m_in[i] : 1u) : 0u;
+    if (k_out) {
+      for (int c = 0; c < 128; ++c) {
+        const size_t off = static_cast<size_t>(i) * 128u + static_cast<size_t>(c);
+        k_out[off] = (i < L && k_in) ? k_in[off] : 0u;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+Tc2Status tc2_sm90a_warmup_all(int dev) {
+  const cudaError_t e = afm::cuda::warm_device(dev, TC2_ARCH_ID, [](int d) -> cudaError_t {
+    if (!tc2::sm90a_w8::ta::tma_encoder()) return cudaErrorInitializationError;
+    cudaError_t err = afm::cuda::load_kernels(
+        sm90_ta_pad_pair_kernel, sm90_ta_unpad_pair_kernel, sm90_ta_pad_mask_keep_kernel);
+    if (err == cudaSuccess) err = tc2::sm90a_short::warmup_triattn_short(nullptr);
+    if (err == cudaSuccess) err = tc2::sm90a_fused_ta::warmup_triattn_fused_bwd(nullptr);
+    if (err == cudaSuccess && tc2_trunk_pt_warmup_sm90a(d) != TC2_OK) {
+      err = cudaErrorInitializationError;
+    }
+    if (err == cudaSuccess && tc2_trunk_msa_opm_warmup(d) != TC2_OK) {
+      err = cudaErrorInitializationError;
+    }
+    if (err == cudaSuccess && tc2_w5_warmup_arch_device(d, nullptr) != TC2_OK) {
+      err = cudaErrorInitializationError;
+    }
+    if (err == cudaSuccess) err = afm::cuda::ScopedCublasHandle::warmup(d);
+    return err;
+  });
+  return (e == cudaSuccess) ? TC2_OK : TC2_ERR_CUDA;
+}
+
+Tc2Status tc2_sm90a_triattn_dispatch_fwd(const Tc2TriAttnFwdArgs* args) {
+  if (!args || !args->ctx || !args->dims || !args->masks || !args->weights) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (args->save_for_bwd != 0u && !args->tape) return TC2_ERR_INVALID_ARG;
+  if (args->tape && args->tape->ta_y_cols != 0u && args->tape->ta_y_cols != 512u) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if ((args->keep_u8 == nullptr) != (args->keep_rate_ptr == nullptr)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (args->ln_stats_out.valid != 0u || args->dims->C_z != 128u) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const int L = static_cast<int>(args->dims->L);
+  if (L <= 0 || L > tc2::sm90a_w8::ta::kMaxL) return TC2_ERR_INVALID_ARG;
+  const uint64_t l64 = static_cast<uint64_t>(L);
+  const uint64_t T = l64 * l64;
+  if (!sm90_ta_pair_view_ok(args->z_in, T) || !sm90_ta_pair_view_ok(args->z_out, T)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const uint8_t* seq_m = nullptr;
+  if (!sm90_ta_extract_seq_mask(args->masks, static_cast<uint32_t>(L), &seq_m)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const uint64_t keep_bytes = l64 * 128ULL;
+  if (args->keep_u8 && !sm90_ta_range_valid(args->keep_u8, keep_bytes)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (args->keep_rate_ptr &&
+      (!sm90_ta_is_aligned(args->keep_rate_ptr, alignof(float)) ||
+       !sm90_ta_range_valid(args->keep_rate_ptr, sizeof(float)))) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (L >= 64 && L <= 256 && (L % 8) == 0) {
+    return tc2::sm90a_short::tc2_sm90a_triattn_short_fwd(args);
+  }
+  const int Lp = std::max(64, (L + 7) & ~7);
+  const auto stream = static_cast<cudaStream_t>(args->ctx->stream);
+  if (L <= 256 &&
+      (!args->tape || args->tape->ta_s_pad == 0u ||
+       args->tape->ta_s_pad == static_cast<uint32_t>(Lp))) {
+    if (!args->ctx->scratch_ptr || !sm90_ta_is_aligned(args->ctx->scratch_ptr, 16ULL)) {
+      return TC2_ERR_INVALID_ARG;
+    }
+    const uint64_t lp64 = static_cast<uint64_t>(Lp);
+    const uint64_t Tp = lp64 * lp64;
+    const uint64_t pair_raw_b = T * 128ULL * sizeof(sm90_bf);
+    Sm90TaScratchBump sc{static_cast<uint8_t*>(args->ctx->scratch_ptr), args->ctx->scratch_bytes, 0ULL};
+    sm90_bf* z_pad = sc.take<sm90_bf>(Tp * 128ULL);
+    sm90_bf* o_pad = sc.take<sm90_bf>(Tp * 128ULL);
+    uint8_t* m_pad = sc.take<uint8_t>(lp64);
+    uint8_t* k_pad = args->keep_u8 ? sc.take<uint8_t>(lp64 * 128ULL) : nullptr;
+    if (!z_pad || !o_pad || !m_pad || (args->keep_u8 && !k_pad)) return TC2_ERR_OOM;
+    const Sm90TaLiveRange pad_lr[] = {
+        {args->ctx->scratch_ptr, sc.cur, true},
+        {args->z_in.ptr, pair_raw_b, false},
+        {args->z_out.ptr, pair_raw_b, false},
+        {seq_m, seq_m ? l64 : 0ULL, false},
+        {args->keep_u8, args->keep_u8 ? keep_bytes : 0ULL, false},
+        {args->keep_rate_ptr, args->keep_rate_ptr ? sizeof(float) : 0ULL, false},
+    };
+    if (!sm90_ta_validate_live_ranges(pad_lr, static_cast<int>(sizeof(pad_lr) / sizeof(pad_lr[0]))) ||
+        !sm90_ta_pad_weights_ok(args->ctx, args->weights, args->ctx->scratch_ptr, sc.cur)) {
+      return TC2_ERR_INVALID_ARG;
+    }
+    if (args->save_for_bwd != 0u && args->tape && args->ctx->tape_base) {
+      const int idx = args->ending ? 1 : 0;
+      if (!sm90_ta_pad_slice_ok(args->ctx, args->tape->ta_qkvg[idx], args->ctx->scratch_ptr, sc.cur) ||
+          !sm90_ta_pad_slice_ok(args->ctx, args->tape->ta_bias[idx], args->ctx->scratch_ptr, sc.cur) ||
+          !sm90_ta_pad_slice_ok(args->ctx, args->tape->ta_o[idx], args->ctx->scratch_ptr, sc.cur) ||
+          !sm90_ta_pad_slice_ok(args->ctx, args->tape->ta_lse[idx], args->ctx->scratch_ptr, sc.cur)) {
+        return TC2_ERR_INVALID_ARG;
+      }
+    }
+    const unsigned pad_grid = static_cast<unsigned>(std::min<uint64_t>((Tp + 255ULL) / 256ULL, 65535ULL));
+    const unsigned unpad_grid = static_cast<unsigned>(std::min<uint64_t>((T + 255ULL) / 256ULL, 65535ULL));
+    const unsigned mk_grid = static_cast<unsigned>((lp64 + 255ULL) / 256ULL);
+    sm90_ta_pad_pair_kernel<<<pad_grid, 256, 0, stream>>>(
+        static_cast<const sm90_bf*>(args->z_in.ptr), z_pad, L, Lp);
+    sm90_ta_pad_mask_keep_kernel<<<mk_grid, 256, 0, stream>>>(
+        seq_m, m_pad, args->keep_u8, k_pad, L, Lp);
+    if (cudaGetLastError() != cudaSuccess) return TC2_ERR_CUDA;
+    const uint64_t used = sm90_ta_align256(sc.cur);
+    Tc2ExecContext sub_ctx = *args->ctx;
+    sub_ctx.scratch_ptr = static_cast<uint8_t*>(args->ctx->scratch_ptr) + used;
+    sub_ctx.scratch_bytes = (args->ctx->scratch_bytes > used) ? (args->ctx->scratch_bytes - used) : 0ULL;
+    Tc2Dims dims_p = *args->dims;
+    dims_p.L = static_cast<uint32_t>(Lp);
+    Tc2MaskViews masks_p = *args->masks;
+    masks_p.seq_mask_u8 = m_pad;
+    masks_p.L = static_cast<uint32_t>(Lp);
+    Tc2TriAttnFwdArgs a_p = *args;
+    a_p.ctx = &sub_ctx;
+    a_p.dims = &dims_p;
+    a_p.masks = &masks_p;
+    a_p.z_in = Tc2ConstTensorView{z_pad, Tp, 128u, 128u, TC2_DTYPE_BF16, 0};
+    a_p.z_out = Tc2TensorView{o_pad, Tp, 128u, 128u, TC2_DTYPE_BF16, 0};
+    a_p.keep_u8 = k_pad;
+    const Tc2Status st = tc2::sm90a_short::tc2_sm90a_triattn_short_fwd(&a_p);
+    if (st != TC2_OK) return st;
+    sm90_ta_unpad_pair_kernel<<<unpad_grid, 256, 0, stream>>>(
+        o_pad, static_cast<sm90_bf*>(args->z_out.ptr), L, Lp);
+    return (cudaGetLastError() == cudaSuccess) ? TC2_OK : TC2_ERR_CUDA;
+  }
+  if (L < 64) return TC2_ERR_INVALID_ARG;
+  if (args->ctx->scratch_bytes > 0ULL &&
+      (!args->ctx->scratch_ptr || !sm90_ta_is_aligned(args->ctx->scratch_ptr, 16ULL) ||
+       !sm90_ta_range_valid(args->ctx->scratch_ptr, args->ctx->scratch_bytes))) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const uint8_t* wb = nullptr;
+  uint64_t total_slab = 0ULL;
+  if (!sm90_ta_unpack_weights(args->ctx, args->dims, args->weights, args->ending ? 1 : 0, &wb, &total_slab)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  using TW = TriAttnSm90Layout;
+  const uint64_t pair_raw_b = T * 128ULL * sizeof(sm90_bf);
+  const uint64_t pair_b = sm90_ta_align256(pair_raw_b);
+  const uint64_t bias_ld = static_cast<uint64_t>(tc2::sm90a_w8::ta::bias_ld_of(L));
+  const uint64_t lse_ld = static_cast<uint64_t>(tc2::sm90a_w8::ta::lse_ld_of(L));
+  const uint64_t bias_b = 4ULL * l64 * bias_ld * sizeof(sm90_bf);
+  const uint64_t lse_b = 4ULL * l64 * lse_ld * sizeof(float);
+  const bool save = (args->save_for_bwd != 0u);
+  const int idx = args->ending ? 1 : 0;
+  Sm90TaScratchBump sc{static_cast<uint8_t*>(args->ctx->scratch_ptr), args->ctx->scratch_bytes, 0ULL};
+  void *q_buf = nullptr, *k_buf = nullptr, *v_buf = nullptr, *g_buf = nullptr;
+  void *sbias_buf = nullptr, *o_buf = nullptr;
+  float* lse_buf = nullptr;
+  int* any_live_ws = sc.take<int>(256ULL);
+  if (!any_live_ws) return TC2_ERR_OOM;
+  if (save) {
+    if (!sm90_ta_slice_ok(args->ctx, args->tape->ta_qkvg[idx], 4ULL * pair_b) ||
+        !sm90_ta_slice_ok(args->ctx, args->tape->ta_bias[idx], bias_b) ||
+        !sm90_ta_slice_ok(args->ctx, args->tape->ta_o[idx], pair_raw_b) ||
+        !sm90_ta_slice_ok(args->ctx, args->tape->ta_lse[idx], lse_b)) {
+      return TC2_ERR_INVALID_ARG;
+    }
+    uint8_t* tb = static_cast<uint8_t*>(args->ctx->tape_base);
+    uint8_t* qp = tb + args->tape->ta_qkvg[idx].offset;
+    q_buf = qp;
+    k_buf = qp + pair_b;
+    v_buf = qp + 2ULL * pair_b;
+    g_buf = qp + 3ULL * pair_b;
+    sbias_buf = tb + args->tape->ta_bias[idx].offset;
+    o_buf = tb + args->tape->ta_o[idx].offset;
+    lse_buf = reinterpret_cast<float*>(tb + args->tape->ta_lse[idx].offset);
+  } else {
+    q_buf = sc.take<uint16_t>(pair_b / 2ULL);
+    k_buf = sc.take<uint16_t>(pair_b / 2ULL);
+    v_buf = sc.take<uint16_t>(pair_b / 2ULL);
+    g_buf = sc.take<uint16_t>(pair_b / 2ULL);
+    sbias_buf = sc.take<uint16_t>((bias_b + 1ULL) / 2ULL);
+    o_buf = sc.take<uint16_t>(pair_b / 2ULL);
+    if (!q_buf || !k_buf || !v_buf || !g_buf || !sbias_buf || !o_buf) return TC2_ERR_OOM;
+  }
+  const Sm90TaLiveRange lr[] = {
+      {args->z_in.ptr, pair_raw_b, false},
+      {args->z_out.ptr, pair_raw_b, true},
+      {args->ctx->weight_slab_base, total_slab, false},
+      {seq_m, seq_m ? l64 : 0ULL, false},
+      {args->keep_u8, args->keep_u8 ? keep_bytes : 0ULL, false},
+      {args->keep_rate_ptr, args->keep_rate_ptr ? sizeof(float) : 0ULL, false},
+      {sbias_buf, bias_b, true},
+      {q_buf, pair_b, true}, {k_buf, pair_b, true}, {v_buf, pair_b, true}, {g_buf, pair_b, true},
+      {o_buf, pair_raw_b, true},
+      {lse_buf, lse_buf ? lse_b : 0ULL, true},
+      {any_live_ws, 256ULL * sizeof(int), true},
+  };
+  if (!sm90_ta_validate_live_ranges(lr, static_cast<int>(sizeof(lr) / sizeof(lr[0])))) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const int rc = tc2_w8_ta_fwd(
+      L, args->eps, args->ending ? 1 : 0, args->add_residual != 0u ? 1 : 0,
+      save ? 1 : 0, args->z_in.ptr, seq_m,
+      wb + TW::kW4, wb + TW::kWb16,
+      reinterpret_cast<const float*>(wb + TW::kGbF32),
+      reinterpret_cast<const float*>(wb + TW::kBoF32),
+      wb + TW::kWo,
+      reinterpret_cast<const float*>(wb + TW::kGamma),
+      reinterpret_cast<const float*>(wb + TW::kBeta),
+      args->keep_u8, args->keep_rate_ptr,
+      /*bias_in_opt=*/nullptr, /*bias_in_ld=*/0,
+      /*bias_out_opt=*/nullptr, nullptr, nullptr, nullptr, 0.0f, 0,
+      q_buf, k_buf, v_buf, g_buf, sbias_buf, o_buf, lse_buf,
+      any_live_ws, args->z_out.ptr, args->ctx->stream);
+  return sm90_ta_map_w8_rc(rc);
+}
+
+Tc2Status tc2_sm90a_triattn_dispatch_bwd(const Tc2TriAttnBwdArgs* args) {
+  if (!args || !args->ctx || !args->dims || !args->masks || !args->weights || !args->tape) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (args->tape->ta_y_cols != 0u && args->tape->ta_y_cols != 512u) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if ((args->keep_u8 == nullptr) != (args->keep_rate_ptr == nullptr)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (args->dims->C_z != 128u) return TC2_ERR_INVALID_ARG;
+  const int L = static_cast<int>(args->dims->L);
+  if (L <= 0 || L > tc2::sm90a_w8::ta::kMaxL) return TC2_ERR_INVALID_ARG;
+  const uint64_t l64 = static_cast<uint64_t>(L);
+  const uint64_t T = l64 * l64;
+  if (!sm90_ta_pair_view_ok(args->z_in, T) ||
+      !sm90_ta_pair_view_ok(args->dz_out, T) ||
+      !sm90_ta_pair_view_ok(args->dz_in, T)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const uint8_t* seq_m = nullptr;
+  if (!sm90_ta_extract_seq_mask(args->masks, static_cast<uint32_t>(L), &seq_m)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const uint64_t keep_bytes = l64 * 128ULL;
+  if (args->keep_u8 && !sm90_ta_range_valid(args->keep_u8, keep_bytes)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (args->keep_rate_ptr &&
+      (!sm90_ta_is_aligned(args->keep_rate_ptr, alignof(float)) ||
+       !sm90_ta_range_valid(args->keep_rate_ptr, sizeof(float)))) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (L >= 64 && L <= 256 && (L % 8) == 0) {
+    return (args->tape->ta_s_pad == 0u || args->tape->ta_s_pad == static_cast<uint32_t>(L))
+               ? tc2::sm90a_fused_ta::tc2_sm90a_triattn_fused_bwd(args)
+               : tc2::sm90a_short::tc2_sm90a_triattn_short_bwd(args);
+  }
+  const int Lp = std::max(64, (L + 7) & ~7);
+  const auto stream = static_cast<cudaStream_t>(args->ctx->stream);
+  if (L <= 256 &&
+      (args->tape->ta_s_pad == 0u || args->tape->ta_s_pad == static_cast<uint32_t>(Lp))) {
+    if (!args->ctx->scratch_ptr || !sm90_ta_is_aligned(args->ctx->scratch_ptr, 16ULL)) {
+      return TC2_ERR_INVALID_ARG;
+    }
+    const uint64_t lp64 = static_cast<uint64_t>(Lp);
+    const uint64_t Tp = lp64 * lp64;
+    const uint64_t pair_raw_b = T * 128ULL * sizeof(sm90_bf);
+    Sm90TaScratchBump sc{static_cast<uint8_t*>(args->ctx->scratch_ptr), args->ctx->scratch_bytes, 0ULL};
+    sm90_bf* z_pad = sc.take<sm90_bf>(Tp * 128ULL);
+    sm90_bf* dy_pad = sc.take<sm90_bf>(Tp * 128ULL);
+    sm90_bf* dx_pad = sc.take<sm90_bf>(Tp * 128ULL);
+    uint8_t* m_pad = sc.take<uint8_t>(lp64);
+    uint8_t* k_pad = args->keep_u8 ? sc.take<uint8_t>(lp64 * 128ULL) : nullptr;
+    if (!z_pad || !dy_pad || !dx_pad || !m_pad || (args->keep_u8 && !k_pad)) return TC2_ERR_OOM;
+    const Sm90TaLiveRange pad_lr[] = {
+        {args->ctx->scratch_ptr, sc.cur, true},
+        {args->z_in.ptr, pair_raw_b, false},
+        {args->dz_out.ptr, pair_raw_b, false},
+        {args->dz_in.ptr, pair_raw_b, false},
+        {seq_m, seq_m ? l64 : 0ULL, false},
+        {args->keep_u8, args->keep_u8 ? keep_bytes : 0ULL, false},
+        {args->keep_rate_ptr, args->keep_rate_ptr ? sizeof(float) : 0ULL, false},
+    };
+    if (!sm90_ta_validate_live_ranges(pad_lr, static_cast<int>(sizeof(pad_lr) / sizeof(pad_lr[0]))) ||
+        !sm90_ta_pad_weights_ok(args->ctx, args->weights, args->ctx->scratch_ptr, sc.cur)) {
+      return TC2_ERR_INVALID_ARG;
+    }
+    if (args->tape && args->ctx->tape_base) {
+      const int idx = args->ending ? 1 : 0;
+      if (!sm90_ta_pad_slice_ok(args->ctx, args->tape->ta_qkvg[idx], args->ctx->scratch_ptr, sc.cur) ||
+          !sm90_ta_pad_slice_ok(args->ctx, args->tape->ta_bias[idx], args->ctx->scratch_ptr, sc.cur) ||
+          !sm90_ta_pad_slice_ok(args->ctx, args->tape->ta_o[idx], args->ctx->scratch_ptr, sc.cur) ||
+          !sm90_ta_pad_slice_ok(args->ctx, args->tape->ta_lse[idx], args->ctx->scratch_ptr, sc.cur)) {
+        return TC2_ERR_INVALID_ARG;
+      }
+    }
+    const unsigned pad_grid = static_cast<unsigned>(std::min<uint64_t>((Tp + 255ULL) / 256ULL, 65535ULL));
+    const unsigned unpad_grid = static_cast<unsigned>(std::min<uint64_t>((T + 255ULL) / 256ULL, 65535ULL));
+    const unsigned mk_grid = static_cast<unsigned>((lp64 + 255ULL) / 256ULL);
+    sm90_ta_pad_pair_kernel<<<pad_grid, 256, 0, stream>>>(
+        static_cast<const sm90_bf*>(args->z_in.ptr), z_pad, L, Lp);
+    sm90_ta_pad_pair_kernel<<<pad_grid, 256, 0, stream>>>(
+        static_cast<const sm90_bf*>(args->dz_out.ptr), dy_pad, L, Lp);
+    if (args->cotangent.add_dz != 0u) {
+      sm90_ta_pad_pair_kernel<<<pad_grid, 256, 0, stream>>>(
+          static_cast<const sm90_bf*>(args->dz_in.ptr), dx_pad, L, Lp);
+    }
+    sm90_ta_pad_mask_keep_kernel<<<mk_grid, 256, 0, stream>>>(
+        seq_m, m_pad, args->keep_u8, k_pad, L, Lp);
+    if (cudaGetLastError() != cudaSuccess) return TC2_ERR_CUDA;
+    const uint64_t used = sm90_ta_align256(sc.cur);
+    Tc2ExecContext sub_ctx = *args->ctx;
+    sub_ctx.scratch_ptr = static_cast<uint8_t*>(args->ctx->scratch_ptr) + used;
+    sub_ctx.scratch_bytes = (args->ctx->scratch_bytes > used) ? (args->ctx->scratch_bytes - used) : 0ULL;
+    Tc2Dims dims_p = *args->dims;
+    dims_p.L = static_cast<uint32_t>(Lp);
+    Tc2MaskViews masks_p = *args->masks;
+    masks_p.seq_mask_u8 = m_pad;
+    masks_p.L = static_cast<uint32_t>(Lp);
+    Tc2TriAttnBwdArgs a_p = *args;
+    a_p.ctx = &sub_ctx;
+    a_p.dims = &dims_p;
+    a_p.masks = &masks_p;
+    a_p.z_in = Tc2ConstTensorView{z_pad, Tp, 128u, 128u, TC2_DTYPE_BF16, 0};
+    a_p.dz_out = Tc2ConstTensorView{dy_pad, Tp, 128u, 128u, TC2_DTYPE_BF16, 0};
+    a_p.dz_in = Tc2TensorView{dx_pad, Tp, 128u, 128u, TC2_DTYPE_BF16, 0};
+    a_p.keep_u8 = k_pad;
+    const Tc2Status st = (a_p.tape->ta_s_pad == 0u || a_p.tape->ta_s_pad == static_cast<uint32_t>(Lp))
+                             ? tc2::sm90a_fused_ta::tc2_sm90a_triattn_fused_bwd(&a_p)
+                             : tc2::sm90a_short::tc2_sm90a_triattn_short_bwd(&a_p);
+    if (st != TC2_OK) return st;
+    sm90_ta_unpad_pair_kernel<<<unpad_grid, 256, 0, stream>>>(
+        dx_pad, static_cast<sm90_bf*>(args->dz_in.ptr), L, Lp);
+    return (cudaGetLastError() == cudaSuccess) ? TC2_OK : TC2_ERR_CUDA;
+  }
+  if (L < 64) return TC2_ERR_INVALID_ARG;
+  if (args->ctx->scratch_bytes > 0ULL &&
+      (!args->ctx->scratch_ptr || !sm90_ta_is_aligned(args->ctx->scratch_ptr, 16ULL) ||
+       !sm90_ta_range_valid(args->ctx->scratch_ptr, args->ctx->scratch_bytes))) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const uint8_t* wb = nullptr;
+  uint64_t total_slab = 0ULL;
+  if (!sm90_ta_unpack_weights(args->ctx, args->dims, args->weights, args->ending ? 1 : 0, &wb, &total_slab)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  using TW = TriAttnSm90Layout;
+  const uint64_t pair_raw_b = T * 128ULL * sizeof(sm90_bf);
+  const uint64_t pair_b = sm90_ta_align256(pair_raw_b);
+  const uint64_t bias_ld = static_cast<uint64_t>(tc2::sm90a_w8::ta::bias_ld_of(L));
+  const uint64_t lse_ld = static_cast<uint64_t>(tc2::sm90a_w8::ta::lse_ld_of(L));
+  const uint64_t bias_b = 4ULL * l64 * bias_ld * sizeof(sm90_bf);
+  const uint64_t lse_b = 4ULL * l64 * lse_ld * sizeof(float);
+  const uint64_t dbias_b = 4ULL * l64 * bias_ld * sizeof(float);
+  const int idx = args->ending ? 1 : 0;
+  if (!sm90_ta_slice_ok(args->ctx, args->tape->ta_qkvg[idx], 4ULL * pair_b) ||
+      !sm90_ta_slice_ok(args->ctx, args->tape->ta_bias[idx], bias_b) ||
+      !sm90_ta_slice_ok(args->ctx, args->tape->ta_o[idx], pair_raw_b) ||
+      !sm90_ta_slice_ok(args->ctx, args->tape->ta_lse[idx], lse_b)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  Sm90TaScratchBump sc{static_cast<uint8_t*>(args->ctx->scratch_ptr), args->ctx->scratch_bytes, 0ULL};
+  void* dO_ws = sc.take<uint16_t>(pair_b / 2ULL);
+  void* dG_ws = sc.take<uint16_t>(pair_b / 2ULL);
+  void* dq_ws = sc.take<uint16_t>(pair_b / 2ULL);
+  void* dk_ws = sc.take<uint16_t>(pair_b / 2ULL);
+  void* dv_ws = sc.take<uint16_t>(pair_b / 2ULL);
+  float* delta_ws = sc.take<float>(lse_b / sizeof(float));
+  float* dbias_ws = sc.take<float>(dbias_b / sizeof(float));
+  if (!dO_ws || !dG_ws || !dq_ws || !dk_ws || !dv_ws || !delta_ws || !dbias_ws) {
+    return TC2_ERR_OOM;
+  }
+  const uint8_t* tb = static_cast<const uint8_t*>(args->ctx->tape_base);
+  const uint8_t* qp = tb + args->tape->ta_qkvg[idx].offset;
+  const void* sbias_ptr = tb + args->tape->ta_bias[idx].offset;
+  const void* o_ptr = tb + args->tape->ta_o[idx].offset;
+  const float* lse_ptr = reinterpret_cast<const float*>(tb + args->tape->ta_lse[idx].offset);
+  const Sm90TaLiveRange lr[] = {
+      {args->z_in.ptr, pair_raw_b, false},
+      {args->dz_out.ptr, pair_raw_b, false},
+      {args->dz_in.ptr, pair_raw_b, true},
+      {args->ctx->weight_slab_base, total_slab, false},
+      {seq_m, seq_m ? l64 : 0ULL, false},
+      {args->keep_u8, args->keep_u8 ? keep_bytes : 0ULL, false},
+      {args->keep_rate_ptr, args->keep_rate_ptr ? sizeof(float) : 0ULL, false},
+      {qp, 4ULL * pair_b, false},
+      {sbias_ptr, bias_b, false},
+      {o_ptr, pair_raw_b, false},
+      {lse_ptr, lse_b, false},
+      {dO_ws, pair_b, true}, {dG_ws, pair_b, true},
+      {dq_ws, pair_b, true}, {dk_ws, pair_b, true}, {dv_ws, pair_b, true},
+      {delta_ws, lse_b, true}, {dbias_ws, dbias_b, true},
+  };
+  if (!sm90_ta_validate_live_ranges(lr, static_cast<int>(sizeof(lr) / sizeof(lr[0])))) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const int rc = tc2_w8_ta_bwd(
+      L, args->eps, args->ending ? 1 : 0,
+      args->add_residual != 0u ? 1 : 0, args->cotangent.add_dz != 0u ? 1 : 0,
+      args->z_in.ptr, args->dz_out.ptr, seq_m,
+      wb + TW::kW4,
+      reinterpret_cast<const float*>(wb + TW::kWbF32),
+      reinterpret_cast<const float*>(wb + TW::kGbF32),
+      wb + TW::kWo,
+      reinterpret_cast<const float*>(wb + TW::kGamma),
+      args->keep_u8, args->keep_rate_ptr,
+      qp, qp + pair_b, qp + 2ULL * pair_b, qp + 3ULL * pair_b,
+      sbias_ptr, /*bias_in_ld=*/0,
+      o_ptr, lse_ptr,
+      dO_ws, dG_ws, dq_ws, dk_ws, dv_ws, delta_ws, dbias_ws,
+      args->dz_in.ptr, args->ctx->stream);
+  return sm90_ta_map_w8_rc(rc);
+}
+
+}  // namespace tc2::trunk

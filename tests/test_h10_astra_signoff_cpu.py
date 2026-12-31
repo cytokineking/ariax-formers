@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Regression tests for Track H10 final pre-release sign-off fixes.
 
 Covers all 7 P0s, 11 P1s, and 3 P2s surfaced in the final read-only audit:
@@ -899,7 +899,7 @@ def test_p1_9_strict_multi_target_and_exit_code_preservation() -> None:
     base_env["AFM_AUTO_PATCH_STRICT"] = "1"
     base_env.pop("AFM_DISABLE", None)
 
-    # 1) Child exits 7 when neither target activated -> MUST preserve exit code 7 (not 2!).
+    # 1) Child calls sys.exit(7) when neither target activated -> MUST preserve exit code 7 (not 2!).
     p_exit7 = subprocess.run(
         [sys.executable, "-c", "import sys; sys.exit(7)"],
         env=base_env,
@@ -908,6 +908,57 @@ def test_p1_9_strict_multi_target_and_exit_code_preservation() -> None:
         check=False,
     )
     assert p_exit7.returncode == 7, p_exit7.stderr
+
+    # 1b) Direct raise SystemExit(7) -> MUST preserve exit code 7 (not clobber to 2!).
+    p_raise7 = subprocess.run(
+        [sys.executable, "-c", "raise SystemExit(7)"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_raise7.returncode == 7, p_raise7.stderr
+
+    # 1c) Caught sys.exit(7) followed by normal exit -> MUST still exit 2 naming missing targets!
+    p_caught_exit7 = subprocess.run(
+        [sys.executable, "-c", "import sys\ntry:\n sys.exit(7)\nexcept SystemExit:\n pass"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_caught_exit7.returncode == 2, f"rc={p_caught_exit7.returncode} stderr={p_caught_exit7.stderr}"
+    assert "boltz2" in p_caught_exit7.stderr and "protenix" in p_caught_exit7.stderr
+
+    # 1d) Caught raise SystemExit(7) followed by normal exit -> MUST still exit 2!
+    p_caught_raise7 = subprocess.run(
+        [sys.executable, "-c", "try:\n raise SystemExit(7)\nexcept SystemExit:\n pass"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_caught_raise7.returncode == 2, f"rc={p_caught_raise7.returncode} stderr={p_caught_raise7.stderr}"
+
+    # 1e) Unhandled RuntimeError -> MUST preserve exit code 1 (not 2!).
+    p_err = subprocess.run(
+        [sys.executable, "-c", "raise RuntimeError('boom')"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_err.returncode == 1, f"rc={p_err.returncode} stderr={p_err.stderr}"
+
+    # 1f) raise SystemExit(0) without activation -> MUST exit 2!
+    p_raise0 = subprocess.run(
+        [sys.executable, "-c", "raise SystemExit(0)"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_raise0.returncode == 2, f"rc={p_raise0.returncode} stderr={p_raise0.stderr}"
 
     # 2) Child exits 0 when only ONE of two explicit targets activated -> MUST exit 2 naming missing target!
     script_partial = (
@@ -926,6 +977,317 @@ def test_p1_9_strict_multi_target_and_exit_code_preservation() -> None:
     assert p_partial.returncode == 2, f"rc={p_partial.returncode} stderr={p_partial.stderr}"
     assert "protenix" in p_partial.stderr
     assert "boltz2" not in p_partial.stderr
+
+
+def test_audit_w1_strict_atexit_and_fallback_exit_statuses() -> None:
+    hook_dir = str(REPO_ROOT / "python" / "ariax_formers" / "_hook")
+    py_root = str(REPO_ROOT / "python")
+    base_env = dict(os.environ)
+    base_env["PYTHONPATH"] = os.pathsep.join([hook_dir, py_root])
+    base_env["AFM_AUTO_PATCH"] = "boltz2,protenix"
+    base_env["AFM_AUTO_PATCH_STRICT"] = "1"
+    base_env.pop("AFM_DISABLE", None)
+
+    # Audit #2a: atexit.register(lambda: sys.exit(7)) after normal completion MUST exit 2 (not 0).
+    p_atexit_7 = subprocess.run(
+        [sys.executable, "-c", "import atexit, sys; atexit.register(lambda: sys.exit(7))"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_atexit_7.returncode == 2, f"rc={p_atexit_7.returncode} stderr={p_atexit_7.stderr}"
+    assert "boltz2" in p_atexit_7.stderr
+
+    # Audit #2b: atexit callback catching SystemExit(0) MUST NOT clobber main's SystemExit(7) into 2.
+    script_catch0 = (
+        "import atexit, sys\n"
+        "def _cb():\n"
+        "    try:\n"
+        "        sys.exit(0)\n"
+        "    except SystemExit:\n"
+        "        pass\n"
+        "assert atexit.register(_cb) is _cb\n"
+        "raise SystemExit(7)\n"
+    )
+    p_catch0 = subprocess.run(
+        [sys.executable, "-c", script_catch0],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_catch0.returncode == 7, f"rc={p_catch0.returncode} stderr={p_catch0.stderr}"
+
+    # Audit #2c: atexit.unregister removes wrapped callback cleanly.
+    script_unreg = (
+        "import atexit\n"
+        "seen = []\n"
+        "def _cb(): seen.append(1)\n"
+        "atexit.register(_cb)\n"
+        "atexit.unregister(_cb)\n"
+        "raise SystemExit(7)\n"
+    )
+    p_unreg = subprocess.run(
+        [sys.executable, "-c", script_unreg],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_unreg.returncode == 7, f"rc={p_unreg.returncode} stderr={p_unreg.stderr}"
+
+    # Audit #1a: worker-thread sys.exit(7) MUST NOT suppress missing-target exit 2.
+    script_worker = (
+        "import sys, threading\n"
+        "t = threading.Thread(target=lambda: sys.exit(7))\n"
+        "t.start(); t.join()\n"
+    )
+    p_worker = subprocess.run(
+        [sys.executable, "-c", script_worker],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_worker.returncode == 2, f"rc={p_worker.returncode} stderr={p_worker.stderr}"
+
+    # Audit #1b: Fallback sys.exit wrapper (tool IDs 2-4 occupied on 3.12+).
+    fallback_env = dict(os.environ)
+    fallback_env["PYTHONPATH"] = py_root
+    fallback_env.pop("AFM_AUTO_PATCH", None)
+    fallback_env.pop("AFM_AUTO_PATCH_STRICT", None)
+    fallback_env.pop("AFM_DISABLE", None)
+
+    def _run_fallback(body: str) -> subprocess.CompletedProcess[str]:
+        preamble = (
+            "import atexit, sys, threading\n"
+            "m = getattr(sys, 'monitoring', None)\n"
+            "if m is not None:\n"
+            "    for tid in (2, 3, 4):\n"
+            "        try: m.use_tool_id(tid, f'busy_{tid}')\n"
+            "        except ValueError: pass\n"
+            "from ariax_formers._hook.sitecustomize import install_lazy_hooks\n"
+            "f = install_lazy_hooks(targets={'boltz2', 'protenix'}, strict=True)\n"
+            "assert f is not None and f._monitor_tool_id is None\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", preamble + body],
+            env=fallback_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert _run_fallback("t = threading.Thread(target=lambda: sys.exit(7)); t.start(); t.join()\n").returncode == 2
+    assert _run_fallback("atexit.register(lambda: sys.exit(7))\n").returncode == 2
+    assert _run_fallback("sys.exit(7)\n").returncode == 7
+    assert _run_fallback("try:\n sys.exit(7)\nexcept SystemExit:\n pass\nsys.exit(0)\n").returncode == 2
+    assert _run_fallback("try:\n sys.exit(7)\nexcept SystemExit:\n pass\nsys.exit(None)\n").returncode == 2
+
+
+def test_audit_w1_mpnn_lazy_probe_no_framework_import_and_post_register(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import json
+    from ariax_formers.jax import build as jax_build
+    from ariax_formers.jax import mpnn_ops
+
+    # Audit #4: default is_jax_mpnn_available() MUST NOT import torch, jaxlib, or jax.ffi
+    # even with an existing FFI library, no NVIDIA pip metadata, and partially loaded jax.
+    fake_ffi = tmp_path / "libariax_formers_jax_ffi_sm90a_0.5.0_deadbeef.so"
+    fake_ffi.write_bytes(b"NOT_A_REAL_ELF")
+    probe_env = dict(os.environ)
+    probe_env["PYTHONPATH"] = str(REPO_ROOT / "python")
+    probe_env["AFM_CACHE_DIR"] = str(tmp_path / "empty_cache")
+    probe_env.pop("AFM_JAX_FFI_SO", None)
+    probe_env.pop("AFM_CORE_SO", None)
+    script = f"""
+import importlib.metadata, importlib.util, json, sys, types
+BLOCKED = {{"torch", "jaxlib", "jax.ffi"}}
+attempts = []
+class _Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in BLOCKED or fullname.startswith(("torch.", "jaxlib.", "jax.ffi.")):
+            attempts.append(fullname)
+            raise ModuleNotFoundError(fullname)
+        return None
+sys.meta_path.insert(0, _Blocker())
+orig_find_spec = importlib.util.find_spec
+def _no_nvidia_spec(name, package=None):
+    if name.startswith("jax_plugins.xla_cuda"):
+        return None
+    if name == "jax":
+        return importlib.machinery.ModuleSpec("jax", loader=None)
+    return orig_find_spec(name, package)
+import importlib.machinery
+importlib.util.find_spec = _no_nvidia_spec
+orig_ver = importlib.metadata.version
+def _no_nvidia_ver(dist):
+    if "cuda" in dist or "nvidia" in dist:
+        raise importlib.metadata.PackageNotFoundError(dist)
+    return orig_ver(dist)
+importlib.metadata.version = _no_nvidia_ver
+fake_jax = types.ModuleType("jax")
+fake_jax.__version__ = "0.5.0"
+sys.modules["jax"] = fake_jax
+from ariax_formers.jax import mpnn_ops
+mpnn_ops.is_jax_mpnn_available(so_path={str(fake_ffi)!r}, check_devices=False)
+mpnn_ops.is_jax_mpnn_available(check_devices=False)
+from ariax_formers.core import cuda_env
+cuda_env.installed_cuda_major(allow_torch_import=False)
+cuda_env.preload_nvidia_pip_libs(allow_torch_import=False)
+print(json.dumps({{"attempts": attempts}}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        env=probe_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert json.loads(proc.stdout)["attempts"] == []
+
+    # Audit #5: after SM80/SM90a wheel registration selects SM90a, default probe stays True
+    # and query_mpnn_sizes() hits the loaded SM90a core library (no fallback bypass).
+    pkg_lib = tmp_path / "_lib"
+    pkg_lib.mkdir()
+    core80 = pkg_lib / "libariax_formers_core_sm80.so.3"
+    core90 = pkg_lib / "libariax_formers_core_sm90a.so.3"
+    ffi80 = pkg_lib / "libariax_formers_jax_ffi_sm80.so"
+    ffi90 = pkg_lib / "libariax_formers_jax_ffi_sm90a.so"
+    for p in (core80, core90, ffi80, ffi90):
+        p.write_bytes(b"MOCK")
+    (pkg_lib / "manifest.json").write_text(
+        json.dumps(
+            {
+                "binaries": [
+                    {"kind": "core", "arch_tag": "sm80", "filename": core80.name},
+                    {"kind": "core", "arch_tag": "sm90a", "filename": core90.name},
+                    {"kind": "jax_ffi", "arch_tag": "sm80", "filename": ffi80.name},
+                    {"kind": "jax_ffi", "arch_tag": "sm90a", "filename": ffi90.name},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(jax_build, "_PACKAGED_LIB_DIR", pkg_lib)
+    monkeypatch.setattr(mpnn_ops, "__file__", str(tmp_path / "jax" / "mpnn_ops.py"))
+    from ariax_formers.core import cuda_env
+
+    monkeypatch.setattr(cuda_env, "cuda_compute_capability", lambda: (9, 0))
+    monkeypatch.setattr(mpnn_ops, "_has_jax_installed", lambda: True)
+    fake_jax = types.ModuleType("jax")
+    fake_jax.__version__ = "0.5.0"
+    fake_jax.devices = lambda: [types.SimpleNamespace(platform="gpu")]
+    fake_jax_ffi = types.ModuleType("jax.ffi")
+    fake_jax_ffi.pycapsule = lambda fn: ("cap", fn)
+    fake_jax_ffi.register_ffi_target = lambda *_a, **_kw: None
+    fake_jax.ffi = fake_jax_ffi
+    fake_jnp = types.ModuleType("jax.numpy")
+    fake_jax.numpy = fake_jnp
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+    monkeypatch.setitem(sys.modules, "jax.ffi", fake_jax_ffi)
+    monkeypatch.setitem(sys.modules, "jax.numpy", fake_jnp)
+    fake_ffi_lib = types.SimpleNamespace(afm_jax_mpnn_sample_fwd=object())
+    fake_core_lib = types.SimpleNamespace(
+        afm_mpnn_query_sizes=lambda _cfg, slab_p, ws_p: (
+            setattr(slab_p._obj, "value", 123456)
+            or setattr(ws_p._obj, "value", 654321)
+            or 0
+        )
+    )
+    monkeypatch.setitem(mpnn_ops._LOADED_LIBS, str(ffi90.resolve()), fake_ffi_lib)
+    monkeypatch.setitem(mpnn_ops._LOADED_CORE_LIBS, str(core90.resolve()), fake_core_lib)
+    monkeypatch.delenv("AFM_JAX_FFI_SO", raising=False)
+    monkeypatch.delenv("AFM_CORE_SO", raising=False)
+    saved_targets = dict(mpnn_ops._REGISTERED_TARGETS)
+    saved_sources = dict(mpnn_ops._REGISTERED_SOURCES)
+    try:
+        mpnn_ops._REGISTERED_TARGETS.pop("CUDA", None)
+        mpnn_ops._REGISTERED_SOURCES.pop("CUDA", None)
+        # Before registration, default unprobed multi-arch wheel returns False.
+        assert mpnn_ops.is_jax_mpnn_available() is False
+        # Device-aware registration selects SM90a.
+        assert mpnn_ops.ensure_mpnn_ffi_registered(platform="CUDA") == mpnn_ops.MPNN_FFI_TARGETS
+        assert mpnn_ops._REGISTERED_SOURCES["CUDA"] == str(ffi90.resolve())
+        # Subsequent default probe MUST reuse verified CUDA registration and return True!
+        assert mpnn_ops.is_jax_mpnn_available() is True
+        # query_mpnn_sizes() MUST hit the loaded SM90a core lib (not analytical fallback!).
+        got_sizes = mpnn_ops.query_mpnn_sizes(1, 32, 16)
+        assert got_sizes == {"slab_bytes": 123456, "ws_bytes": 654321}
+    finally:
+        mpnn_ops._REGISTERED_TARGETS.clear()
+        mpnn_ops._REGISTERED_TARGETS.update(saved_targets)
+        mpnn_ops._REGISTERED_SOURCES.clear()
+        mpnn_ops._REGISTERED_SOURCES.update(saved_sources)
+
+
+def test_audit_w1_pairformer_diffusion_asymmetric_and_flag_sizing() -> None:
+    from ariax_formers.jax import pairformer_ops as pf_ops
+
+    base = {
+        "arch_id": 90,
+        "model_kind": pf_ops.AFM_PF_MODEL_DIFFUSION,
+        "num_blocks": 1,
+        "B_samples": 1,
+        "L": 128,
+        "C_z": 0,
+        "C_s": 768,
+        "H_s": 16,
+        "D_s": 48,
+        "trans_factor": 2,
+        "op_flags": (
+            pf_ops.AFM_PF_OP_TRANS_SWIGLU
+            | pf_ops.AFM_PF_OP_SINGLE_ADALN
+            | pf_ops.AFM_PF_OP_SINGLE_PRECOMPUTED_BIAS
+        ),
+    }
+    s_sym = pf_ops._compute_pairformer_sizes_analytical(base)
+    assert s_sym["fwd_scratch_bytes"] == 2_490_368
+
+    # Audit #6: reserved[3]=4 override matches native 2,949,120 B scratch.
+    s_asym_tf = pf_ops._compute_pairformer_sizes_analytical(
+        {**base, "reserved": [0, 0, 0, 4, 0, 0, 0, 0]}
+    )
+    assert s_asym_tf["fwd_scratch_bytes"] == 2_949_120
+    assert s_asym_tf["slab_bytes"] > s_sym["slab_bytes"]
+
+    # Conditioning width override reserved[2] propagates into both slab and C struct.
+    cfg_cond = {**base, "reserved": [0, 0, 512, 0, 0, 0, 0, 0]}
+    c_cfg = pf_ops._build_c_pf_config(cfg_cond)
+    assert pf_ops.afm_pf_get_c_s_cond(c_cfg) == 512
+    assert pf_ops.afm_pf_get_single_trans_factor(c_cfg) == 2
+    s_cond = pf_ops._compute_pairformer_sizes_analytical(cfg_cond)
+    assert s_cond["slab_bytes"] < s_sym["slab_bytes"]
+
+    # Audit #7: double gate adds 2,359,296 B/block; post-LN adds 6,144 B/block.
+    s_dg = pf_ops._compute_pairformer_sizes_analytical(
+        {**base, "op_flags": base["op_flags"] | pf_ops.AFM_PF_OP_BOLTZGEN_DOUBLE_GATE}
+    )
+    assert s_dg["slab_bytes"] - s_sym["slab_bytes"] == 2_359_296
+    s_pln = pf_ops._compute_pairformer_sizes_analytical(
+        {**base, "op_flags": base["op_flags"] | pf_ops.AFM_PF_OP_DIFF_POST_LNORM}
+    )
+    assert s_pln["slab_bytes"] - s_sym["slab_bytes"] == 6_144
+
+    # Blackwell MXFP8 double gating adds w_v_q (H*C) + sw_v (H*C/32) bytes.
+    s_mx = pf_ops._compute_pairformer_sizes_analytical(
+        {**base, "arch_id": 120, "op_flags": base["op_flags"] | pf_ops.AFM_PF_OP_FAST_MXFP8}
+    )
+    s_mx_dg = pf_ops._compute_pairformer_sizes_analytical(
+        {
+            **base,
+            "arch_id": 120,
+            "op_flags": base["op_flags"]
+            | pf_ops.AFM_PF_OP_FAST_MXFP8
+            | pf_ops.AFM_PF_OP_BOLTZGEN_DOUBLE_GATE,
+        }
+    )
+    hc = 768 * 1536
+    assert s_mx_dg["slab_bytes"] - s_mx["slab_bytes"] == 2_359_296 + hc + (hc >> 5)
 
 
 # ---------------------------------------------------------------------------
@@ -1051,3 +1413,109 @@ def test_cuda_e2e_bug3_single_apb_jax_supports_batched_4d_z() -> None:
     for b in range(B):
         out_b = pf_ops._single_apb_jax(jax, jnp, s[b], z_4d[b], None, sm, None, w, cfg)
         np.testing.assert_allclose(np.asarray(out[b]), np.asarray(out_b), rtol=1e-5, atol=1e-5)
+
+
+def test_w25_single_apb_jax_has_no_undefined_locals() -> None:
+    import ast
+    import builtins
+
+    src_path = REPO_ROOT / "python" / "ariax_formers" / "jax" / "pairformer_ops.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+    module_names: set[str] = set(dir(builtins))
+    fn_node: ast.FunctionDef | None = None
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            module_names.add(node.name)
+            if node.name == "_single_apb_jax" and isinstance(node, ast.FunctionDef):
+                fn_node = node
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                module_names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                module_names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    module_names.add(tgt.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            module_names.add(node.target.id)
+    assert fn_node is not None
+    defined: set[str] = set(module_names)
+    for arg in (
+        list(fn_node.args.posonlyargs)
+        + list(fn_node.args.args)
+        + list(fn_node.args.kwonlyargs)
+    ):
+        defined.add(arg.arg)
+    if fn_node.args.vararg is not None:
+        defined.add(fn_node.args.vararg.arg)
+    if fn_node.args.kwarg is not None:
+        defined.add(fn_node.args.kwarg.arg)
+    for node in ast.walk(fn_node):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            defined.add(node.id)
+    undefined = sorted(
+        {
+            node.id
+            for node in ast.walk(fn_node)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in defined
+        }
+    )
+    assert undefined == [], f"_single_apb_jax references undefined names: {undefined}"
+
+
+def test_w25_packed_slab_rejects_incompatible_c_s_cond_and_single_trans_factor() -> None:
+    from ariax_formers.jax import pairformer_ops as pf_ops
+
+    assert "c_s_cond" in pf_ops._SLAB_LAYOUT_FIELDS
+    assert "single_trans_factor" in pf_ops._SLAB_LAYOUT_FIELDS
+
+    base_cfg = {
+        "model_kind": pf_ops.AFM_PF_MODEL_DIFFUSION,
+        "num_blocks": 1,
+        "L": 8,
+        "B_samples": 1,
+        "C_z": 0,
+        "C_s": 32,
+        "H_s": 4,
+        "D_s": 8,
+        "trans_factor": 4,
+        "c_s_cond": 0,
+        "single_trans_factor": 0,
+        "op_flags": pf_ops.AFM_PF_OP_TRANS_SWIGLU | pf_ops.AFM_PF_OP_SINGLE_ADALN,
+    }
+    slab = pf_ops.PackedPairformerSlab(
+        slab=np.zeros((256,), dtype=np.uint8),
+        cfg=pf_ops._normalize_cfg(base_cfg),
+        sizes={"fwd_scratch_bytes": 1024},
+        weights=(),
+        using_native_slab=False,
+    )
+
+    # Effective defaults (0 -> C_s=32, trans_factor=4) accept matching explicit/reserved values.
+    for compat in (
+        {"c_s_cond": 32},
+        {"reserved": [0, 0, 32, 0]},
+        {"single_trans_factor": 4},
+        {"reserved": [0, 0, 0, 4]},
+    ):
+        override = dict(base_cfg)
+        override.pop("c_s_cond")
+        override.pop("single_trans_factor")
+        override.update(compat)
+        pf_ops._unpack_slab_and_cfg(slab, override)
+
+    # Incompatible overrides (named keys or reserved[2]/reserved[3]) raise ValueError.
+    for field, incompat in (
+        ("c_s_cond", {"c_s_cond": 16}),
+        ("c_s_cond", {"reserved": [0, 0, 16, 0]}),
+        ("single_trans_factor", {"single_trans_factor": 2}),
+        ("single_trans_factor", {"reserved": [0, 0, 0, 2]}),
+    ):
+        override = dict(base_cfg)
+        override.pop("c_s_cond")
+        override.pop("single_trans_factor")
+        override.update(incompat)
+        with pytest.raises(ValueError, match=field):
+            pf_ops._unpack_slab_and_cfg(slab, override)

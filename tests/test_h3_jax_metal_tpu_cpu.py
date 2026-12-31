@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Hardening tests for JAX / Metal / TPU backends, AF2 common, AF3, and explicit-API opt-out."""
 from __future__ import annotations
 
@@ -556,13 +556,15 @@ def test_p0_10_p0_11_kv_perm_traced_bool_and_opm_signature_guard(monkeypatch):
 def test_p0_12_af3_masks_not_dropped_and_wrap_method(monkeypatch):
     captured: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
 
-    class _Af3Pairformer(hk.Module):
-        def __call__(self, single, pair, single_mask=None, pair_mask=None, is_training=False):
-            return single, pair
+    class _Af3PairFormerIteration(hk.Module):
+        with_single = True
 
-    fake_evo = types.ModuleType("alphafold3.model.network.evoformer")
-    fake_evo.PairformerStack = _Af3Pairformer
-    monkeypatch.setitem(sys.modules, "alphafold3.model.network.evoformer", fake_evo)
+        def __call__(self, act, pair_mask, single_act=None, seq_mask=None, is_training=False):
+            return act, single_act
+
+    fake_modules = types.ModuleType("alphafold3.model.network.modules")
+    fake_modules.PairFormerIteration = _Af3PairFormerIteration
+    monkeypatch.setitem(sys.modules, "alphafold3.model.network.modules", fake_modules)
     monkeypatch.setenv("AFM_BACKEND", "tpu")
 
     class _FakeTpuBackend:
@@ -596,10 +598,10 @@ def test_p0_12_af3_masks_not_dropped_and_wrap_method(monkeypatch):
     pm = sm[:, None] * sm[None, :]
 
     def _run_pos():
-        return _Af3Pairformer()(s, z, sm, pm)
+        return _Af3PairFormerIteration()(z, pm, s, sm)
 
     def _run_kw():
-        return _Af3Pairformer()(s, z, single_mask=sm, pair_mask=pm)
+        return _Af3PairFormerIteration()(act=z, pair_mask=pm, single_act=s, seq_mask=sm)
 
     tp = hk.transform(_run_pos)
     _ = tp.apply(tp.init(jax.random.PRNGKey(0)), None)
@@ -612,7 +614,7 @@ def test_p0_12_af3_masks_not_dropped_and_wrap_method(monkeypatch):
     assert captured[1][2]["seq_mask"] is sm
     assert captured[1][2]["pair_mask"] is pm
     stats = afm_contract.get_dispatch_stats()
-    assert stats["dispatches"]["alphafold3:PairformerStack:tpu"] == 2
+    assert stats["dispatches"]["alphafold3:PairFormerIteration:tpu"] == 2
 
     # Also verify TPU _tpu_af3_dispatch NEVER sets mask_all_valid=True when mask is passed positionally
     # even if AFM_PF_OP_MASK_ALL_VALID bit is set in op_flags!

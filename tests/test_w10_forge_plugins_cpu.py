@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification suite for Wave 10-B Ariax Forge zero-kernel plugin wiring."""
 from __future__ import annotations
 
@@ -651,7 +651,7 @@ def test_openfold3_msa_module_hook_and_parity(monkeypatch: pytest.MonkeyPatch):
     [
         (boltz2_plugin, "boltz.model.modules.transformersv2", boltz2_plugin.patch_boltz2, boltz2_plugin.unpatch_boltz2),
         (protenix_plugin, "protenix.model.modules.diffusion", protenix_plugin.patch_protenix, protenix_plugin.unpatch_protenix),
-        (of3_plugin, "openfold3.core.model.heads.diffusion_transformer", of3_plugin.patch_openfold3, of3_plugin.unpatch_openfold3),
+        (of3_plugin, "openfold3.core.model.layers.diffusion_transformer", of3_plugin.patch_openfold3, of3_plugin.unpatch_openfold3),
     ],
 )
 def test_diffusion_transformer_hooks_and_fail_open(
@@ -834,11 +834,14 @@ def test_boltzgen_auto_hook_and_miniformer_fp32_s_cast(monkeypatch: pytest.Monke
             "boltzgen_mini_trimul_fwd",
             lambda *a, **kw: (tm_calls.__setitem__("n", tm_calls["n"] + 1), orig_tm(*a, **kw))[1],
         )
+        monkeypatch.setenv("AFM_PRECISION", "exact")
+        monkeypatch.delenv("AFM_BOLTZGEN_COND_TRANS_CAST_FP32", raising=False)
+        monkeypatch.delenv("AFM_BOLTZGEN_MINIFORMER_FP32_CAST", raising=False)
         ct_calls = {"n": 0}
-        orig_ct = torch_ops.boltzgen_cond_trans_fwd
+        orig_ct = torch_ops.boltzgen_cond_trans_fwd_f32
         monkeypatch.setattr(
             torch_ops,
-            "boltzgen_cond_trans_fwd",
+            "boltzgen_cond_trans_fwd_f32",
             lambda *a, **kw: (ct_calls.__setitem__("n", ct_calls["n"] + 1), orig_ct(*a, **kw))[1],
         )
 
@@ -2011,8 +2014,8 @@ def test_audit_boltzgen_eval_trainable_autograd_and_teardown_all_6_plugins(monke
     # openfold3
     class _OF3DT(_MockDiffusionTransformer):
         pass
-    _OF3DT.__module__ = "openfold3.core.model.heads.diffusion_transformer"
-    _assert_teardown("openfold3.core.model.heads.diffusion_transformer", "DiffusionTransformer", _OF3DT, lambda: _init_frozen(_OF3DT(16, 16, 2, 8, 1)), lambda m: m(torch.randn(1, 4, 16), torch.randn(1, 4, 16), torch.randn(1, 4, 4, 16)), of3_plugin.PLUGIN)
+    _OF3DT.__module__ = "openfold3.core.model.layers.diffusion_transformer"
+    _assert_teardown("openfold3.core.model.layers.diffusion_transformer", "DiffusionTransformer", _OF3DT, lambda: _init_frozen(_OF3DT(16, 16, 2, 8, 1)), lambda m: m(torch.randn(1, 4, 16), torch.randn(1, 4, 16), torch.randn(1, 4, 4, 16)), of3_plugin.PLUGIN)
 
     # boltzgen
     class _BGMTM(_MTM):

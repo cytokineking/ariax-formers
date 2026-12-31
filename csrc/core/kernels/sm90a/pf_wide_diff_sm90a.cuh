@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Hopper (sm_90a) WGMMA + TMA Wide Pairformer (C_z in {256, 384, 512}) and
 // Diffusion FFN (C_s=768, H=1536) Kernels:

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Phase 2A Deep-MSA T0 forward sublayer launchers (S in [9, 512], C_m=256, C_z=128, L <= 2048).
 // Uses existing 48-block BF16 weight slab layouts (OpmSublayerLayout, MsaRowSublayerLayout,
@@ -16,7 +16,7 @@
 #include "../../abi/tc2_trunk_abi.h"
 #include "../../core/tc2_weight_layout.hpp"
 #include "../../engine/deep_msa_fwd.hpp"
-#include "tc2_fj_capture_safe.cuh"
+#include "../../core/afm_cuda_runtime.cuh"
 
 namespace tc2::trunk {
 namespace {
@@ -136,7 +136,10 @@ Tc2Status deep_msa_opm_fwd(
   __nv_bfloat16* l_tmp = reinterpret_cast<__nv_bfloat16*>(tile_base + lay.opm_mn_tmp_bytes);
   __nv_bfloat16* r_tmp = reinterpret_cast<__nv_bfloat16*>(tile_base + lay.opm_mn_tmp_bytes + lay.opm_lr_tmp_bytes);
 
-  tc2_fj_runtime::ScopedCublasHandle ch(static_cast<int>(ctx.device_ordinal), stream, ctx.cublas_ws_ptr);
+  if (ctx.cublas_ws_ptr != nullptr && ctx.cublas_ws_bytes < afm::cuda::kCublasWsBytes) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  afm::cuda::ScopedCublasHandle ch(static_cast<int>(ctx.device_ordinal), stream, ctx.cublas_ws_ptr);
   cublasHandle_t cub = ch.get();
   if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
 
@@ -246,7 +249,10 @@ Tc2Status deep_msa_row_fwd(
   deep_pair_ln_proj_pb_kernel<<<pb_grid, 128, 0, stream>>>(
       z_cur, ln_z_s, ln_z_o, w_f2d, pair_bias, seq_mask, L, L8, eps);
 
-  tc2_fj_runtime::ScopedCublasHandle ch(static_cast<int>(ctx.device_ordinal), stream, ctx.cublas_ws_ptr);
+  if (ctx.cublas_ws_ptr != nullptr && ctx.cublas_ws_bytes < afm::cuda::kCublasWsBytes) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  afm::cuda::ScopedCublasHandle ch(static_cast<int>(ctx.device_ordinal), stream, ctx.cublas_ws_ptr);
   cublasHandle_t cub = ch.get();
   if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
 
@@ -329,7 +335,10 @@ Tc2Status deep_msa_col_fwd(
   __nv_bfloat16* o_T = reinterpret_cast<__nv_bfloat16*>(u + 5ULL * lay.col_act_bytes);
 
   cudaStream_t stream = static_cast<cudaStream_t>(ctx.stream);
-  tc2_fj_runtime::ScopedCublasHandle ch(static_cast<int>(ctx.device_ordinal), stream, ctx.cublas_ws_ptr);
+  if (ctx.cublas_ws_ptr != nullptr && ctx.cublas_ws_bytes < afm::cuda::kCublasWsBytes) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  afm::cuda::ScopedCublasHandle ch(static_cast<int>(ctx.device_ordinal), stream, ctx.cublas_ws_ptr);
   cublasHandle_t cub = ch.get();
   if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
 
@@ -425,7 +434,10 @@ Tc2Status deep_msa_trans_fwd(
   __nv_bfloat16* mn_t = reinterpret_cast<__nv_bfloat16*>(u);
   __nv_bfloat16* h_t = reinterpret_cast<__nv_bfloat16*>(u + lay.trans_act_bytes);
 
-  tc2_fj_runtime::ScopedCublasHandle ch(static_cast<int>(ctx.device_ordinal), stream, ctx.cublas_ws_ptr);
+  if (ctx.cublas_ws_ptr != nullptr && ctx.cublas_ws_bytes < afm::cuda::kCublasWsBytes) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  afm::cuda::ScopedCublasHandle ch(static_cast<int>(ctx.device_ordinal), stream, ctx.cublas_ws_ptr);
   cublasHandle_t cub = ch.get();
   if (!cub) return TC2_ERR_CAPTURE_UNSAFE;
 

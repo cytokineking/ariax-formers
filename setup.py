@@ -1,4 +1,6 @@
-"""Setuptools build hook bundling repo-root ``csrc/``, ``LICENSE``, ``AGENTS.md``, and ``LICENSES/`` into wheels.
+# Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+"""Setuptools build hook bundling repo-root ``csrc/``, ``LICENSE``, ``AGENTS.md``, ``CLAUDE.md``, and ``LICENSES/`` into wheels.
 
 Keeps ``csrc/`` at repository root for C++/CUDA developers while producing
 self-contained wheels with ``ariax_formers/_csrc/`` for on-demand per-arch JIT.
@@ -32,16 +34,37 @@ _CSRC_EXTS = {
 _REQUIRED_CSRC_FILES = (
     "core/abi/afm_pairformer_abi.h",
     "metal_core/afm_metal_core.mm",
+    "metal_core/afm_metal_caps.mm",
     "metal_core/afm_metal_kernels.metal",
+    "metal_core/engine/afm_metal_pairformer.mm",
+    "metal_core/engine/afm_metal_w8.mm",
+    "metal_core/kernels/afm_w8a16_m4.metal",
+    "jax_metal_ffi/afm_jax_metal_ffi.mm",
+    "jax_metal_ffi/afm_jax_metal_ffi.h",
     "torch_mps_ext/afm_torch_mps_bridge.mm",
 )
 _REQUIRED_LICENSE_FILES = (
     "LICENSE",
     "AGENTS.md",
+    "CLAUDE.md",
     "LICENSES/THIRD_PARTY_NOTICES.md",
+    "LICENSES/THIRD_PARTY_LICENSE_FOLDJET_MIT.txt",
 )
+_FORBIDDEN_LICENSE_FILES = (
+    "LICENSES/THIRD_PARTY_LICENSE_APACHE2.txt",
+    "LICENSES/THIRD_PARTY_NOTICE_ANTHROPIC.txt",
+)
+_FORBIDDEN_LICENSE_BASENAMES = frozenset(Path(p).name for p in _FORBIDDEN_LICENSE_FILES)
+
+
+def _is_forbidden_license_name(name: str) -> bool:
+    low = name.lower()
+    return any(
+        low == bad.lower() or low.startswith(bad.lower() + ".")
+        for bad in _FORBIDDEN_LICENSE_BASENAMES
+    )
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"}
-_REPO_BLOB_FILES = {"LICENSE", "AGENTS.md", "pyproject.toml", "setup.py", "MANIFEST.in", "README.md"}
+_REPO_BLOB_FILES = {"LICENSE", "AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "CHANGELOG.md", "pyproject.toml", "setup.py", "MANIFEST.in", "README.md"}
 _MD_LINK_TARGET_RE = re.compile(r"(\]\()([^)\s]+)(\))")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 
@@ -144,22 +167,43 @@ class _BuildPyWithCsrc(_build_py):
         if missing_lic:
             raise RuntimeError(
                 f"Required legal/license file(s) missing at repository root: "
-                f"{', '.join(missing_lic)}; ensure MANIFEST.in includes LICENSE, AGENTS.md, and LICENSES/."
+                f"{', '.join(missing_lic)}; ensure MANIFEST.in includes LICENSE, AGENTS.md, CLAUDE.md, and LICENSES/."
+            )
+        forbidden_found: set[str] = {
+            rel for rel in _FORBIDDEN_LICENSE_FILES if (_ROOT / rel).exists()
+        }
+        lic_src = _ROOT / "LICENSES"
+        pkg_src = _ROOT / "python"
+        for scan_root in (csrc_src, pkg_src, lic_src):
+            if not scan_root.is_dir():
+                continue
+            for src in scan_root.rglob("*"):
+                if not src.is_file():
+                    continue
+                if _is_forbidden_license_name(src.name):
+                    forbidden_found.add(src.relative_to(_ROOT).as_posix())
+                elif scan_root == lic_src:
+                    rel_posix = src.relative_to(_ROOT).as_posix()
+                    if src.name == ".DS_Store":
+                        continue
+                    if (
+                        src.name == ".env"
+                        or src.name.startswith(".env.")
+                        or src.suffix.lower() in {".bak", ".orig"}
+                        or rel_posix not in _REQUIRED_LICENSE_FILES
+                    ):
+                        forbidden_found.add(rel_posix)
+        if forbidden_found:
+            raise RuntimeError(
+                f"Forbidden legacy third-party license/notice file(s) present: "
+                f"{', '.join(sorted(forbidden_found))}"
             )
         lic_dst = pkg_build_dir / "_licenses"
-        for root_doc in ("LICENSE", "AGENTS.md"):
-            src = _ROOT / root_doc
-            dst = lic_dst / root_doc
+        for rel in _REQUIRED_LICENSE_FILES:
+            src = _ROOT / rel
+            dst = lic_dst / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
-        lic_src = _ROOT / "LICENSES"
-        if lic_src.is_dir():
-            for src in lic_src.rglob("*"):
-                if src.is_file() and src.name != ".DS_Store":
-                    rel = src.relative_to(lic_src)
-                    dst = lic_dst / "LICENSES" / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst)
 
 
 setup(

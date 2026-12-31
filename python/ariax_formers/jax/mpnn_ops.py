@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """JAX XLA FFI bindings, pure-NumPy slab packer, and CPU reference for native MPNN.
 
 Wraps the thin XLA FFI handler ``afm_jax_mpnn_sample_fwd`` exported by
@@ -18,6 +18,7 @@ Architectural invariants:
 """
 from __future__ import annotations
 
+import contextvars
 import ctypes
 from enum import IntEnum, IntFlag
 import glob
@@ -80,6 +81,10 @@ _REGISTERED_TARGETS: dict[str, tuple[str, ...]] = {}
 _REGISTERED_SOURCES: dict[str, str] = {}
 _LOADED_LIBS: dict[str, ctypes.CDLL] = {}
 _LOADED_CORE_LIBS: dict[str, ctypes.CDLL] = {}
+_PROBE_MODE: contextvars.ContextVar[tuple[bool, bool]] = contextvars.ContextVar(
+    "afm_mpnn_probe_mode",
+    default=(True, True),
+)
 
 
 class SampleMode(IntEnum):
@@ -191,6 +196,9 @@ def _lazy_jax() -> tuple[Any, Any]:
 
 
 def _detect_target_arch_tag() -> str | None:
+    allow_device_probe, _ = _PROBE_MODE.get()
+    if not allow_device_probe:
+        return None
     try:
         from ariax_formers.core import cuda_env as _cuda_env
 
@@ -227,6 +235,7 @@ def _pick_arch_matched_glob(directory: Path, target_arch: str | None) -> Path | 
 def _discover_core_so(explicit_path: str | Path | None = None) -> Path | None:
     from ariax_formers.jax import build as _jax_build
 
+    allow_device_probe, _ = _PROBE_MODE.get()
     target_arch = _detect_target_arch_tag()
     pkg_lib_dir = Path(__file__).resolve().parent.parent / "_lib"
     cache_dir = Path(_afm_env.cache_root()) / "cuda_trunk"
@@ -235,6 +244,7 @@ def _discover_core_so(explicit_path: str | Path | None = None) -> Path | None:
         arch_tag=target_arch,
         pkg_lib_dir=pkg_lib_dir,
         cache_dir=cache_dir,
+        allow_device_probe=allow_device_probe,
     )
 
 
@@ -290,6 +300,7 @@ def _validate_tied_csr_host(
 def _discover_jax_ffi_so(explicit_path: str | Path | None = None) -> Path | None:
     from ariax_formers.jax import build as _jax_build
 
+    allow_device_probe, allow_framework_import = _PROBE_MODE.get()
     target_arch = _detect_target_arch_tag()
     pkg_lib_dir = Path(__file__).resolve().parent.parent / "_lib"
     cache_dir = Path(_afm_env.cache_root()) / "cuda_trunk"
@@ -298,10 +309,13 @@ def _discover_jax_ffi_so(explicit_path: str | Path | None = None) -> Path | None
         arch_tag=target_arch,
         pkg_lib_dir=pkg_lib_dir,
         cache_dir=cache_dir,
+        allow_device_probe=allow_device_probe,
+        allow_framework_import=allow_framework_import,
     )
 
 
 def _load_core_lib(so_path: str | Path | None = None) -> ctypes.CDLL | None:
+    _, allow_framework_import = _PROBE_MODE.get()
     with _REGISTER_LOCK:
         resolved = _discover_core_so(so_path)
         if resolved is None:
@@ -313,7 +327,7 @@ def _load_core_lib(so_path: str | Path | None = None) -> ctypes.CDLL | None:
         try:
             from ariax_formers.core import cuda_env as _cuda_env
 
-            _cuda_env.preload_nvidia_pip_libs()
+            _cuda_env.preload_nvidia_pip_libs(allow_torch_import=allow_framework_import)
         except Exception:
             pass
         try:
@@ -340,6 +354,7 @@ def _load_core_lib(so_path: str | Path | None = None) -> ctypes.CDLL | None:
 
 
 def _load_ffi_lib(so_path: str | Path | None = None) -> ctypes.CDLL | None:
+    _, allow_framework_import = _PROBE_MODE.get()
     with _REGISTER_LOCK:
         resolved = _discover_jax_ffi_so(so_path)
         if resolved is None:
@@ -351,7 +366,7 @@ def _load_ffi_lib(so_path: str | Path | None = None) -> ctypes.CDLL | None:
         try:
             from ariax_formers.core import cuda_env as _cuda_env
 
-            _cuda_env.preload_nvidia_pip_libs()
+            _cuda_env.preload_nvidia_pip_libs(allow_torch_import=allow_framework_import)
         except Exception:
             pass
         _load_core_lib()
@@ -389,18 +404,37 @@ def is_jax_mpnn_available(
     Never imports ``torch`` and never calls ``jax.devices()`` unless
     ``check_devices=True`` (safe to probe on CPU-only or uninitialized hosts).
     """
-    resolved = _discover_jax_ffi_so(so_path)
-    if resolved is None:
-        return False
-    if not _has_jax_installed():
-        return False
-    lib = _load_ffi_lib(resolved)
-    if lib is None or getattr(lib, MPNN_FFI_TARGETS[0], None) is None:
-        return False
-    if check_devices:
-        jax, _ = _lazy_jax()
-        return _has_cuda_backend(jax)
-    return True
+    if so_path is None and not _afm_env.get_env_str("AFM_JAX_FFI_SO", default=None):
+        with _REGISTER_LOCK:
+            reg = _REGISTERED_TARGETS.get("CUDA")
+            reg_src = _REGISTERED_SOURCES.get("CUDA")
+            reg_lib = _LOADED_LIBS.get(reg_src) if reg_src else None
+        if reg and set(MPNN_FFI_TARGETS).issubset(reg):
+            if reg_src == "<capsules>" or (
+                reg_lib is not None and getattr(reg_lib, MPNN_FFI_TARGETS[0], None) is not None
+            ):
+                if not _has_jax_installed():
+                    return False
+                if check_devices:
+                    jax, _ = _lazy_jax()
+                    return _has_cuda_backend(jax)
+                return True
+    tok = _PROBE_MODE.set((bool(check_devices), bool(check_devices)))
+    try:
+        resolved = _discover_jax_ffi_so(so_path)
+        if resolved is None:
+            return False
+        if not _has_jax_installed():
+            return False
+        lib = _load_ffi_lib(resolved)
+        if lib is None or getattr(lib, MPNN_FFI_TARGETS[0], None) is None:
+            return False
+        if check_devices:
+            jax, _ = _lazy_jax()
+            return _has_cuda_backend(jax)
+        return True
+    finally:
+        _PROBE_MODE.reset(tok)
 
 
 def register_mpnn_ffi_capsules(
@@ -439,44 +473,48 @@ def ensure_mpnn_ffi_registered(
     Returns ``()`` cleanly on CPU-only hosts, when JAX is unavailable, or when
     the native FFI shared library is absent or lacks ``afm_jax_mpnn_sample_fwd``.
     """
-    with _REGISTER_LOCK:
-        existing = _REGISTERED_TARGETS.get(platform)
-        if so_path is None and existing and set(MPNN_FFI_TARGETS).issubset(existing):
-            return existing
-        resolved = _discover_jax_ffi_so(so_path)
-        if resolved is None:
-            return ()
-        key = str(resolved.resolve())
-        if (
-            existing
-            and _REGISTERED_SOURCES.get(platform) == key
-            and set(MPNN_FFI_TARGETS).issubset(existing)
-        ):
-            return existing
-        if not _has_jax_installed():
-            return ()
-        try:
-            jax, _ = _lazy_jax()
-            import jax.ffi  # type: ignore
-        except Exception:
-            return ()
-        if require_cuda_device and platform.upper() in ("CUDA", "GPU") and not _has_cuda_backend(jax):
-            return ()
-        lib = _load_ffi_lib(resolved)
-        if lib is None:
-            return ()
-        resolved_caps: list[tuple[str, Any]] = []
-        for sym in MPNN_FFI_TARGETS:
-            fn = getattr(lib, sym, None)
-            if fn is None:
+    tok = _PROBE_MODE.set((True, True))
+    try:
+        with _REGISTER_LOCK:
+            existing = _REGISTERED_TARGETS.get(platform)
+            if so_path is None and existing and set(MPNN_FFI_TARGETS).issubset(existing):
+                return existing
+            resolved = _discover_jax_ffi_so(so_path)
+            if resolved is None:
                 return ()
-            resolved_caps.append((sym, jax.ffi.pycapsule(fn)))
-        for sym, cap in resolved_caps:
-            jax.ffi.register_ffi_target(sym, cap, platform=platform)
-        names = tuple(sym for sym, _ in resolved_caps)
-        _REGISTERED_TARGETS[platform] = names
-        _REGISTERED_SOURCES[platform] = key
-        return names
+            key = str(resolved.resolve())
+            if (
+                existing
+                and _REGISTERED_SOURCES.get(platform) == key
+                and set(MPNN_FFI_TARGETS).issubset(existing)
+            ):
+                return existing
+            if not _has_jax_installed():
+                return ()
+            try:
+                jax, _ = _lazy_jax()
+                import jax.ffi  # type: ignore
+            except Exception:
+                return ()
+            if require_cuda_device and platform.upper() in ("CUDA", "GPU") and not _has_cuda_backend(jax):
+                return ()
+            lib = _load_ffi_lib(resolved)
+            if lib is None:
+                return ()
+            resolved_caps: list[tuple[str, Any]] = []
+            for sym in MPNN_FFI_TARGETS:
+                fn = getattr(lib, sym, None)
+                if fn is None:
+                    return ()
+                resolved_caps.append((sym, jax.ffi.pycapsule(fn)))
+            for sym, cap in resolved_caps:
+                jax.ffi.register_ffi_target(sym, cap, platform=platform)
+            names = tuple(sym for sym, _ in resolved_caps)
+            _REGISTERED_TARGETS[platform] = names
+            _REGISTERED_SOURCES[platform] = key
+            return names
+    finally:
+        _PROBE_MODE.reset(tok)
 
 
 def _should_use_ffi(use_ffi: bool | None) -> bool:

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Differentiable frozen-weight Pairformer backward API (Wave 3):
 //   - Graded boundary-only (T0_BOUNDARY) & selective checkpoint (T1_SELECTIVE)

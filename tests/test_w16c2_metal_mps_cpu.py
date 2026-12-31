@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Track W16-C2 tests: Native Apple Silicon Metal backend for PyTorch MPS.
 
 Covers:
@@ -144,13 +144,28 @@ int main(void) {{
 def test_non_macos_and_disable_fail_open(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mps_build, "is_macos_arm64", lambda: False)
     assert not mps_dispatch.is_mps_native_available(auto_build=False)
+    monkeypatch.delenv("AFM_DISABLE", raising=False)
+    monkeypatch.delenv("AFM_MPS", raising=False)
+    monkeypatch.delenv("AFM_MPS_EXPERIMENTAL", raising=False)
+    # Default-ON on Apple Silicon unless explicitly opted out.
+    assert mps_dispatch.mps_enabled() is True
+    assert mps_dispatch.mps_experimental_enabled() is True
     monkeypatch.setenv("AFM_DISABLE", "1")
+    assert not mps_dispatch.mps_enabled(default=True)
     assert not mps_dispatch.mps_experimental_enabled(default=True)
     monkeypatch.delenv("AFM_DISABLE", raising=False)
     monkeypatch.setenv("AFM_MPS_EXPERIMENTAL", "1")
     assert mps_dispatch.mps_experimental_enabled(default=False)
     monkeypatch.setenv("AFM_MPS_EXPERIMENTAL", "0")
     assert not mps_dispatch.mps_experimental_enabled(default=True)
+    assert not mps_dispatch.mps_enabled()
+    # Canonical AFM_MPS takes precedence over legacy AFM_MPS_EXPERIMENTAL.
+    monkeypatch.setenv("AFM_MPS", "1")
+    assert mps_dispatch.mps_enabled() is True
+    monkeypatch.setenv("AFM_MPS", "0")
+    monkeypatch.setenv("AFM_MPS_EXPERIMENTAL", "1")
+    assert mps_dispatch.mps_enabled() is False
+    assert mps_dispatch.mps_experimental_enabled() is False
 
 
 # ---------------------------------------------------------------------------

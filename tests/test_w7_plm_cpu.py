@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification for Worker W7-F: ESMC/ESM2 speed, -5.4 GiB slab ownership,
 frozen execution plans, zero-sync masking, and CUDA kernel hygiene."""
 from __future__ import annotations
@@ -168,72 +168,6 @@ def _pack_raw_bf16_esm2_slab_cpu(model: nn.Module, spec: hf_esmfold.Esm2EncoderS
                 blk.output.dense.weight.detach()
             )
     return slab
-
-
-def _make_mock_esmc_stack(
-    *,
-    n_layers: int = 2,
-    d_model: int = 128,
-    ff_hidden: int = 256,
-    dtype: torch.dtype = torch.bfloat16,
-    module_name: str = "esm.models.esmc.layers",
-    cls_name: str = "EsmcTransformerStack",
-) -> nn.Module:
-    class _SwiGLU(nn.Module):
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            a, b = x.chunk(2, dim=-1)
-            return F.silu(a) * b
-
-    class _Attn(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.layernorm_qkv = nn.Sequential(
-                nn.LayerNorm(d_model, eps=1e-5, bias=True, dtype=dtype),
-                nn.Linear(d_model, 3 * d_model, bias=False, dtype=dtype),
-            )
-            self.q_ln = nn.LayerNorm(d_model, eps=1e-5, bias=False, dtype=dtype)
-            self.k_ln = nn.LayerNorm(d_model, eps=1e-5, bias=False, dtype=dtype)
-            self.out_proj = nn.Linear(d_model, d_model, bias=False, dtype=dtype)
-            self.rotary = SimpleNamespace(base=10000.0)
-
-    class _Block(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.attn = _Attn()
-            self.ffn = nn.Sequential(
-                nn.LayerNorm(d_model, eps=1e-5, bias=True, dtype=dtype),
-                nn.Linear(d_model, 2 * ff_hidden, bias=False, dtype=dtype),
-                _SwiGLU(),
-                nn.Linear(ff_hidden, d_model, bias=False, dtype=dtype),
-            )
-            self.residue_scaling_factor = math.sqrt(float(n_layers) / 36.0)
-
-    def _init(self: nn.Module) -> None:
-        nn.Module.__init__(self)
-        self.blocks = nn.ModuleList([_Block() for _ in range(n_layers)])
-        self.norm = nn.LayerNorm(d_model, eps=1e-5, bias=False, dtype=dtype)
-
-    def _fwd(self: nn.Module, x: torch.Tensor, sequence_id: torch.Tensor | None = None, **_kw: Any) -> Any:
-        _ = sequence_id
-        return self.norm(x), x, tuple(x for _ in range(n_layers)), None
-
-    stack_cls = type(
-        cls_name,
-        (nn.Module,),
-        {"__module__": module_name, "__init__": _init, "forward": _fwd},
-    )
-    mod = stack_cls().eval()
-    gen = torch.Generator().manual_seed(29)
-    with torch.no_grad():
-        for name, p in mod.named_parameters():
-            if "bias" in name:
-                p.copy_((torch.randn(p.shape, generator=gen) * 0.05).to(dtype))
-            elif "norm" in name or "q_ln" in name or "k_ln" in name or ".0.weight" in name:
-                p.copy_((1.0 + torch.randn(p.shape, generator=gen) * 0.05).to(dtype))
-            else:
-                p.copy_((torch.randn(p.shape, generator=gen) * 0.05).to(dtype))
-            p.requires_grad_(False)
-    return mod
 
 
 # ---------------------------------------------------------------------------
@@ -530,7 +464,7 @@ def test_w7_kernel_upgrades_hygiene_and_license() -> None:
         REPO_ROOT / "python" / "ariax_formers" / "plugins" / "hf_esmfold.py",
     ):
         txt = path.read_text(encoding="utf-8")
-        assert "LicenseRef-AriaxBio-SAL-1.1" in txt, f"Missing license header in {path}"
+        assert "LicenseRef-AriaxBio-SAL-1.2" in txt, f"Missing license header in {path}"
 
     cu_code = _strip_comments(ESMC_CU.read_text(encoding="utf-8"))
     cpp_code = _strip_comments(ESMC_ENGINE_CPP.read_text(encoding="utf-8"))

@@ -96,18 +96,23 @@ def test_core_host_compile_all_six_arches_and_selftest(tmp_path):
     assert (core_dir / "afm_core_api.cpp") in core_cpps
 
     for aid in (80, 86, 89, 90, 100, 120):
-        # Explicit -DTC2_HAS_CUDA=0 gate for afm_core_api.cpp.
-        subprocess.run(
-            [
-                cxx, "-std=c++20", "-O2", "-fPIC", "-fvisibility=hidden",
-                "-Wall", "-Wextra", "-Werror",
-                "-DTC2_HAS_CUDA=0", f"-DTC2_ARCH_ID={aid}",
-                f"-I{abi_dir}", f"-I{core_dir}",
-                "-c", str(core_dir / "afm_core_api.cpp"),
-                "-o", str(tmp_path / f"api_nocuda_{aid}.o"),
-            ],
-            check=True,
-        )
+        # An explicit zero must keep CUDA headers out of these host translation units.
+        for src in (
+            core_dir / "afm_core_api.cpp",
+            engine_dir / "evoformer_48.cpp",
+            engine_dir / "aux_evo_engine.cpp",
+        ):
+            subprocess.run(
+                [
+                    cxx, "-std=c++20", "-O2", "-fPIC", "-fvisibility=hidden",
+                    "-Wall", "-Wextra", "-Werror",
+                    "-DTC2_HAS_CUDA=0", f"-DTC2_ARCH_ID={aid}",
+                    f"-I{abi_dir}", f"-I{core_dir}",
+                    "-c", str(src),
+                    "-o", str(tmp_path / f"{src.stem}_nocuda_{aid}.o"),
+                ],
+                check=True,
+            )
         # All core host TUs under non-CUDA CPU build.
         for src in core_cpps:
             subprocess.run(
@@ -406,13 +411,18 @@ def test_build_py_digests_and_link_commands(tmp_path, monkeypatch):
     assert trunk_build.build_trunk_extension(cc=(12, 0), with_ffi=True) == got_ffi
     assert trunk_build.build_trunk_extension(cc=(12, 0), with_ffi=False) == got_core
 
-    # Verify lazy package exports in ariax_formers.jax.
-    for name in (
+    # Verify lazy package exports in ariax_formers.jax (split framework-neutral build vs JAX trunk_ops).
+    build_exports = (
         "build_core_lib", "build_jax_ffi_lib", "build_trunk_libs", "build_trunk_lib",
         "core_source_digest", "jax_ffi_source_digest", "load_trunk_libs",
-        "ensure_trunk_registered", "try_run_native_structure_module",
-    ):
+    )
+    jax_exports = ("ensure_trunk_registered", "try_run_native_structure_module")
+    for name in (*build_exports, *jax_exports):
         assert name in afm_jax.__all__
+    for name in build_exports:
+        assert callable(getattr(afm_jax, name))
+    pytest.importorskip("jax")
+    for name in jax_exports:
         assert callable(getattr(afm_jax, name))
 
 

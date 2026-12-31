@@ -1,14 +1,34 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND Apache-2.0
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 // Standalone isolated device TU for W10B-TM-PERSIST + W14-8 V2 + W16-4 V3
 // (Hopper sm_90a Persistent Weight-Pinned TMA+WGMMA TriMul K1/K3/B1/B7_alg +
-//  Independent A/B Pitch-64 + Device-Cached CUtensorMap Pool).
+//  Independent A/B Pitch-64 + Device-Cached CUtensorMap Pool + Standalone
+//  tc2_sm90a_trimul_persist_{fwd,bwd} fallback covering L in [1, 16384]).
 #include "afm_env.hpp"
 #include "trimul_sm90a_persist.cuh"
 #include "../../core/tc2_l2_pdl.cuh"
+#include "../../core/tc2_raii.hpp"
+#include "../../core/tc2_trunk_internal.hpp"
+#include "../../core/tc2_weight_layout.hpp"
+#include "../../core/afm_cuda_runtime.cuh"
+
+#include <cublas_v2.h>
 
 #include <climits>
+#include <cmath>
 #include <cstdlib>
+
+extern "C" {
+__attribute__((weak)) int tc2_sm90_tm_k2_tma_enabled(void);
+__attribute__((weak)) int tc2_sm90_tm_k2_tma_fwd(
+    int L, int Ls, int outgoing,
+    const void* A_base, const void* B_base, const void* mask_u8,
+    void* out_base, float out_scale, void* stream);
+__attribute__((weak)) int tc2_sm90_tm_b2_tma_joint_dadb(
+    int L, int Ls, int outgoing,
+    const void* dT_base, const void* A_base, const void* B_base, const void* mask_u8,
+    void* dA_out, void* dB_out, float out_scale, void* stream);
+}  // extern "C"
 
 namespace tc2_tm_persist_sm90 {
 namespace {
@@ -16,7 +36,7 @@ namespace {
 inline int round_up_8(int x) noexcept { return (x + 7) & ~7; }
 
 inline bool valid_shape(int L, int Ls) noexcept {
-  if (L < 64 || L > 2048 || Ls < round_up_8(L) || Ls < 64 || Ls > 2048 || (Ls % 8) != 0) return false;
+  if (L < 64 || L > 16384 || Ls < round_up_8(L) || Ls < 64 || Ls > 16384 || (Ls % 8) != 0) return false;
   const uint64_t ts = static_cast<uint64_t>(L) * static_cast<uint64_t>(Ls);
   return ts <= static_cast<uint64_t>(INT_MAX - 127);
 }
@@ -102,12 +122,327 @@ inline bool encode_c128_32x64_map(CUtensorMap* out, const void* p, uint64_t ts64
 static constexpr bool kEnableB1rPinDb = true;
 static constexpr bool kEnableB7Dbw = true;
 
+constexpr uint64_t persist_align256(uint64_t n) noexcept {
+  return (n + 255ULL) & ~255ULL;
+}
+
+inline bool ptr_aligned_to(const void* p, uint64_t align) noexcept {
+  return (reinterpret_cast<uintptr_t>(p) & (align - 1ULL)) == 0ULL;
+}
+
+inline bool range_valid(const void* p, uint64_t bytes) noexcept {
+  if (!p) return bytes == 0ULL;
+  return bytes <= UINT64_MAX - static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+}
+
+inline bool ranges_overlap(const void* a, uint64_t ab, const void* b, uint64_t bb) noexcept {
+  if (!a || !b || ab == 0ULL || bb == 0ULL) return false;
+  const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+  const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+  return (pa <= pb) ? (static_cast<uint64_t>(pb - pa) < ab)
+                    : (static_cast<uint64_t>(pa - pb) < bb);
+}
+
+struct LiveRange {
+  const void* ptr;
+  uint64_t bytes;
+  bool writable;
+};
+
+inline bool validate_live_ranges(const LiveRange* rs, int n) noexcept {
+  for (int i = 0; i < n; ++i) {
+    if (!range_valid(rs[i].ptr, rs[i].bytes)) return false;
+  }
+  for (int i = 0; i < n; ++i) {
+    for (int j = i + 1; j < n; ++j) {
+      if ((rs[i].writable || rs[j].writable) &&
+          ranges_overlap(rs[i].ptr, rs[i].bytes, rs[j].ptr, rs[j].bytes)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+struct PersistScratchBump {
+  uint8_t* base = nullptr;
+  uint64_t cap = 0;
+  uint64_t cur = 0;
+  template <typename T>
+  T* take(uint64_t count) noexcept {
+    if (count > UINT64_MAX / sizeof(T)) return nullptr;
+    const uint64_t bytes = count * sizeof(T);
+    const uint64_t start = persist_align256(cur);
+    if (start < cur || bytes > UINT64_MAX - start) return nullptr;
+    const uint64_t end = start + bytes;
+    if (!base || end > cap) return nullptr;
+    cur = end;
+    return reinterpret_cast<T*>(base + start);
+  }
+};
+
+struct PersistWeights {
+  const bf* w1;
+  const bf* wo;
+  const bf* wgo;
+  const float* bg_bias;
+  const float* bp_bias;
+  const float* bo_bias;
+  const float* bgo_bias;
+  const float* gi;
+  const float* bi;
+  const float* go;
+  const float* bo_ln;
+};
+
+inline bool unpack_persist_weights(
+    const Tc2ExecContext* ctx, const Tc2Dims* dims, const Tc2SublayerWeightDesc* wdesc,
+    int outgoing, PersistWeights* out,
+    uint64_t* out_slab_bytes = nullptr, uint32_t* out_blk_idx = nullptr,
+    bool* out_raw_blk = nullptr) noexcept {
+  if (!ctx || !ctx->weight_slab_base || !dims || !wdesc || !out) return false;
+  if (ctx->arch_id != TC2_ARCH_SM90A) return false;
+  if (dims->N_blocks == 0u || dims->N_blocks > TC2_MAX_EVOFORMER_BLOCKS) return false;
+  if (!ptr_aligned_to(ctx->weight_slab_base, TC2_WEIGHT_SLAB_ALIGN)) return false;
+  const bool raw_blk = (wdesc->flags & TC2_WFLAG_RAW_BLOCK_PAYLOAD) != 0u;
+  if (raw_blk && dims->N_blocks != 1u) return false;
+  const uint64_t data_off = raw_blk ? 0ULL : tc2::trunk::wl_data_offset(dims->N_blocks);
+  const uint64_t blk_bytes = tc2::trunk::wl_block_bytes(TC2_ARCH_SM90A);
+  const uint64_t total_slab = raw_blk ? blk_bytes : tc2::trunk::wl_total_slab_bytes(TC2_ARCH_SM90A, dims->N_blocks);
+  if (!range_valid(ctx->weight_slab_base, total_slab)) return false;
+  if ((wdesc->offset % TC2_WEIGHT_SLAB_ALIGN) != 0ULL) return false;
+  if (wdesc->offset < data_off || wdesc->offset > total_slab || wdesc->bytes > total_slab - wdesc->offset) return false;
+  const uint64_t blk_idx = raw_blk ? 0ULL : ((wdesc->offset - data_off) / blk_bytes);
+  if (blk_idx >= dims->N_blocks) return false;
+  const Tc2BlockWeightOffsets expected_blk = raw_blk
+      ? tc2::trunk::wl_compute_raw_block_offsets(TC2_ARCH_SM90A)
+      : tc2::trunk::wl_compute_block_offsets(TC2_ARCH_SM90A, dims->N_blocks, static_cast<uint32_t>(blk_idx));
+  const Tc2SublayerWeightDesc& exp = outgoing ? expected_blk.trimul_out : expected_blk.trimul_in;
+  if (wdesc->offset != exp.offset || wdesc->bytes != exp.bytes ||
+      wdesc->layout_kind != exp.layout_kind || wdesc->flags != exp.flags ||
+      exp.layout_kind != TC2_WLAYOUT_SM90_TRIMUL_BF16 ||
+      exp.bytes != tc2::trunk::TriMulSm90Layout::kTotalBytes) {
+    return false;
+  }
+  if (out_slab_bytes) *out_slab_bytes = total_slab;
+  if (out_blk_idx) *out_blk_idx = static_cast<uint32_t>(blk_idx);
+  if (out_raw_blk) *out_raw_blk = raw_blk;
+  const uint8_t* base = static_cast<const uint8_t*>(ctx->weight_slab_base) + wdesc->offset;
+  using Lay = tc2::trunk::TriMulSm90Layout;
+  out->w1 = reinterpret_cast<const bf*>(base + Lay::kW1);
+  out->wo = reinterpret_cast<const bf*>(base + Lay::kWo);
+  out->wgo = reinterpret_cast<const bf*>(base + Lay::kWgo);
+  out->bg_bias = reinterpret_cast<const float*>(base + Lay::kBgBias);
+  out->bp_bias = reinterpret_cast<const float*>(base + Lay::kBpBias);
+  out->bo_bias = reinterpret_cast<const float*>(base + Lay::kBoBias);
+  out->bgo_bias = reinterpret_cast<const float*>(base + Lay::kBgoBias);
+  out->gi = reinterpret_cast<const float*>(base + Lay::kGi);
+  out->bi = reinterpret_cast<const float*>(base + Lay::kBi);
+  out->go = reinterpret_cast<const float*>(base + Lay::kGo);
+  out->bo_ln = reinterpret_cast<const float*>(base + Lay::kBoLn);
+  return true;
+}
+
+inline bool slice_in_bounds(
+    const Tc2ExecContext* ctx, const Tc2TapeSlice& sl, uint64_t need) noexcept {
+  if (!ctx || !ctx->tape_base || !ptr_aligned_to(ctx->tape_base, 16ULL)) return false;
+  if (!range_valid(ctx->tape_base, ctx->tape_bytes)) return false;
+  if ((sl.offset & 15ULL) != 0ULL) return false;
+  return sl.offset <= ctx->tape_bytes && need <= sl.bytes &&
+         sl.bytes <= ctx->tape_bytes - sl.offset;
+}
+
+inline bool validate_block_tape(
+    const Tc2ExecContext* ctx, const Tc2Dims* dims, const Tc2BlockTapeDesc* tape,
+    uint32_t expected_blk_idx) noexcept {
+  if (!ctx || !dims || !tape) return false;
+  if (!ctx->tape_base || !ptr_aligned_to(ctx->tape_base, TC2_CACHE_ALIGN)) return false;
+  if (!range_valid(ctx->tape_base, ctx->tape_bytes)) return false;
+  if (tape->block_index >= dims->N_blocks || tape->block_index != expected_blk_idx) return false;
+  if ((tape->block_offset % TC2_CACHE_ALIGN) != 0ULL ||
+      tape->block_offset > ctx->tape_bytes ||
+      tape->block_bytes > ctx->tape_bytes - tape->block_offset) {
+    return false;
+  }
+  struct Span { uint64_t off, len; };
+  Span spans[42];
+  int n = 0;
+  auto add = [&](const Tc2TapeSlice& sl) -> bool {
+    if (sl.bytes == 0ULL) return true;
+    if ((sl.offset % TC2_CACHE_ALIGN) != 0ULL || sl.offset < tape->block_offset) return false;
+    const uint64_t rel = sl.offset - tape->block_offset;
+    if (rel > tape->block_bytes || sl.bytes > tape->block_bytes - rel || n >= 42) return false;
+    spans[n++] = {sl.offset, sl.bytes};
+    return true;
+  };
+  const bool alias_pair_in = (tape->opm_first != 0u) &&
+                             ((tape->save_mask & TC2_SAVE_Z_BOUNDS) != 0u) &&
+                             tape->pair_in.offset == tape->z_bounds[0].offset &&
+                             tape->pair_in.bytes == tape->z_bounds[0].bytes;
+  const bool alias_msa_in = ((tape->save_mask & TC2_SAVE_M_TRACK) != 0u) &&
+                            tape->msa_in.offset == tape->msa_row_in.offset &&
+                            tape->msa_in.bytes == tape->msa_row_in.bytes;
+  if ((!alias_pair_in && !add(tape->pair_in)) || (!alias_msa_in && !add(tape->msa_in))) {
+    return false;
+  }
+  for (int i = 0; i < 5; ++i) {
+    if (!add(tape->z_bounds[i])) return false;
+  }
+  if (!add(tape->msa_row_in) || !add(tape->msa_col_in) || !add(tape->msa_trans_in) ||
+      !add(tape->msa_trans_relu_1bit) || !add(tape->opm_in) || !add(tape->opm_left_proj) ||
+      !add(tape->opm_right_proj) || !add(tape->pt_relu_1bit)) {
+    return false;
+  }
+  for (int d = 0; d < 2; ++d) {
+    if (!add(tape->tm_tri[d]) || !add(tape->tm_st_in[d]) || !add(tape->tm_st_out[d]) ||
+        !add(tape->tm_ps[d]) || !add(tape->tm_gs[d]) || !add(tape->tm_planes[d]) ||
+        !add(tape->ta_o[d]) || !add(tape->ta_lse[d]) || !add(tape->ta_st_in[d]) ||
+        !add(tape->ta_qkvg[d]) || !add(tape->ta_bias[d])) {
+      return false;
+    }
+  }
+  for (int i = 0; i < 5; ++i) {
+    if (!add(tape->ln_stats[i])) return false;
+  }
+  for (int i = 0; i < n; ++i) {
+    for (int j = i + 1; j < n; ++j) {
+      if ((spans[i].off <= spans[j].off) ? (spans[j].off - spans[i].off) < spans[i].len
+                                         : (spans[i].off - spans[j].off) < spans[j].len) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+inline bool extract_seq_mask(
+    const Tc2MaskViews* masks, uint32_t L, const uint8_t** out_mask) noexcept {
+  *out_mask = nullptr;
+  if (!masks) return true;
+  if (masks->L != L) return false;
+  if ((masks->mask_flags & TC2_MASK_PHYSICAL_PAD) != 0u && masks->seq_mask_u8 == nullptr) return false;
+  *out_mask = masks->seq_mask_u8;
+  return true;
+}
+
+inline bool pair_view_ok(const Tc2TensorView& v, uint64_t T) noexcept {
+  return v.ptr != nullptr && ptr_aligned_to(v.ptr, 16ULL) && v.dtype == TC2_DTYPE_BF16 &&
+         v.rows >= T && v.cols == 128ULL && v.ld == 128ULL &&
+         range_valid(v.ptr, T * 128ULL * sizeof(bf));
+}
+
+inline bool pair_view_ok(const Tc2ConstTensorView& v, uint64_t T) noexcept {
+  return v.ptr != nullptr && ptr_aligned_to(v.ptr, 16ULL) && v.dtype == TC2_DTYPE_BF16 &&
+         v.rows >= T && v.cols == 128ULL && v.ld == 128ULL &&
+         range_valid(v.ptr, T * 128ULL * sizeof(bf));
+}
+
+inline bool valid_eps(float x) noexcept {
+  return std::isfinite(x) && x > 0.0f;
+}
+
+__global__ void __launch_bounds__(256) persist_pad_pair_kernel(
+    const bf* __restrict__ src, bf* __restrict__ dst, int L, int Lp) {
+  constexpr int D = 128;
+  const size_t total = static_cast<size_t>(Lp) * Lp;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+       idx < total; idx += static_cast<size_t>(gridDim.x) * 256) {
+    const int i = static_cast<int>(idx / Lp);
+    const int j = static_cast<int>(idx - static_cast<size_t>(i) * Lp);
+    uint4* dp = reinterpret_cast<uint4*>(dst + idx * D);
+    if (i < L && j < L) {
+      const uint4* sp = reinterpret_cast<const uint4*>(
+          src + (static_cast<size_t>(i) * L + j) * D);
+#pragma unroll
+      for (int c = 0; c < D / 8; ++c) dp[c] = sp[c];
+    } else {
+      const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+      for (int c = 0; c < D / 8; ++c) dp[c] = z;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256) persist_unpad_pair_kernel(
+    const bf* __restrict__ src, bf* __restrict__ dst, int L, int Lp) {
+  constexpr int D = 128;
+  const size_t total = static_cast<size_t>(L) * L;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+       idx < total; idx += static_cast<size_t>(gridDim.x) * 256) {
+    const int i = static_cast<int>(idx / L);
+    const int j = static_cast<int>(idx - static_cast<size_t>(i) * L);
+    const uint4* sp = reinterpret_cast<const uint4*>(
+        src + (static_cast<size_t>(i) * Lp + j) * D);
+    uint4* dp = reinterpret_cast<uint4*>(dst + idx * D);
+#pragma unroll
+    for (int c = 0; c < D / 8; ++c) dp[c] = sp[c];
+  }
+}
+
+__global__ void __launch_bounds__(64) persist_pad_mask_keep_kernel(
+    const uint8_t* __restrict__ m_in, uint8_t* __restrict__ m_out,
+    const uint8_t* __restrict__ k_in, uint8_t* __restrict__ k_out,
+    int L, int Lp) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < Lp) {
+    m_out[i] = (i < L) ? (m_in ? m_in[i] : 1u) : 0u;
+    if (k_out) {
+      for (int c = 0; c < 128; ++c) {
+        k_out[static_cast<size_t>(i) * 128 + c] =
+            (i < L && k_in) ? k_in[static_cast<size_t>(i) * 128 + c] : 0u;
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256) persist_zero_tri_tail_kernel(
+    bf* __restrict__ tri, int L, int Ls) {
+  const int tail = Ls - L;
+  if (tail <= 0) return;
+  const size_t total = static_cast<size_t>(128) * static_cast<size_t>(L) *
+                       static_cast<size_t>(tail);
+  const bf z = __float2bfloat16_rn(0.0f);
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+       idx < total; idx += static_cast<size_t>(gridDim.x) * 256) {
+    const size_t row = idx / static_cast<size_t>(tail);
+    const int j = L + static_cast<int>(idx - row * static_cast<size_t>(tail));
+    tri[row * static_cast<size_t>(Ls) + static_cast<size_t>(j)] = z;
+  }
+}
+
+inline cudaError_t bmm_bf16_ld(
+    cublasHandle_t h, cublasOperation_t opA, cublasOperation_t opB,
+    const bf* A, const bf* B, bf* C, int L, int Ls, int batch) {
+  const float alpha = 1.0f, beta = 0.0f;
+  const long long stride = static_cast<long long>(L) * static_cast<long long>(Ls);
+  const cublasStatus_t st = cublasGemmStridedBatchedEx(
+      h, opA, opB, L, L, L,
+      &alpha, A, CUDA_R_16BF, Ls, stride,
+      B, CUDA_R_16BF, Ls, stride,
+      &beta, C, CUDA_R_16BF, Ls, stride,
+      batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+  return (st == CUBLAS_STATUS_SUCCESS) ? cudaSuccess : cudaErrorUnknown;
+}
+
+inline bool k2_tma_available() noexcept {
+  return tc2_sm90_tm_k2_tma_enabled != nullptr &&
+         tc2_sm90_tm_k2_tma_enabled() != 0;
+}
+
 cudaError_t warmup_persist_impl(int dev) {
   if (dev >= 0) {
     cudaError_t e = cudaSetDevice(dev);
     if (e != cudaSuccess) return e;
   }
   cudaError_t e = cudaSuccess;
+  cudaFuncAttributes attr{};
+  for (const void* kp : {
+           reinterpret_cast<const void*>(persist_pad_pair_kernel),
+           reinterpret_cast<const void*>(persist_unpad_pair_kernel),
+           reinterpret_cast<const void*>(persist_pad_mask_keep_kernel),
+           reinterpret_cast<const void*>(persist_zero_tri_tail_kernel)}) {
+    if ((e = cudaFuncGetAttributes(&attr, kp)) != cudaSuccess) return e;
+  }
   if ((e = ensure_smem(tm_persist_k1, k1_p::SMEM)) != cudaSuccess) return e;
 
   if ((e = ensure_smem(tm_persist_k3<true,  false, false>, k3_p::SMEM)) != cudaSuccess) return e;
@@ -176,6 +511,11 @@ cudaError_t warmup_persist_impl(int dev) {
 #undef W_B7_DBW
     }
   }
+  int eff_dev = dev;
+  if (eff_dev < 0) {
+    if ((e = cudaGetDevice(&eff_dev)) != cudaSuccess) return e;
+  }
+  if ((e = afm::cuda::ScopedCublasHandle::warmup(eff_dev)) != cudaSuccess) return e;
   return cudaSuccess;
 }
 
@@ -583,7 +923,6 @@ int tc2_sm90_tm_persist_enabled(void) {
 }
 
 int tc2_sm90_tm_persist_warmup(int dev) {
-  if (!tc2_sm90_tm_persist_enabled()) return 0;
   return (tc2_tm_persist_sm90::warmup_persist_impl(dev) == cudaSuccess) ? 0 : 6;
 }
 
@@ -726,6 +1065,408 @@ int tc2_sm90_tm_persist_b7_ab(
 }
 
 }  // extern "C"
+
+namespace tc2::trunk {
+
+Tc2Status tc2_sm90a_trimul_persist_fwd(const Tc2TriMulFwdArgs* args) {
+  using namespace tc2_tm_persist_sm90;
+  if (!args || !args->ctx || !args->dims || !args->weights) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if ((args->keep_u8 == nullptr) != (args->keep_rate_ptr == nullptr)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (args->keep_rate_ptr && !ptr_aligned_to(args->keep_rate_ptr, 4ULL)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (!valid_eps(args->eps_in) || !valid_eps(args->eps_out)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (args->dims->C_z != 128u || args->dims->L == 0u || args->dims->L > 16384u) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const int L = static_cast<int>(args->dims->L);
+  const uint64_t T = static_cast<uint64_t>(L) * static_cast<uint64_t>(L);
+  if (!pair_view_ok(args->z_in, T) || !pair_view_ok(args->z_out, T)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const uint8_t* m_in = nullptr;
+  if (!extract_seq_mask(args->masks, args->dims->L, &m_in)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (m_in && !range_valid(m_in, static_cast<uint64_t>(L))) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (args->keep_u8 && !range_valid(args->keep_u8, static_cast<uint64_t>(L) * 128ULL)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const int outgoing = args->outgoing ? 1 : 0;
+  const int dir_idx = outgoing ? 0 : 1;
+  PersistWeights w{};
+  uint64_t total_slab_bytes = 0ULL;
+  uint32_t w_blk_idx = 0u;
+  bool raw_blk = false;
+  if (!unpack_persist_weights(
+          args->ctx, args->dims, args->weights, outgoing, &w,
+          &total_slab_bytes, &w_blk_idx, &raw_blk)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+
+  const bool need_pad = (L < 64);
+  const bool need_scratch = (args->save_for_bwd == 0u) || need_pad;
+  const int L_eff = need_pad ? 64 : L;
+  const int Ls = round_up_8(L_eff);
+  if (!valid_shape(L_eff, Ls)) return TC2_ERR_INVALID_ARG;
+  const uint64_t z_bytes = T * 128ULL * sizeof(bf);
+  const uint64_t T_s = static_cast<uint64_t>(L_eff) * static_cast<uint64_t>(Ls);
+  const uint64_t planes_bytes = T_s * 256ULL * sizeof(bf);
+  const uint64_t tri_bytes = T_s * 128ULL * sizeof(bf);
+  uint64_t pl_span = planes_bytes;
+  uint64_t tri_span = tri_bytes;
+
+  if (need_scratch) {
+    if (!args->ctx->scratch_ptr) return TC2_ERR_OOM;
+    if (!ptr_aligned_to(args->ctx->scratch_ptr, TC2_CACHE_ALIGN)) return TC2_ERR_INVALID_ARG;
+    if (!range_valid(args->ctx->scratch_ptr, args->ctx->scratch_bytes)) return TC2_ERR_INVALID_ARG;
+  }
+  PersistScratchBump sc{static_cast<uint8_t*>(args->ctx->scratch_ptr), args->ctx->scratch_bytes, 0ULL};
+  bf* planes = nullptr;
+  bf* tri = nullptr;
+  if (args->save_for_bwd != 0u) {
+    if (!args->tape) return TC2_ERR_INVALID_ARG;
+    if (!raw_blk) {
+      if (!validate_block_tape(args->ctx, args->dims, args->tape, w_blk_idx)) {
+        return TC2_ERR_INVALID_ARG;
+      }
+    } else if (args->tape->block_index != w_blk_idx) {
+      return TC2_ERR_INVALID_ARG;
+    }
+    const Tc2TapeSlice& pl_sl = args->tape->tm_planes[dir_idx];
+    const Tc2TapeSlice& tr_sl = args->tape->tm_tri[dir_idx];
+    if (!slice_in_bounds(args->ctx, pl_sl, planes_bytes) ||
+        !slice_in_bounds(args->ctx, tr_sl, tri_bytes)) {
+      return TC2_ERR_OOM;
+    }
+    auto* tape_u8 = static_cast<uint8_t*>(args->ctx->tape_base);
+    planes = reinterpret_cast<bf*>(tape_u8 + pl_sl.offset);
+    tri = reinterpret_cast<bf*>(tape_u8 + tr_sl.offset);
+    pl_span = pl_sl.bytes;
+    tri_span = tr_sl.bytes;
+  } else {
+    planes = sc.take<bf>(T_s * 256ULL);
+    tri = sc.take<bf>(T_s * 128ULL);
+    if (!planes || !tri) return TC2_ERR_OOM;
+  }
+
+  constexpr uint64_t Tp = 64ULL * 64ULL;
+  constexpr uint64_t pad_pair_bytes = Tp * 128ULL * sizeof(bf);
+  const bool has_drop = (args->keep_u8 != nullptr);
+  bf* z_pad = nullptr;
+  bf* o_pad = nullptr;
+  uint8_t* m_pad = nullptr;
+  uint8_t* k_pad = nullptr;
+  if (need_pad) {
+    z_pad = sc.take<bf>(Tp * 128ULL);
+    // When !save_for_bwd, planes (2 MiB) is dead before K3 writes o_pad (1 MiB).
+    o_pad = (args->save_for_bwd != 0u) ? sc.take<bf>(Tp * 128ULL) : planes;
+    m_pad = sc.take<uint8_t>(64ULL);
+    k_pad = has_drop ? sc.take<uint8_t>(64ULL * 128ULL) : nullptr;
+    if (!z_pad || !o_pad || !m_pad || (has_drop && !k_pad)) return TC2_ERR_OOM;
+  }
+  const LiveRange ranges[] = {
+      {args->z_in.ptr, z_bytes, false},
+      {args->z_out.ptr, z_bytes, true},
+      {planes, pl_span, true},
+      {tri, tri_span, true},
+      {z_pad, need_pad ? pad_pair_bytes : 0ULL, true},
+      // Skip separate o_pad entry when it intentionally aliases planes (!save_for_bwd && need_pad).
+      {o_pad, (need_pad && args->save_for_bwd != 0u) ? pad_pair_bytes : 0ULL, true},
+      {m_pad, need_pad ? 64ULL : 0ULL, true},
+      {k_pad, (need_pad && has_drop) ? (64ULL * 128ULL) : 0ULL, true},
+      {args->ctx->weight_slab_base, total_slab_bytes, false},
+      {m_in, m_in ? static_cast<uint64_t>(L) : 0ULL, false},
+      {args->keep_u8, args->keep_u8 ? (static_cast<uint64_t>(L) * 128ULL) : 0ULL, false},
+      {args->keep_rate_ptr, args->keep_rate_ptr ? static_cast<uint64_t>(sizeof(float)) : 0ULL, false},
+  };
+  if (!validate_live_ranges(ranges, static_cast<int>(sizeof(ranges) / sizeof(ranges[0])))) {
+    return TC2_ERR_INVALID_ARG;
+  }
+
+  const auto stream = static_cast<cudaStream_t>(args->ctx->stream);
+  const int dev = static_cast<int>(args->ctx->device_ordinal);
+  const bf* z_eff = static_cast<const bf*>(args->z_in.ptr);
+  bf* o_eff = static_cast<bf*>(args->z_out.ptr);
+  const uint8_t* m_eff = m_in;
+  const uint8_t* k_eff = args->keep_u8;
+  if (need_pad) {
+    persist_pad_pair_kernel<<<static_cast<unsigned>((Tp + 255ULL) / 256ULL), 256, 0, stream>>>(
+        z_eff, z_pad, L, 64);
+    persist_pad_mask_keep_kernel<<<1, 64, 0, stream>>>(
+        m_in, m_pad, args->keep_u8, k_pad, L, 64);
+    if (cudaGetLastError() != cudaSuccess) return TC2_ERR_CUDA;
+    z_eff = z_pad;
+    o_eff = o_pad;
+    m_eff = m_pad;
+    k_eff = k_pad;
+  }
+
+  if (launch_k1_persist(
+          L_eff, Ls, args->eps_in, z_eff, m_eff,
+          w.w1, w.gi, w.bi, w.bg_bias, w.bp_bias, planes, stream) != 0) {
+    return TC2_ERR_CUDA;
+  }
+
+  const bf* A = planes;
+  const bf* B = planes + 128ULL * T_s;
+  if (L_eff <= 2048 && k2_tma_available() && tc2_sm90_tm_k2_tma_fwd != nullptr) {
+    if (tc2_sm90_tm_k2_tma_fwd(
+            L_eff, Ls, outgoing, A, B, m_eff, tri, 1.0f, stream) != 0) {
+      return TC2_ERR_CUDA;
+    }
+  } else {
+    if (args->ctx->cublas_ws_ptr &&
+        args->ctx->cublas_ws_bytes < afm::cuda::kCublasWsBytes) {
+      return TC2_ERR_INVALID_ARG;
+    }
+    afm::cuda::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
+    if (!ch.get()) return TC2_ERR_CUDA;
+    const cudaError_t err = outgoing
+        ? bmm_bf16_ld(ch.get(), CUBLAS_OP_T, CUBLAS_OP_N, B, A, tri, L_eff, Ls, 128)
+        : bmm_bf16_ld(ch.get(), CUBLAS_OP_N, CUBLAS_OP_T, B, A, tri, L_eff, Ls, 128);
+    if (err != cudaSuccess) return TC2_ERR_CUDA;
+  }
+
+  if (args->save_for_bwd != 0u && Ls > L_eff) {
+    const size_t tail = static_cast<size_t>(Ls - L_eff);
+    const size_t total = static_cast<size_t>(128) * static_cast<size_t>(L_eff) * tail;
+    const unsigned blocks = static_cast<unsigned>(
+        std::min<size_t>((total + 255ULL) / 256ULL, 65535ULL));
+    persist_zero_tri_tail_kernel<<<blocks, 256, 0, stream>>>(tri, L_eff, Ls);
+    if (cudaGetLastError() != cudaSuccess) return TC2_ERR_CUDA;
+  }
+
+  if (launch_k3_persist(
+          L_eff, Ls, args->eps_in, args->eps_out, args->add_residual != 0u, /*save_gp=*/false,
+          tri, z_eff, m_eff, w.wo, w.wgo, w.gi, w.bi, w.go, w.bo_ln,
+          w.bo_bias, w.bgo_bias, k_eff, args->keep_rate_ptr,
+          nullptr, nullptr, o_eff, stream) != 0) {
+    return TC2_ERR_CUDA;
+  }
+
+  if (need_pad) {
+    persist_unpad_pair_kernel<<<static_cast<unsigned>((T + 255ULL) / 256ULL), 256, 0, stream>>>(
+        o_eff, static_cast<bf*>(args->z_out.ptr), L, 64);
+    if (cudaGetLastError() != cudaSuccess) return TC2_ERR_CUDA;
+  }
+  return TC2_OK;
+}
+
+Tc2Status tc2_sm90a_trimul_persist_bwd(const Tc2TriMulBwdArgs* args) {
+  using namespace tc2_tm_persist_sm90;
+  if (!args || !args->ctx || !args->dims || !args->weights || !args->tape) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if ((args->keep_u8 == nullptr) != (args->keep_rate_ptr == nullptr)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (args->keep_rate_ptr && !ptr_aligned_to(args->keep_rate_ptr, 4ULL)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (!valid_eps(args->eps_in) || !valid_eps(args->eps_out)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (args->dims->C_z != 128u || args->dims->L == 0u || args->dims->L > 16384u) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const int L = static_cast<int>(args->dims->L);
+  const uint64_t T = static_cast<uint64_t>(L) * static_cast<uint64_t>(L);
+  if (!pair_view_ok(args->z_in, T) || !pair_view_ok(args->dz_out, T) ||
+      !pair_view_ok(args->dz_in, T)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const uint64_t z_bytes = T * 128ULL * sizeof(bf);
+  const uint8_t* m_in = nullptr;
+  if (!extract_seq_mask(args->masks, args->dims->L, &m_in)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (m_in && !range_valid(m_in, static_cast<uint64_t>(L))) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  if (args->keep_u8 && !range_valid(args->keep_u8, static_cast<uint64_t>(L) * 128ULL)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const int outgoing = args->outgoing ? 1 : 0;
+  const int dir_idx = outgoing ? 0 : 1;
+  PersistWeights w{};
+  uint64_t total_slab_bytes = 0ULL;
+  uint32_t w_blk_idx = 0u;
+  bool raw_blk = false;
+  if (!unpack_persist_weights(
+          args->ctx, args->dims, args->weights, outgoing, &w,
+          &total_slab_bytes, &w_blk_idx, &raw_blk)) {
+    return TC2_ERR_INVALID_ARG;
+  }
+
+  const bool need_pad = (L < 64);
+  const int L_eff = need_pad ? 64 : L;
+  const int Ls = round_up_8(L_eff);
+  if (!valid_shape(L_eff, Ls)) return TC2_ERR_INVALID_ARG;
+  const uint64_t T_eff = static_cast<uint64_t>(L_eff) * static_cast<uint64_t>(L_eff);
+  const uint64_t T_s = static_cast<uint64_t>(L_eff) * static_cast<uint64_t>(Ls);
+  const uint64_t planes_bytes = T_s * 256ULL * sizeof(bf);
+  const uint64_t tri_bytes = T_s * 128ULL * sizeof(bf);
+  const uint64_t ws_s_bytes = T_s * 128ULL * sizeof(bf);
+  const uint64_t dxg_bytes = T_eff * 128ULL * sizeof(bf);
+
+  if (!raw_blk) {
+    if (!validate_block_tape(args->ctx, args->dims, args->tape, w_blk_idx)) {
+      return TC2_ERR_INVALID_ARG;
+    }
+  } else if (args->tape->block_index != w_blk_idx) {
+    return TC2_ERR_INVALID_ARG;
+  }
+  const Tc2TapeSlice& pl_sl = args->tape->tm_planes[dir_idx];
+  const Tc2TapeSlice& tr_sl = args->tape->tm_tri[dir_idx];
+  if (!slice_in_bounds(args->ctx, pl_sl, planes_bytes) ||
+      !slice_in_bounds(args->ctx, tr_sl, tri_bytes)) {
+    return TC2_ERR_OOM;
+  }
+  const auto* tape_u8 = static_cast<const uint8_t*>(args->ctx->tape_base);
+  const bf* planes = reinterpret_cast<const bf*>(tape_u8 + pl_sl.offset);
+  const bf* tri = reinterpret_cast<const bf*>(tape_u8 + tr_sl.offset);
+
+  if (!args->ctx->scratch_ptr) return TC2_ERR_OOM;
+  if (!ptr_aligned_to(args->ctx->scratch_ptr, TC2_CACHE_ALIGN)) return TC2_ERR_INVALID_ARG;
+  if (!range_valid(args->ctx->scratch_ptr, args->ctx->scratch_bytes)) return TC2_ERR_INVALID_ARG;
+  PersistScratchBump sc{static_cast<uint8_t*>(args->ctx->scratch_ptr), args->ctx->scratch_bytes, 0ULL};
+  bf* dt_ws = sc.take<bf>(T_s * 128ULL);
+  bf* dxg_ws = sc.take<bf>(T_eff * 128ULL);
+  bf* dl_ws = sc.take<bf>(T_s * 128ULL);
+  bf* dr_ws = sc.take<bf>(T_s * 128ULL);
+  if (!dt_ws || !dxg_ws || !dl_ws || !dr_ws) return TC2_ERR_OOM;
+
+  constexpr uint64_t Tp = 64ULL * 64ULL;
+  constexpr uint64_t pad_pair_bytes = Tp * 128ULL * sizeof(bf);
+  const bool has_drop = (args->keep_u8 != nullptr);
+  bf* z_pad = nullptr;
+  bf* dy_pad = nullptr;
+  bf* dx_pad = nullptr;
+  uint8_t* m_pad = nullptr;
+  uint8_t* k_pad = nullptr;
+  if (need_pad) {
+    z_pad = sc.take<bf>(Tp * 128ULL);
+    dy_pad = sc.take<bf>(Tp * 128ULL);
+    dx_pad = sc.take<bf>(Tp * 128ULL);
+    m_pad = sc.take<uint8_t>(64ULL);
+    k_pad = has_drop ? sc.take<uint8_t>(64ULL * 128ULL) : nullptr;
+    if (!z_pad || !dy_pad || !dx_pad || !m_pad || (has_drop && !k_pad)) return TC2_ERR_OOM;
+  }
+
+  const LiveRange ranges[] = {
+      {args->z_in.ptr, z_bytes, false},
+      {args->dz_out.ptr, z_bytes, false},
+      {args->dz_in.ptr, z_bytes, true},
+      {planes, pl_sl.bytes, false},
+      {tri, tr_sl.bytes, false},
+      {dt_ws, ws_s_bytes, true},
+      {dxg_ws, dxg_bytes, true},
+      {dl_ws, ws_s_bytes, true},
+      {dr_ws, ws_s_bytes, true},
+      {z_pad, need_pad ? pad_pair_bytes : 0ULL, true},
+      {dy_pad, need_pad ? pad_pair_bytes : 0ULL, true},
+      {dx_pad, need_pad ? pad_pair_bytes : 0ULL, true},
+      {m_pad, need_pad ? 64ULL : 0ULL, true},
+      {k_pad, (need_pad && has_drop) ? (64ULL * 128ULL) : 0ULL, true},
+      {args->ctx->weight_slab_base, total_slab_bytes, false},
+      {m_in, m_in ? static_cast<uint64_t>(L) : 0ULL, false},
+      {args->keep_u8, args->keep_u8 ? (static_cast<uint64_t>(L) * 128ULL) : 0ULL, false},
+      {args->keep_rate_ptr, args->keep_rate_ptr ? static_cast<uint64_t>(sizeof(float)) : 0ULL, false},
+  };
+  if (!validate_live_ranges(ranges, static_cast<int>(sizeof(ranges) / sizeof(ranges[0])))) {
+    return TC2_ERR_INVALID_ARG;
+  }
+
+  const bool add_dz = (args->cotangent.add_dz != 0u);
+  const bool preserve_fp32_res = (args->cotangent.preserve_fp32_res_round != 0u);
+  const auto stream = static_cast<cudaStream_t>(args->ctx->stream);
+  const int dev = static_cast<int>(args->ctx->device_ordinal);
+  const bf* z_eff = static_cast<const bf*>(args->z_in.ptr);
+  const bf* dy_eff = static_cast<const bf*>(args->dz_out.ptr);
+  bf* dx_eff = static_cast<bf*>(args->dz_in.ptr);
+  const uint8_t* m_eff = m_in;
+  const uint8_t* k_eff = args->keep_u8;
+  if (need_pad) {
+    persist_pad_pair_kernel<<<static_cast<unsigned>((Tp + 255ULL) / 256ULL), 256, 0, stream>>>(
+        z_eff, z_pad, L, 64);
+    persist_pad_pair_kernel<<<static_cast<unsigned>((Tp + 255ULL) / 256ULL), 256, 0, stream>>>(
+        dy_eff, dy_pad, L, 64);
+    if (add_dz) {
+      persist_pad_pair_kernel<<<static_cast<unsigned>((Tp + 255ULL) / 256ULL), 256, 0, stream>>>(
+          dx_eff, dx_pad, L, 64);
+    }
+    persist_pad_mask_keep_kernel<<<1, 64, 0, stream>>>(
+        m_in, m_pad, args->keep_u8, k_pad, L, 64);
+    if (cudaGetLastError() != cudaSuccess) return TC2_ERR_CUDA;
+    z_eff = z_pad;
+    dy_eff = dy_pad;
+    dx_eff = dx_pad;
+    m_eff = m_pad;
+    k_eff = k_pad;
+  }
+
+  // Always recompute g_out/y_proj so bwd matches fwd (which runs save_gp=false).
+  if (launch_b1_recomp_persist(
+          L_eff, Ls, args->eps_in, args->eps_out, tri, z_eff, dy_eff, m_eff,
+          w.wo, w.wgo, w.gi, w.bi, w.go, w.bo_ln, w.bo_bias, w.bgo_bias,
+          k_eff, args->keep_rate_ptr, dt_ws, dxg_ws, stream) != 0) {
+    return TC2_ERR_CUDA;
+  }
+
+  const bf* A = planes;
+  const bf* B = planes + 128ULL * T_s;
+  if (L_eff <= 2048 && k2_tma_available() && tc2_sm90_tm_b2_tma_joint_dadb != nullptr) {
+    if (tc2_sm90_tm_b2_tma_joint_dadb(
+            L_eff, Ls, outgoing, dt_ws, A, B, m_eff, dl_ws, dr_ws, 1.0f, stream) != 0) {
+      return TC2_ERR_CUDA;
+    }
+  } else {
+    if (args->ctx->cublas_ws_ptr &&
+        args->ctx->cublas_ws_bytes < afm::cuda::kCublasWsBytes) {
+      return TC2_ERR_INVALID_ARG;
+    }
+    afm::cuda::ScopedCublasHandle ch(dev, stream, args->ctx->cublas_ws_ptr);
+    if (!ch.get()) return TC2_ERR_CUDA;
+    cudaError_t err = cudaSuccess;
+    if (outgoing) {
+      err = bmm_bf16_ld(ch.get(), CUBLAS_OP_N, CUBLAS_OP_N, B, dt_ws, dl_ws, L_eff, Ls, 128);
+      if (err == cudaSuccess) {
+        err = bmm_bf16_ld(ch.get(), CUBLAS_OP_N, CUBLAS_OP_T, A, dt_ws, dr_ws, L_eff, Ls, 128);
+      }
+    } else {
+      err = bmm_bf16_ld(ch.get(), CUBLAS_OP_T, CUBLAS_OP_N, dt_ws, B, dl_ws, L_eff, Ls, 128);
+      if (err == cudaSuccess) {
+        err = bmm_bf16_ld(ch.get(), CUBLAS_OP_N, CUBLAS_OP_N, dt_ws, A, dr_ws, L_eff, Ls, 128);
+      }
+    }
+    if (err != cudaSuccess) return TC2_ERR_CUDA;
+  }
+
+  if (launch_b7_persist(
+          L_eff, Ls, args->eps_in, args->add_residual != 0u, add_dz,
+          preserve_fp32_res, z_eff, dxg_ws, planes, dl_ws, dr_ws, dy_eff,
+          m_eff, w.w1, w.gi, w.bi, w.bg_bias, dx_eff, stream) != 0) {
+    return TC2_ERR_CUDA;
+  }
+
+  if (need_pad) {
+    persist_unpad_pair_kernel<<<static_cast<unsigned>((T + 255ULL) / 256ULL), 256, 0, stream>>>(
+        dx_eff, static_cast<bf*>(args->dz_in.ptr), L, 64);
+    if (cudaGetLastError() != cudaSuccess) return TC2_ERR_CUDA;
+  }
+  return TC2_OK;
+}
+
+}  // namespace tc2::trunk
 
 #ifdef TC2_SM90A_TM_PERSIST_TEST_API
 #define TMP_EXPORT __attribute__((visibility("default")))

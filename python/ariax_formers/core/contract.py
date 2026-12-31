@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Strict call-contract binding, output-structure checks, and dispatch telemetry.
 
 Pure standard-library at import time: ZERO eager ``jax``, ``torch``, or ``numpy``
@@ -32,6 +32,8 @@ _VERIFY_DISABLE_KERNEL_KWARGS: dict[str, Any] = {
     "use_cuequivariance_triangle_multiplicative_update": False,
     "use_cuequivariance_triangle_attention": False,
     "use_cueq_triangle_attn": False,
+    "use_cueq_triangle_kernels": False,
+    "use_triton_triangle_kernels": False,
     "use_triton": False,
     "use_triton_kernel": False,
     "use_trifast": False,

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Zero-patch plugin for BindCraft2 (Phase 1)."""
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ class BindCraft2Plugin(Af2PatchPlugin):
     root_package = "bindcraft"
     trigger_modules = (
         "bindcraft.af.alphafold.model.modules_multimer",
+        "bindcraft.af.alphafold.model.modules",
+        "bindcraft.af.alphafold.model.model",
     )
     outer_model_module = "bindcraft.af.alphafold.model.model"
     extra_outer_hooks = ()

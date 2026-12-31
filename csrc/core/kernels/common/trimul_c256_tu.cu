@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Standalone CUDA kernels for:
 //   - TriMul Out (sum_k A_ikc B_jkc) and In (sum_k A_kic B_kjc, explicit SWAP_AB)

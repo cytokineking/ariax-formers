@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 
 #include "tc2_tape_planner.hpp"
 
@@ -115,13 +115,7 @@ bool checked_mxfp8_elems_bytes(uint64_t n_elems, uint64_t* out_bytes) noexcept {
   return true;
 }
 
-uint32_t resolve_ta_y_cols(uint32_t arch_id, uint8_t ta_layout_mode) noexcept {
-  if (is_sm90_family(arch_id)) {
-    return 512u;
-  }
-  if (ta_layout_mode == 1u) return 512u;
-  if (ta_layout_mode == 2u) return 520u;
-  // Auto default: 512-col TriAttn layout on all architectures (520 cols via explicit mode=2).
+uint32_t resolve_ta_y_cols(uint32_t /*arch_id*/, uint8_t /*ta_layout_mode*/) noexcept {
   return 512u;
 }
 
@@ -363,7 +357,7 @@ struct ArchGeometry {
   uint64_t ta_o_unpad_mxfp8_bytes = 0;
   uint64_t ta_lse_unpad_bytes = 0;  // T2Z sm_90a: L * round_up(L, 4) * 4 * 4
   uint64_t ta_st_bytes = 0;     // 8 * ta_T_y on SM80-family, 0 on SM90A
-  uint64_t ta_qkvg_bytes = 0;       // ta_T_y * ta_y_cols * 2 (512 or 520 BF16 cols; replay/fwd arena)
+  uint64_t ta_qkvg_bytes = 0;       // ta_T_y * ta_y_cols * 2 (512 BF16 cols; replay/fwd arena)
   uint64_t ta_qkvg_tape_bytes = 0;  // sm_120a L>512 ta_v6 stores K,V only (256 BF16 cols = 2*pair)
   uint64_t ta_bias_bytes = 0;
   uint64_t pt_1bit_bytes = 0;
@@ -760,7 +754,7 @@ bool compute_arch_geometry(
         (s1_nops && (L % 8u) != 0u);
     // Compact Ls=round_up(L, 16) for Hopper 128<=L<=208 && L%8==0 (W4-2/W4-2B/C4), and on
     // guaranteed S1/C4 long-L routes (256<L<=2048 && L%8==0, e.g. 800->800 instead of 832).
-    // Legacy/v6/non-S1 L>640 keep round_up(L, 64) for foldjet_adapters_sm90_tu.cu safety.
+    // Legacy/v6/non-S1 L>640 keep round_up(L, 64) for SM90A TriAttn safety.
     const bool compact_pad16 =
         (L >= 128u && L <= 208u && (L % 8u) == 0u) ||
         (s1_nops && (L % 8u) == 0u) ||
@@ -825,7 +819,7 @@ bool compute_arch_geometry(
     g->tm_gs_bytes = bw_tm_nops ? 0ULL : g->tm_tri_bytes;
   }
 
-  // TriAttn saved slices (padded ta_T_y geometry, 512 vs 520 BF16 cols).
+  // TriAttn saved slices (padded ta_T_y geometry, 512 BF16 cols).
   if (!checked_mul3(g->ta_T_y, kPairCh, kBf16Bytes, &g->ta_o_bytes) ||
       !checked_mxfp8_elems_bytes(g->ta_o_bytes / kBf16Bytes, &g->ta_o_mxfp8_bytes)) {
     return false;
@@ -841,7 +835,7 @@ bool compute_arch_geometry(
   // W8-BW-2 R2 / W10C: compact ta_qkvg (256 BF16 cols = K,V only) whenever ta_v6 dispatch is
   // guaranteed (!sm90, ta_y_cols==512, main Evoformer num_blocks > TC2_MAX_EXTRA_MSA_BLOCKS,
   // padded L in [320, 1920] & %16==0, db_atomic enabled, TC2_TRUNK_BW_TA_LEGACY!=1; opt out of
-  // 320..512 via TC2_TRUNK_TA_KV_ONLY_320=0). Extra-MSA (<=4 blocks), ta_s_pad=520, L=2048,
+  // 320..512 via TC2_TRUNK_TA_KV_ONLY_320=0). Extra-MSA (<=4 blocks), L=2048,
   // ta_db_atomic_mode=2, and legacy mode keep full 4x width.
   // Keep g->ta_qkvg_bytes at ta_y_cols so replay_base / fwd arena match evoformer_48.cpp & L=1408 T1.
   const bool legacy_ta = bw_ta_legacy_env();
@@ -1051,14 +1045,14 @@ bool compute_block_peak_scratch_bytes(
     AlignedBump tm_ws(0);
     IntervalLivenessVerifier ver_tm;
     if (g.sm90) {
-      // foldjet_ops.py:624-627: out + planes + tri (all sized on padded tm_T).
+      // Out + planes + tri (all sized on padded tm_T).
       if (!tm_ws.alloc(g.tm_tri_bytes, &s, &ver_tm, "sm90_fwd_tm_out") ||
           !tm_ws.alloc(g.tm_planes_bytes, &s, &ver_tm, "sm90_fwd_tm_planes") ||
           !tm_ws.alloc(g.tm_tri_bytes, &s, &ver_tm, "sm90_fwd_tm_tri")) {
         return false;
       }
     } else {
-      // foldjet_ops.py:487-491: out + planes + x + st_in + st_out (all sized on padded tm_T).
+      // Out + planes + x + st_in + st_out (all sized on padded tm_T).
       if (!tm_ws.alloc(g.tm_tri_bytes, &s, &ver_tm, "sm80_fwd_tm_out") ||
           !tm_ws.alloc(g.tm_planes_bytes, &s, &ver_tm, "sm80_fwd_tm_planes") ||
           !tm_ws.alloc(g.tm_tri_bytes, &s, &ver_tm, "sm80_fwd_tm_tri") ||
@@ -1073,7 +1067,7 @@ bool compute_block_peak_scratch_bytes(
     AlignedBump ta_ws(0);
     IntervalLivenessVerifier ver_ta;
     if (g.sm90) {
-      // foldjet_ops.py:931-944: out + qkvg + sbias + o + lse + flags/sched/fix/any_live.
+      // Out + qkvg + sbias + o + lse + flags/sched/fix/any_live.
       uint64_t half_l = 0;
       uint64_t ntasks = 0;
       uint64_t fix_bytes = 0;
@@ -1095,8 +1089,8 @@ bool compute_block_peak_scratch_bytes(
         return false;
       }
     } else {
-      // foldjet_ops.py:797-802 + worst-case foldjet_triattn_ffi.cu:97-116 forward arena
-      // (covers unfused !F1/!F3 and split modes: max(xh[136], ayo[128]) + yo[128] + split[8] + any_live).
+      // Worst-case forward arena (covers unfused !F1/!F3 and split modes:
+      // max(xh[136], ayo[128]) + yo[128] + split[8] + any_live).
       uint64_t xh_bytes = 0;
       uint64_t split_bytes = 0;
       if (!checked_mul3(g.ta_T_y, 136ULL, kBf16Bytes, &xh_bytes) ||
@@ -1293,7 +1287,7 @@ bool compute_block_peak_scratch_bytes(
   const uint64_t replay_base = persistent.bytes_used();
   if (persistent_ver.verify(replay_base) != TC2_OK) return false;
 
-  // Phase A: TriMul backward workspace (exact FoldJet buffers incl. checked partials).
+  // Phase A: TriMul backward workspace, including checked partial buffers.
   uint64_t tm_ws_bytes = 0;
   {
     AlignedBump b(replay_base);
@@ -1327,7 +1321,7 @@ bool compute_block_peak_scratch_bytes(
     if (v.verify(b.bytes_used(), nullptr, replay_base) != TC2_OK) return false;
   }
 
-  // Phase B: TriAttn backward workspace (exact foldjet_triattn_ffi.cu:118-147).
+  // Phase B: TriAttn backward workspace.
   uint64_t ta_ws_bytes = 0;
   {
     AlignedBump b(replay_base);
@@ -1823,7 +1817,7 @@ Tc2Status plan_trunk_tape_graded_t2z_cpp(
   if (req.L == 0 || req.N_msa == 0 || req.N_msa > kDeepMsaMaxS || req.num_blocks == 0 ||
       req.num_blocks > TC2_MAX_EVOFORMER_BLOCKS || req.preset > TC2_TAPE_TIER_AUTO ||
       req.graded_full_blocks > req.num_blocks || req.opm_first > 1u ||
-      req.ta_layout_mode > 2u || req.ta_db_atomic_mode > 2u ||
+      req.ta_layout_mode > 1u || req.ta_db_atomic_mode > 2u ||
       req.fp8_tape_mode > TC2_FP8_TAPE_MODE_HYBB_PLUS_MXFP8) {
     return TC2_ERR_INVALID_ARG;
   }
@@ -2472,8 +2466,8 @@ bool compute_harness_extra_scratch_bytes_checked(
       return false;
     }
   }
-  // Extra pair buffer for SM90A FoldJet dropout wrapper (L < 128 or L > 256)
-  // and FULL_EVO wrapper paths (L > 256), applying to BOTH PAIR_ONLY & FULL_EVO.
+  // Reserve an extra pair buffer for SM90A dropout outside L = 128..256
+  // and for FULL_EVO on all architectures when L > 256.
   if ((sm90 && (L < 128u || L > 256u)) || (mode == 1u && L > 256u)) {
     if (!CheckedOffset::checked_add(extra, pair_b, &extra)) {
       return false;
@@ -2571,15 +2565,11 @@ Tc2Status verify_tape_plan_cpp(const Tc2TapePlan& plan, std::string* err_out) {
       return TC2_ERR_INVALID_ARG;
     }
 
-    const uint8_t ta_layout_mode = (b.ta_y_cols == 512u) ? 1u : ((b.ta_y_cols == 520u) ? 2u : 99u);
-    if (ta_layout_mode == 99u) {
-      if (err_out) *err_out = "invalid ta_y_cols";
+    if (b.ta_y_cols != 512u) {
+      if (err_out) *err_out = "ta_y_cols must be 512";
       return TC2_ERR_INVALID_ARG;
     }
-    if (is_sm90_family(plan.arch_id) && b.ta_y_cols != 512u) {
-      if (err_out) *err_out = "SM90A requires ta_y_cols == 512";
-      return TC2_ERR_INVALID_ARG;
-    }
+    const uint8_t ta_layout_mode = 1u;
     const uint8_t db_mode = b.db_atomic ? 1u : 2u;
 
     ArchGeometry g{};

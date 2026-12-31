@@ -9,15 +9,11 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
-import jax
-import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from ariax_formers.core.paths import csrc_root
 from ariax_formers.jax import build as trunk_build
-from ariax_formers.jax import prng_pack
-from ariax_formers.jax import trunk_ops
 from ariax_formers.plugins import _af2_common as af2c
 
 
@@ -36,6 +32,8 @@ def _available_cxx_compilers() -> list[str]:
 
 
 def _make_evo_cfg(*, opm_first: bool = True):
+    from ariax_formers.jax import prng_pack
+
     return SimpleNamespace(
         outer_product_mean=SimpleNamespace(first=opm_first, num_outer_channel=32, dropout_rate=0.0),
         msa_row_attention_with_pair_bias=SimpleNamespace(num_head=8, dropout_rate=prng_pack.RATE_MSA_ROW),
@@ -390,6 +388,9 @@ def test_p2a_cuda_stub_and_trunk_ffi_31_handlers(tmp_path):
             )
 
     # Real-JAX trunk_ffi.cpp compile + nm audit + exact 31/31 handlers.
+    pytest.importorskip("jax.ffi")
+    from ariax_formers.jax import trunk_ops
+
     jax_inc = subprocess.check_output(
         [sys.executable, "-c", "import jax.ffi; print(jax.ffi.include_dir())"],
         text=True,
@@ -446,7 +447,10 @@ def test_p2a_kernel_static_contracts():
 
 def test_p2a_python_eligibility_and_try_run(monkeypatch):
     """Verify native_trunk_eligible and try_run_native_evoformer_stack deep-MSA T0 gates."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
     from ariax_formers.core import cuda_env as _cuda_env
+    from ariax_formers.jax import trunk_ops
 
     monkeypatch.setattr(trunk_ops, "native_trunk_enabled", lambda: True)
     monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
@@ -532,6 +536,8 @@ def test_p2a_python_eligibility_and_try_run(monkeypatch):
 
 def test_p2a_harness_routing_multimer_monomer_and_fallbacks(monkeypatch):
     """_af2_common routes S=128 inference to full 48-block T0 Evoformer and falls back cleanly on train/grad."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
     from ariax_formers.plugins._slab_cache import PackedModelSlabs, trace_slab_scope
 
     monkeypatch.delenv("AFM_DEEP_MSA_T0", raising=False)

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Standalone TriMul Out/In (C_z, C_z_mid % 64 == 0 in [64, 512], asymmetric C_mid,
 // explicit SWAP_AB, odd-L>=127 zero-padded contraction grid, optional in-place E4M3 t2

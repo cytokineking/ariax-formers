@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Tier-1 PyTorch API for Invariant Point Attention (IPA).
 
 Matches the Wave 14 Track W14-A native tensor contracts:
@@ -581,6 +581,7 @@ def _try_native_ipa_fwd(
     raw_head_weights: bool,
     eps: float,
     allow_mps: bool = True,
+    write_lse: bool = False,
 ) -> Any | None:
     if (
         float(logit_scale_scalar) == 0.0
@@ -597,8 +598,17 @@ def _try_native_ipa_fwd(
     if dev.type == "mps":
         if not allow_mps:
             return None
+        s_dt = q_scalar.dtype
+        if s_dt not in (torch.float32, torch.bfloat16):
+            return None
         for t in all_tensors:
-            if t is not None and (t.device.type != "mps" or t.device != dev or t.dtype != torch.float32):
+            if t is not None and (t.device.type != "mps" or t.device != dev):
+                return None
+        for t in (q_scalar, k_scalar, v_scalar, pair_bias, z):
+            if t is not None and t.dtype != s_dt:
+                return None
+        for t in (q_pts, k_pts, v_pts, rot, trans, head_weights):
+            if t is not None and t.dtype != torch.float32:
                 return None
         if q_scalar.ndim < 3 or v_scalar.ndim < 3 or q_pts.ndim < 4 or v_pts.ndim < 4:
             return None
@@ -612,14 +622,14 @@ def _try_native_ipa_fwd(
         n_vp = int(v_pts.shape[-2])
         c_z = int(z.shape[-1]) if z is not None else 0
         b_flat = math.prod(lead) if lead else 1
-        if b_flat <= 0 or n <= 0:
+        if b_flat <= 0 or b_flat > 65535 or n <= 0 or n > 4096:
             return None
         if not (
             1 <= h <= 32
             and 1 <= c_h <= 64
             and c_v == c_h
             and 0 <= n_qp <= 16
-            and 1 <= n_vp <= 16
+            and 0 <= n_vp <= 16
             and 0 <= c_z <= 256
         ):
             return None
@@ -643,12 +653,17 @@ def _try_native_ipa_fwd(
         except Exception:
             return None
         afm_backend = _afm_backends.configured_backend()
-        if afm_backend in ("cuda", "tpu"):
+        if afm_backend in ("cuda", "tpu", "cpu"):
             return None
         if not _mps_dispatch.is_mps_native_available(
             auto_build=True,
             require_experimental_flag=(afm_backend == "auto"),
         ):
+            return None
+        ext = _mps_dispatch._get_ext(require=False, auto_build=False)
+        if ext is None or not hasattr(ext, "ipa_fwd_v2"):
+            return None
+        if write_lse and not hasattr(ext, "ipa_bwd_v2"):
             return None
 
         def _flat(t: Any | None) -> Any | None:
@@ -666,36 +681,50 @@ def _try_native_ipa_fwd(
                 return t.reshape(*lead, *t.shape[1:])
             return t
 
+        mask_f = (
+            _mask_pos_bool(torch, _flat(mask)).to(torch.float32)
+            if mask is not None
+            else None
+        )
+        flags = 0
+        if s_dt == torch.bfloat16:
+            flags |= _mps_dispatch.IPA_V2_FLAG_BF16_IO
+        if pair_bias is not None:
+            flags |= _mps_dispatch.IPA_V2_FLAG_HAS_PAIR_BIAS
+        if z is not None and c_z > 0:
+            flags |= _mps_dispatch.IPA_V2_FLAG_HAS_PAIR_VAL
+        if mask_f is not None:
+            flags |= _mps_dispatch.IPA_V2_FLAG_HAS_MASK
+        if raw_head_weights:
+            flags |= _mps_dispatch.IPA_V2_FLAG_RAW_HEAD_W
         try:
-            res = _mps_dispatch.flash_ipa_fwd(
+            res = _mps_dispatch.ipa_fwd_v2_native(
                 _flat(q_scalar),
                 _flat(k_scalar),
                 _flat(v_scalar),
-                _flat(v_pts),
-                _flat(rot),
-                _flat(trans),
-                head_weights.contiguous(),
                 q_pts=_flat(q_pts) if n_qp > 0 else None,
                 k_pts=_flat(k_pts) if n_qp > 0 else None,
+                v_pts=_flat(v_pts) if n_vp > 0 else None,
+                rot=_flat(rot) if (n_qp > 0 or n_vp > 0) else None,
+                trans=_flat(trans) if (n_qp > 0 or n_vp > 0) else None,
+                head_w=head_weights.contiguous() if n_qp > 0 else None,
                 pair_bias=_flat(pair_bias),
-                z=_flat(z),
-                mask=_flat(mask),
-                raw_head_weights=bool(raw_head_weights),
-                no_pair_term_scale=False,
-                write_pts_norm=True,
-                write_lse=False,
-                logit_scale_scalar=float(logit_scale_scalar),
-                logit_scale_point=float(logit_scale_point),
-                logit_scale_pair=float(logit_scale_pair),
-                norm_eps=float(eps),
+                z=_flat(z) if c_z > 0 else None,
+                mask=mask_f,
+                flags=flags,
+                s_sc=float(logit_scale_scalar),
+                s_pt=float(logit_scale_point),
+                s_pr=float(logit_scale_pair),
+                eps=float(eps),
+                write_lse=bool(write_lse),
             )
-            if isinstance(res, (tuple, list)) and len(res) >= 4:
+            if isinstance(res, (tuple, list)) and len(res) >= 5:
                 out_s = _unflat(res[0])
                 out_pl = _unflat(res[1])
                 out_pn = _unflat(res[2])
-                out_p = _unflat(res[3]) if z is not None else None
-                extras = tuple(_unflat(extra) for extra in res[4:])
-                return (out_s, out_pl, out_pn, out_p, *extras)
+                out_p = _unflat(res[3]) if (z is not None and c_z > 0) else None
+                lse = res[4]
+                return ("mps_v2", flags, mask_f, out_s, out_pl, out_pn, out_p, lse)
             return None
         except Exception:
             return None
@@ -816,6 +845,7 @@ def _get_ipa_autograd_fn() -> type:
             ctx.has_z = z_eff is not None
             ctx.has_mask = mask is not None
             ctx.used_native = False
+            ctx.used_mps_v2 = False
 
             if n == 0:
                 out_s = q_scalar.new_zeros((*lead, 0, h, c_v))
@@ -848,16 +878,41 @@ def _get_ipa_autograd_fn() -> type:
                 logit_scale_pair=s_pair,
                 raw_head_weights=bool(raw_head_weights),
                 eps=float(eps),
-                allow_mps=not needs_any_grad,
+                allow_mps=True,
+                write_lse=needs_any_grad,
             )
             if (
-                native_res is not None
-                and q_scalar.device.type == "mps"
-                and not needs_any_grad
-                and isinstance(native_res, (tuple, list))
-                and len(native_res) >= 4
+                isinstance(native_res, tuple)
+                and len(native_res) == 8
+                and native_res[0] == "mps_v2"
             ):
-                return native_res[0], native_res[1], native_res[2], (native_res[3] if z_eff is not None else None)
+                _, mps_flags, mask_f, out_s, out_pl, out_pn, out_p, lse = native_res
+                if n_vp == 0:
+                    ctx.mark_non_differentiable(out_pl, out_pn)
+                if needs_any_grad:
+                    ctx.used_mps_v2 = True
+                    ctx.mps_flags = int(mps_flags)
+                    ctx.b_flat = b
+                    ctx.lead_ndim = len(lead)
+                    ctx.shapes = (
+                        tuple(q_scalar.shape),
+                        tuple(k_scalar.shape),
+                        tuple(v_scalar.shape),
+                        tuple(q_pts.shape),
+                        tuple(k_pts.shape),
+                        tuple(v_pts.shape),
+                        tuple(rot.shape),
+                        tuple(trans.shape),
+                        tuple(head_weights.shape),
+                        tuple(pair_bias.shape) if pair_bias is not None else None,
+                        tuple(z_eff.shape) if z_eff is not None else None,
+                    )
+                    ctx.save_for_backward(
+                        q_scalar, k_scalar, v_scalar, q_pts, k_pts, v_pts,
+                        rot, trans, head_weights, pair_bias, z_eff, mask_f,
+                        out_s, out_pl, out_pn, lse,
+                    )
+                return out_s, out_pl, out_pn, out_p
             if native_res is not None and _get_native_op("ipa_bwd") is not None:
                 if isinstance(native_res, (tuple, list)) and len(native_res) >= 4:
                     out_s, out_pl, out_pn, out_p = native_res[0], native_res[1], native_res[2], native_res[3]
@@ -978,6 +1033,72 @@ def _get_ipa_autograd_fn() -> type:
                     for i, t in enumerate(saved)
                 ]
                 return (*grads, None, None, None, None, None, None)
+
+            if ctx.used_mps_v2:
+                from ariax_formers.metal import _mps_dispatch
+
+                (
+                    q_s, k_s, v_s, q_p, k_p, v_p, rot, trans, hw, pb, z_eff, mask_f,
+                    out_s, out_pl, out_pn, lse,
+                ) = ctx.saved_tensors
+                need_mask = 0
+                for i in range(11):
+                    if ctx.needs_input_grad[i]:
+                        need_mask |= 1 << i
+                if need_mask == 0:
+                    return (None,) * 17
+                b_flat = ctx.b_flat
+                lead_ndim = ctx.lead_ndim
+                n_qp = int(q_p.shape[-2])
+                n_vp = int(v_p.shape[-2])
+                c_z = int(z_eff.shape[-1]) if z_eff is not None else 0
+                s_dt = q_s.dtype
+
+                def _flat_b(t: Any | None, dt: Any | None = None) -> Any | None:
+                    if t is None:
+                        return None
+                    tc = t.detach()
+                    if dt is not None and tc.dtype != dt:
+                        tc = tc.to(dt)
+                    tc = tc.contiguous()
+                    return tc if lead_ndim == 1 else tc.reshape(b_flat, *tc.shape[lead_ndim:])
+
+                raw_g = _mps_dispatch.ipa_bwd_v2_native(
+                    _flat_b(q_s),
+                    _flat_b(k_s),
+                    _flat_b(v_s),
+                    lse.detach(),
+                    q_pts=_flat_b(q_p) if n_qp > 0 else None,
+                    k_pts=_flat_b(k_p) if n_qp > 0 else None,
+                    v_pts=_flat_b(v_p) if n_vp > 0 else None,
+                    rot=_flat_b(rot) if (n_qp > 0 or n_vp > 0) else None,
+                    trans=_flat_b(trans) if (n_qp > 0 or n_vp > 0) else None,
+                    head_w=hw.detach().contiguous() if n_qp > 0 else None,
+                    pair_bias=_flat_b(pb),
+                    z=_flat_b(z_eff) if c_z > 0 else None,
+                    mask=mask_f,
+                    out_s=_flat_b(out_s),
+                    out_pts_l=_flat_b(out_pl) if n_vp > 0 else None,
+                    out_pts_n=_flat_b(out_pn) if n_vp > 0 else None,
+                    d_out_s=_flat_b(grad_out_scalar, s_dt),
+                    d_out_pts_l=_flat_b(grad_out_pts_local, torch.float32) if n_vp > 0 else None,
+                    d_out_pts_n=_flat_b(grad_out_pts_norm, torch.float32) if n_vp > 0 else None,
+                    d_out_z=_flat_b(grad_out_pair, s_dt) if c_z > 0 else None,
+                    flags=ctx.mps_flags,
+                    s_sc=float(ctx.s_scalar),
+                    s_pt=float(ctx.s_point),
+                    s_pr=float(ctx.s_pair),
+                    eps=float(ctx.eps),
+                    need_mask=need_mask,
+                )
+                out_g: list[Any] = []
+                for i, orig_sh in enumerate(ctx.shapes):
+                    g = raw_g[i]
+                    if (need_mask & (1 << i)) == 0 or g is None or int(g.numel()) == 0 or orig_sh is None:
+                        out_g.append(None)
+                    else:
+                        out_g.append(g.reshape(orig_sh))
+                return (*out_g, None, None, None, None, None, None)
 
             if ctx.used_native:
                 bwd_op = _get_native_op("ipa_bwd")
@@ -1199,6 +1320,8 @@ def ipa_fwd(
         eps=float(eps),
         allow_mps=not any_req_grad,
     )
+    if isinstance(native_res, tuple) and len(native_res) == 8 and native_res[0] == "mps_v2":
+        return native_res[3], native_res[4], native_res[5], native_res[6]
     if native_res is not None and isinstance(native_res, (tuple, list)) and len(native_res) >= 4:
         return native_res[0], native_res[1], native_res[2], native_res[3]
 

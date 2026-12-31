@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification suite for Worker W8-A MSA Turbo CUDA kernels:
   1. D_m == 8 (BR=16) and D_m == 16 (BR=8) BF16 Tensor-Core zero-transpose PWA
      (pwa_tc_weighted_sum_gate_d8_d16_kernel<DM>) with pwa_swz16_bc (24 KiB SMEM),
@@ -14,7 +14,7 @@
      - opm_epilogue_tile_u4_kernel (alias-safe vectorized epilogue + masking).
 
 Verifies:
-  - LicenseRef-AriaxBio-SAL-1.1, zero cudaMalloc/cudaFree/sync/getenv.
+  - LicenseRef-AriaxBio-SAL-1.2, zero cudaMalloc/cudaFree/sync/getenv.
   - 5-arch (80, 86, 89, 90, 120) x 2-compiler (clang++, g++-16) C++20
     -Wall -Wextra -Werror compilation (both header probes and stubbed full TU syntax!).
   - Exact lane-by-lane CPU simulation of D_m=8 and D_m=16 TC PWA (cos_sim >= 0.99999
@@ -32,6 +32,7 @@ import subprocess
 
 import numpy as np
 import pytest
+from _cuda_mock_helpers import find_cxx_compilers
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -51,18 +52,7 @@ def _strip_comments(text: str) -> str:
 
 
 def _available_cxx_compilers() -> list[str]:
-    found: list[str] = []
-    for name in ("clang++", "g++-16"):
-        path = shutil.which(name)
-        if path:
-            found.append(path)
-    if not found:
-        fb = shutil.which("g++") or shutil.which("c++")
-        if fb:
-            found.append(fb)
-    if not found:
-        pytest.skip("No C++20 compiler available")
-    return found
+    return find_cxx_compilers()
 
 
 def _f32_to_bf16_f32(x: np.ndarray) -> np.ndarray:
@@ -210,11 +200,11 @@ def _rewrite_cuda_launches(cu_text: str) -> str:
 def test_w8_static_contracts_license_and_capture_safety():
     forbidden = re.compile(
         r"\b(cudaMalloc|cudaFree|cudaDeviceSynchronize|cudaStreamSynchronize|"
-        r"cudaFuncSetAttribute|afm_getenv|getenv|pf_acquire_cublas)\b"
+        r"cudaFuncSetAttribute|pf_acquire_cublas)\b|\bgetenv\s*\("
     )
     for path in (EXTRA_HDR, EXTRA_TU, PWA_HDR, PWA_TU):
         raw = path.read_text(encoding="utf-8")
-        assert "LicenseRef-AriaxBio-SAL-1.1" in raw, path.name
+        assert "LicenseRef-AriaxBio-SAL-1.2" in raw, path.name
         code = _strip_comments(raw)
         assert not forbidden.findall(code), f"Forbidden token in {path.name}: {forbidden.findall(code)}"
         assert code.count("{") == code.count("}"), f"Unbalanced braces in {path.name}"
@@ -416,10 +406,12 @@ int main() {
 #include <cstring>
 #define __global__
 #define __device__
+#define __host__
 #define __shared__ static
 #define __forceinline__ inline
 #define __launch_bounds__(x)
 #define __restrict__
+struct float4 { float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f; };
 struct _Dim3Ref { unsigned x = 0, y = 0, z = 0; };
 static _Dim3Ref blockIdx{}, threadIdx{}, gridDim{};
 inline void __syncthreads() {}
@@ -953,10 +945,12 @@ def test_w8_opm_nij_disjoint_and_null_nij_fallback_regression(tmp_path: Path):
 #include <vector>
 #define __global__
 #define __device__
+#define __host__
 #define __shared__ static
 #define __forceinline__ inline
 #define __launch_bounds__(x)
 #define __restrict__
+struct float4 { float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f; };
 struct _Dim3Ref { unsigned x = 0, y = 0, z = 0; };
 static _Dim3Ref blockIdx{}, threadIdx{}, gridDim{};
 inline void __syncthreads() {}
@@ -1073,7 +1067,7 @@ inline void _spy_re_u4_false(
 inline void _spy_ep_u4(
     const void*, const void* dz_tile, const float*, const float* n_ij,
     const uint8_t*, const uint8_t*, void*,
-    uint32_t, uint32_t, uint32_t ni, uint32_t nj, uint32_t, uint32_t C_z, float, uint8_t) {
+    uint32_t, uint32_t, uint32_t ni, uint32_t nj, uint32_t, uint32_t C_z, float, uint8_t, uint8_t = 0u) {
   ++g_spy.ep_u4_calls;
   assert(n_ij != nullptr);
   check_nij_sentinel();
@@ -1092,7 +1086,7 @@ inline void _spy_re_f32(
 inline void _spy_ep_f32(
     const void*, const void*, const float*, const float* n_ij,
     const uint8_t*, const uint8_t*, void*,
-    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float inv_d, uint8_t) {
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float inv_d, uint8_t, uint8_t = 0u) {
   ++g_spy.ep_f32_calls;
   if (!n_ij) g_spy.saw_null_nij_ep_f32 = 1;
   g_spy.last_inv_ep_f32 = inv_d;
@@ -1107,7 +1101,7 @@ inline void _spy_ep_f32(
         "}\n"
         "static inline void _run_real_ep_f32(const bf* zi, const bf* dt, const float* bo, const float* n, const uint8_t* sm, const uint8_t* pm, bf* zo, uint32_t i0, uint32_t j0, uint32_t ni, uint32_t nj, uint32_t L, uint32_t cz, float inv_d, uint8_t bam) {\n"
         "  gridDim = _Dim3Ref{1u, 1u, 1u};\n"
-        "  for (unsigned t = 0u; t < 256u; ++t) { blockIdx = _Dim3Ref{0u, 0u, 0u}; threadIdx = _Dim3Ref{t, 0u, 0u}; opm_epilogue_tile_kernel(zi, dt, bo, n, sm, pm, zo, i0, j0, ni, nj, L, cz, inv_d, bam); }\n"
+        "  for (unsigned t = 0u; t < 256u; ++t) { blockIdx = _Dim3Ref{0u, 0u, 0u}; threadIdx = _Dim3Ref{t, 0u, 0u}; opm_epilogue_tile_kernel(zi, dt, bo, n, sm, pm, zo, i0, j0, ni, nj, L, cz, inv_d, bam, 0u); }\n"
         "}\n"
         "int32_t pf_opm_fwd_launch(",
     )

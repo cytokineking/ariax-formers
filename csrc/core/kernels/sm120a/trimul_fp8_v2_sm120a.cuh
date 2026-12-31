@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Wave 5 Strictly Opt-In FP8 E4M3 TriMul V2 Header (sm_120a / sm_89).
 // Clones W4-2B trimul_sm120a_k1k3b_fast.cuh's exact 256-thread 2-CTA/SM

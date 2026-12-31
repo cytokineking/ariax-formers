@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 // Wave 4-1B Blackwell sm_120a 42 KiB On-Chip TriangleAttention translation unit.
 //
 // Exports:

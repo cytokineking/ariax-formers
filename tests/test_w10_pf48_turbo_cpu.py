@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification suite for W10-D PF48 L=1400 Turbo (BN=64 F2 TMA, KVB w64_512t, TriMul V1 compact TMA)."""
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def _wkmaj(row: int, c: int) -> int:
 def test_hygiene_license_no_hot_alloc_or_getenv_and_no_dup_kernels() -> None:
     for rel in OWNED_FILES:
         raw = _read(rel)
-        assert "LicenseRef-AriaxBio-SAL-1.1" in raw, f"Missing SPDX in {rel}"
+        assert "LicenseRef-AriaxBio-SAL-1.2" in raw, f"Missing SPDX in {rel}"
         code = _strip_comments(raw)
         assert "cudaMalloc(" not in code, f"Forbidden cudaMalloc in {rel}"
         assert "cudaMallocAsync(" not in code, f"Forbidden cudaMallocAsync in {rel}"

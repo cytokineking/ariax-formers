@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-"""Regression tests for TC2 v2.0.0 fleet bug fixes (monomer T0 OOM, sm_90a Extra-MSA opm_first=0, Metal _verify_flash_attn)."""
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+"""Regression tests for monomer T0 OOM, sm_90a Extra-MSA opm_first=0, and Metal _verify_flash_attn fixes."""
 
 from __future__ import annotations
 
@@ -330,3 +330,194 @@ def test_bug3_metal_verify_flash_attn_calls_ensure_lazy_ops(monkeypatch):
     assert _accel_metal._verify_flash_attn("tri_attn", 32, False) is True
     assert "ensure_lazy_ops" in order
     assert order.index("ensure_jax") < order.index("ensure_lazy_ops") < order.index("run_case")
+
+
+@pytest.mark.parametrize("prealloc_val", ("false", "0", "no", "off", "FALSE"))
+def test_vram_budget_clamps_under_preallocate_false_and_preserves_bfc(
+    monkeypatch: pytest.MonkeyPatch,
+    prealloc_val: str,
+) -> None:
+    """Under XLA_PYTHON_CLIENT_PREALLOCATE=false with BFC (limit > 0), clamp free to phys_free + reclaim."""
+    pytest.importorskip("jax")
+    from ariax_formers.jax import build as trunk_build
+    from ariax_formers.jax import trunk_ops
+
+    gib = 1 << 30
+    fake_dev = SimpleNamespace(
+        id=0,
+        memory_stats=lambda: {"bytes_limit": 72 * gib, "bytes_in_use": 2 * gib},
+    )
+    monkeypatch.setattr(trunk_ops, "_target_cuda_device", lambda: fake_dev)
+    monkeypatch.setattr(trunk_ops, "_gpu_device_for_ordinal", lambda _ord: fake_dev)
+    monkeypatch.setattr(trunk_ops, "_target_cuda_ordinal", lambda _dev: 0)
+    monkeypatch.setattr(trunk_ops, "_cuda_mem_get_info", lambda *_a: (18 * gib, 96 * gib))
+    monkeypatch.setattr(trunk_ops, "_same_process_ext_mapped_bytes", lambda _ord, slots: 4 * gib if slots else 0)
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
+    monkeypatch.delenv("XLA_CLIENT_MEM_FRACTION", raising=False)
+
+    # 1) Preallocate disabled: shared-GPU external tenant holds 76 GiB -> clamp 70 GiB down to 18 GiB.
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_PREALLOCATE", prealloc_val)
+    tot, free = trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO)
+    assert tot == 96 * gib
+    assert free == 18 * gib
+
+    # 2) Same-process reclaimable ext tape adds to physical availability (18 + 4 = 22 GiB).
+    tot_r, free_r = trunk_ops._resolve_vram_budget(
+        preset=trunk_build.TC2_TAPE_TIER_AUTO, reclaim_slots=(0,)
+    )
+    assert tot_r == 96 * gib
+    assert free_r == 22 * gib
+
+    # 3) Zero physical free still floors at 1 (never returns C ABI sentinel 0).
+    monkeypatch.setattr(trunk_ops, "_cuda_mem_get_info", lambda *_a: (0, 96 * gib))
+    _, free_zero = trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO)
+    assert free_zero == 1
+
+    # 4) When physical free exceeds eff_limit - in_use, BFC limit still governs.
+    monkeypatch.setattr(trunk_ops, "_cuda_mem_get_info", lambda *_a: (84 * gib, 96 * gib))
+    fake_dev_small = SimpleNamespace(
+        id=0,
+        memory_stats=lambda: {"bytes_limit": 48 * gib, "bytes_in_use": 10 * gib},
+    )
+    monkeypatch.setattr(trunk_ops, "_target_cuda_device", lambda: fake_dev_small)
+    _, free_capped = trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO)
+    assert free_capped == 38 * gib
+
+    # 5) Explicit free_vram_bytes override is never clamped.
+    _, free_explicit = trunk_ops._resolve_vram_budget(
+        preset=trunk_build.TC2_TAPE_TIER_AUTO, free_vram_bytes=55 * gib
+    )
+    assert free_explicit == 55 * gib
+
+    # 6) Preallocated BFC (unset or "true") preserves existing eff_limit - in_use behavior.
+    monkeypatch.setattr(trunk_ops, "_target_cuda_device", lambda: fake_dev)
+    monkeypatch.setattr(trunk_ops, "_cuda_mem_get_info", lambda *_a: (18 * gib, 96 * gib))
+    for keep_val in (None, "true", "1"):
+        if keep_val is None:
+            monkeypatch.delenv("XLA_PYTHON_CLIENT_PREALLOCATE", raising=False)
+        else:
+            monkeypatch.setenv("XLA_PYTHON_CLIENT_PREALLOCATE", keep_val)
+        tot_bfc, free_bfc = trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO)
+        assert tot_bfc == 96 * gib
+        assert free_bfc == 70 * gib
+
+    # 7) cuda_async (limit == 0) path remains unchanged.
+    fake_async = SimpleNamespace(id=0, memory_stats=lambda: {"bytes_limit": 0, "bytes_in_use": 0})
+    monkeypatch.setattr(trunk_ops, "_target_cuda_device", lambda: fake_async)
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_PREALLOCATE", prealloc_val)
+    tot_a, free_a = trunk_ops._resolve_vram_budget(
+        preset=trunk_build.TC2_TAPE_TIER_AUTO, reclaim_slots=(0,)
+    )
+    assert tot_a == 96 * gib
+    assert free_a == 22 * gib
+
+
+def test_af2_fail_open_soft_flag_contract_under_env_strict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct _fail_open(soft=True) logs without raising even when AFM_AUTO_PATCH_STRICT=1."""
+    from ariax_formers.plugins import _af2_common as af2c
+
+    monkeypatch.setenv("AFM_AUTO_PATCH_STRICT", "1")
+    af2c._reset_logged_reasons()
+
+    # Soft skips never raise under env strict, while hard sites still enforce AFM_AUTO_PATCH_STRICT=1.
+    af2c._fail_open("bindcraft2", "extra:mask_not_proven_empty", strict=False, soft=True)
+    with pytest.raises(RuntimeError, match="strict failure: extra:unsupported_cfg"):
+        af2c._fail_open("bindcraft2", "extra:unsupported_cfg", strict=False)
+
+
+def test_af2_soft_fail_open_extra_mask_not_proven_empty_under_env_strict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit soft skips like extra:mask_not_proven_empty must not raise when AFM_AUTO_PATCH_STRICT=1."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+
+    from ariax_formers.jax import prng_compat
+    from ariax_formers.plugins import _af2_common as af2c
+    from ariax_formers.plugins import _slab_cache
+
+    monkeypatch.setenv("AFM_AUTO_PATCH_STRICT", "1")
+    af2c._reset_logged_reasons()
+
+    # End-to-end _wrap_layer_stack check matching activate(targets=["bindcraft2"], strict=True).
+    class _FakeEvoIter:
+        is_extra_msa = True
+        config = SimpleNamespace(outer_product_mean=SimpleNamespace(first=True))
+
+    class _FakeBackend:
+        name = "cuda"
+        supports_coarse_trunk = True
+        supported_precisions = ("exact",)
+
+        def is_available(self) -> bool:
+            return True
+
+        def is_native_enabled(self) -> bool:
+            return True
+
+        def supports_zero_copy_pair_step(self) -> bool:
+            return False
+
+    def _orig_ls(n, *a, **kw):
+        def _iter(fn):
+            def _call(act, sk):
+                return ("orig_fallback", act, sk)
+
+            return _call
+
+        return _iter
+
+    fake_frame = SimpleNamespace(
+        params={}, params_frozen=True, rng_stack=None, counter_stack=None, used_names_stack=None
+    )
+    monkeypatch.setattr(af2c, "_check_base_eligibility", lambda **_kw: (True, "ok", fake_frame))
+    monkeypatch.setattr(af2c, "_infer_model_family", lambda *_a, **_kw: "multimer")
+    monkeypatch.setattr(af2c, "_check_extra_msa_config", lambda *_a, **_kw: (True, "ok"))
+
+    gc = SimpleNamespace(empty_extra_msa=False, bfloat16=True, use_cueq=False)
+    ctx = af2c._TraceMeta(
+        embed_ctx=af2c._EmbedCallCtx(
+            evo_module=None,
+            frame=fake_frame,
+            module_obj=None,
+            batch={"extra_msa_mask": jnp.ones((4, 8), dtype=jnp.float32)},
+            seq_mask=jnp.ones((8,), dtype=jnp.float32),
+            config=SimpleNamespace(),
+            global_config=gc,
+            is_training=False,
+            plugin_name="bindcraft2",
+            strict=True,
+            extra_empty_token=None,
+            prepacked_hk_consumed=False,
+        )
+    )
+    evo_iter = _FakeEvoIter()
+    masks = {"msa": jnp.ones((4, 8), dtype=jnp.float32), "pair": jnp.ones((8, 8), dtype=jnp.float32)}
+
+    def _closure():
+        return (evo_iter, masks)
+
+    wrapped_ls = af2c._wrap_layer_stack(_orig_ls, plugin_name="bindcraft2", strict=True)
+    slabs = _slab_cache.PackedModelSlabs(extra=None)
+    with af2c.override_af2_backend(_FakeBackend()), af2c._trace_meta_scope(ctx), _slab_cache.trace_slab_scope((None, 0), slabs):
+        out = wrapped_ls(4)(_closure)(
+            {"msa": jnp.zeros((4, 8, 64), dtype=jnp.bfloat16), "pair": jnp.zeros((8, 8, 128), dtype=jnp.bfloat16)},
+            prng_compat.SafeKey(jax.random.PRNGKey(0)),
+        )
+    assert out[0] == "orig_fallback"
+
+    # Hard config error when mask IS empty must STILL raise under strict=True / AFM_AUTO_PATCH_STRICT=1.
+    monkeypatch.setattr(af2c, "_check_extra_msa_config", lambda *_a, **_kw: (False, "bad_extra_cfg"))
+    masks_empty = {"msa": jnp.zeros((0, 8), dtype=jnp.float32), "pair": jnp.ones((8, 8), dtype=jnp.float32)}
+
+    def _closure_empty():
+        return (evo_iter, masks_empty)
+
+    with af2c.override_af2_backend(_FakeBackend()), af2c._trace_meta_scope(ctx), _slab_cache.trace_slab_scope((None, 0), slabs):
+        with pytest.raises(RuntimeError, match="strict failure: extra:bad_extra_cfg"):
+            wrapped_ls(4)(_closure_empty)(
+                {"msa": jnp.zeros((0, 8, 64), dtype=jnp.bfloat16), "pair": jnp.zeros((8, 8, 128), dtype=jnp.bfloat16)},
+                prng_compat.SafeKey(jax.random.PRNGKey(0)),
+            )

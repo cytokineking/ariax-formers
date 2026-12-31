@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CUDA Graph warmup and capture helpers for Ariax Formers PyTorch ops.
 
 Pre-packs weight slabs, pre-allocates a persistent 32 MiB ``cublas_ws`` tensor,

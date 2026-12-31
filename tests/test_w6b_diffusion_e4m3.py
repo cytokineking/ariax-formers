@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU contract, numerical parity, and C++20 -Werror tests for W6B fixes.
 
 Covers:
@@ -177,7 +177,7 @@ def test_w6b_license_cleanroom_and_capture_safety() -> None:
         ENGINE_DIR / "pairformer_engine.cpp",
     ):
         raw = path.read_text(encoding="utf-8")
-        assert "LicenseRef-AriaxBio-SAL-1.1" in raw
+        assert "LicenseRef-AriaxBio-SAL-1.2" in raw
         code = _strip_cpp_comments(raw)
         for tok in forbidden:
             assert tok not in code, f"Forbidden token {tok!r} in {path.name}"
@@ -423,6 +423,9 @@ def test_w6b_cpp20_werror_multiarch_host_stubs(tmp_path: Path) -> None:
         "inline float __shfl_sync(unsigned, float v, int) { return v; }\n"
         "inline unsigned __shfl_xor_sync(unsigned, unsigned v, int) { return v; }\n"
         "inline float __shfl_xor_sync(unsigned, float v, int) { return v; }\n"
+        "inline unsigned __shfl_down_sync(unsigned, unsigned v, int) { return v; }\n"
+        "inline float __shfl_down_sync(unsigned, float v, int) { return v; }\n"
+        "inline double __shfl_down_sync(unsigned, double v, int) { return v; }\n"
         "inline void sincosf(float x, float* s, float* c) { *s = sinf(x); *c = cosf(x); }\n"
         "inline uintptr_t __cvta_generic_to_shared(const void* p) { return reinterpret_cast<uintptr_t>(p); }\n"
         "inline float __bfloat162float(__nv_bfloat16 v) { return static_cast<float>(v.x); }\n"

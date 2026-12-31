@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Lightweight persistent Unix-domain-socket JSON-RPC worker for ``ariax-formers``.
 
 Eliminates repeated Python + checkpoint reload overhead across sequential

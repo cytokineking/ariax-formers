@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Hybrid Structural + 1-Block Meta-FX PyTorch Converter for ``ariax-formers``.
 
 Three-stage standalone conversion pipeline (zero upstream class-path fragility,
@@ -138,7 +138,6 @@ _NONINF_COS_CAP = 0.99
 _NONINF_COS_MARGIN = 0.015
 _NONINF_STK_ACCURATE_THRESH = 0.01
 _NONINF_AFM_MAX_WHEN_STK_ACCURATE = 0.05
-_MAX_GLOBAL_VERIFIED_KEYS = 512
 _MAX_FP_HASH_BYTES = 128 * 1024 * 1024
 
 _CANDIDATE_LAYER_ATTRS: tuple[str, ...] = (
@@ -211,8 +210,6 @@ _PARENT_HOIST_STATE: weakref.WeakKeyDictionary[nn.Module, tuple[str, ...]] = (
 _LAST_MODULE_STATS: weakref.WeakKeyDictionary[nn.Module, dict[str, Any]] = (
     weakref.WeakKeyDictionary()
 )
-_GLOBAL_VERIFIED_LOCK = threading.RLock()
-_GLOBAL_VERIFIED_KEYS: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _MASK_FLAG_HINT = threading.local()
 
 
@@ -317,6 +314,9 @@ class ConvertReport:
     vram_tape_budget_gb: float | str = "auto"
     compile_glue: bool = False
     native_dispatch_hits: int = 0
+    cuda_dispatch_hits: int = 0
+    mps_dispatch_hits: int = 0
+    cpu_dispatch_hits: int = 0
     fallback_hits: int = 0
     module_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
@@ -333,7 +333,9 @@ class ConvertReport:
         modules = {k: dict(v) for k, v in self.module_stats.items()}
         return {
             "native_hits": sum(int(v.get("native_hits", 0)) for v in modules.values()),
-            "cuda_kernel_hits": self.native_dispatch_hits,
+            "cuda_kernel_hits": self.cuda_dispatch_hits,
+            "mps_kernel_hits": self.mps_dispatch_hits,
+            "cpu_kernel_hits": self.cpu_dispatch_hits,
             "fallback_hits": sum(int(v.get("fallback_hits", 0)) for v in modules.values()),
             "modules": modules,
         }
@@ -354,6 +356,9 @@ class ConvertReport:
             "vram_tape_budget_gb": self.vram_tape_budget_gb,
             "compile_glue": self.compile_glue,
             "native_dispatch_hits": self.native_dispatch_hits,
+            "cuda_dispatch_hits": self.cuda_dispatch_hits,
+            "mps_dispatch_hits": self.mps_dispatch_hits,
+            "cpu_dispatch_hits": self.cpu_dispatch_hits,
             "fallback_hits": self.fallback_hits,
             "module_stats": {k: dict(v) for k, v in self.module_stats.items()},
             "errors": list(self.errors),
@@ -459,6 +464,8 @@ class _ConvertedModuleState:
     active: bool = True
     native_hits: int = 0
     cuda_kernel_hits: int = 0
+    mps_kernel_hits: int = 0
+    cpu_kernel_hits: int = 0
     fallback_hits: int = 0
     last_fallback_reason: str = ""
     verify_status: str = "pending"
@@ -2756,6 +2763,8 @@ _COMMON_DEFAULT_ONLY_PARAMS: dict[str, Any] = {
     "output_attentions": False,
     "output_hidden_states": False,
     "use_cache": False,
+    "use_flash_attn": one_of(False, None),
+    "conditioning_cache": None,
     "to_keys": None,
     "model_cache": None,
     "n_queries": None,
@@ -3334,6 +3343,49 @@ def _parse_call_inputs(
     return None
 
 
+def _supported_batch_and_masks_for_call(
+    kind: str,
+    z: torch.Tensor,
+    *,
+    s: torch.Tensor | None = None,
+    m: torch.Tensor | None = None,
+    seq_mask: torch.Tensor | None = None,
+    pair_mask: torch.Tensor | None = None,
+    msa_mask: torch.Tensor | None = None,
+) -> bool:
+    if (
+        z.device.type == "mps"
+        and kind in ("pairformer", "pair_only", "esmfold2")
+        and z.ndim == 4
+        and int(z.shape[0]) > 1
+    ):
+        bsz = int(z.shape[0])
+        seq_len = int(z.shape[-2])
+        if seq_len <= 0 or int(z.shape[-3]) != seq_len:
+            return False
+        if s is not None and (s.ndim != 3 or int(s.shape[0]) != bsz or int(s.shape[-2]) != seq_len):
+            return False
+        if m is not None or msa_mask is not None:
+            return False
+        if seq_mask is not None and (
+            seq_mask.ndim not in (1, 2)
+            or (seq_mask.ndim == 2 and int(seq_mask.shape[0]) not in (1, bsz))
+            or int(seq_mask.shape[-1]) != seq_len
+        ):
+            return False
+        if pair_mask is not None and (
+            pair_mask.ndim not in (2, 3)
+            or (pair_mask.ndim == 3 and int(pair_mask.shape[0]) not in (1, bsz))
+            or int(pair_mask.shape[-2]) != seq_len
+            or int(pair_mask.shape[-1]) != seq_len
+        ):
+            return False
+        return True
+    return _boltz2_plugin._supported_batch_and_masks(
+        z, s=s, m=m, seq_mask=seq_mask, pair_mask=pair_mask, msa_mask=msa_mask
+    )
+
+
 def _resolve_call_mask_flags_and_class(
     kind: str,
     inputs: Mapping[str, Any],
@@ -3374,6 +3426,15 @@ def _resolve_call_mask_flags_and_class(
             )
         if pm_raw.ndim == z.ndim - 2 and tuple(pm_raw.shape) == tuple(z.shape[:-2]):
             # 1D/2D sequence mask promoted to outer-product pair_mask; pair_only_fwd has no seq_mask.
+            if z.device.type == "mps":
+                pm_prom = _promote_pair_only_mask(pm_raw, z, target_dtype=z.dtype)
+                return _boltz2_plugin._resolve_op_mask_flags_and_class(
+                    pair_mask=pm_prom,
+                    pair_mask_was_none=False,
+                    has_seq_mask=False,
+                    allow_separable_padded=False,
+                    allow_uncached_inference_scan=True,
+                )
             sk = _boltz2_plugin._classify_single_mask_all_valid(pm_raw)
             if sk is None:
                 sk = _boltz2_plugin._scan_single_mask_uncached(pm_raw)
@@ -4162,11 +4223,24 @@ def _check_parity_tensor(
         return False, {"reason": f"{name}_nonfinite", **metrics}
 
     if mask is not None and mask.numel() > 0:
-        mb = mask.detach().to(dtype=torch.bool)
-        # Align mask dims with ref (e.g., [..., L, L] for [..., L, L, C_z]).
-        if mb.ndim == ref.ndim - 1:
-            mb = mb.unsqueeze(-1).expand_as(ref)
-        if mb.ndim == ref.ndim:
+        mb = mask.detach().to(device=ref.device, dtype=torch.bool)
+        target_shape = tuple(ref.shape[:-1])
+        # Align optional leading singleton batch dim and broadcast to ref.shape[:-1]
+        # (e.g., [1, L, L] for [L, L, C_z] or [L, L] for [1, L, L, C_z]).
+        if mb.ndim == ref.ndim and tuple(mb.shape) != tuple(ref.shape) and mb.shape[0] == 1:
+            mb = mb.squeeze(0)
+        elif (
+            len(target_shape) >= 2
+            and mb.ndim == len(target_shape) - 1
+            and tuple(mb.shape) == target_shape[1:]
+        ):
+            mb = mb.unsqueeze(0)
+        if mb.ndim == len(target_shape):
+            try:
+                mb = torch.broadcast_to(mb, target_shape).unsqueeze(-1).expand_as(ref)
+            except RuntimeError:
+                mb = None
+        if mb is not None and mb.ndim == ref.ndim and tuple(mb.shape) == tuple(ref.shape):
             has_valid = bool(mb.any().item())
             has_invalid = bool((~mb).any().item())
             if has_valid:
@@ -4209,6 +4283,8 @@ def _build_module_stats_dict(
         "status": status_override if status_override is not None else ("converted" if state.active else "reverted"),
         "native_hits": int(state.native_hits),
         "cuda_kernel_hits": int(state.cuda_kernel_hits),
+        "mps_kernel_hits": int(state.mps_kernel_hits),
+        "cpu_kernel_hits": int(state.cpu_kernel_hits),
         "fallback_hits": int(state.fallback_hits),
         "last_fallback_reason": state.last_fallback_reason,
         "verify_status": state.verify_status,
@@ -4252,15 +4328,34 @@ def _record_native_hit(
     hit_delta: int,
 ) -> None:
     report = state.report_ref() if state.report_ref is not None else None
-    is_cuda = primary_t.device.type == "cuda"
-    backend = "cuda" if is_cuda else "cpu"
+    dev_type = str(primary_t.device.type)
+    is_cuda = dev_type == "cuda"
+    if dev_type == "cuda":
+        backend = "cuda"
+    elif dev_type == "mps":
+        backend = "mps"
+    elif dev_type == "xla":
+        backend = "xla"
+    else:
+        backend = "cpu"
     if hit_delta > 0:
         record_dispatch("torch.convert", state.desc.arch.family, backend)
         with state.lock:
-            state.cuda_kernel_hits += hit_delta
+            if backend == "cuda":
+                state.cuda_kernel_hits += hit_delta
+            elif backend == "mps":
+                state.mps_kernel_hits += hit_delta
+            elif backend == "cpu":
+                state.cpu_kernel_hits += hit_delta
             state.native_hits += hit_delta
         if report is not None:
             report.native_dispatch_hits += hit_delta
+            if backend == "cuda":
+                report.cuda_dispatch_hits += hit_delta
+            elif backend == "mps":
+                report.mps_dispatch_hits += hit_delta
+            elif backend == "cpu":
+                report.cpu_dispatch_hits += hit_delta
         _sync_state_stats(state)
     elif not is_cuda or not _cuda_ext_available():
         record_dispatch("torch.convert", state.desc.arch.family, backend)
@@ -4347,27 +4442,6 @@ def _make_global_ver_key(
         _forward_identity(mod, orig_fn),
         op_identity,
     )
-
-
-def _lookup_global_verified(key: tuple[Any, ...] | None) -> dict[str, Any] | None:
-    if key is None:
-        return None
-    with _GLOBAL_VERIFIED_LOCK:
-        meta = _GLOBAL_VERIFIED_KEYS.get(key)
-        if meta is not None:
-            _GLOBAL_VERIFIED_KEYS.move_to_end(key)
-            return dict(meta)
-        return None
-
-
-def _store_global_verified(key: tuple[Any, ...] | None, meta: dict[str, Any]) -> None:
-    if key is None:
-        return
-    with _GLOBAL_VERIFIED_LOCK:
-        _GLOBAL_VERIFIED_KEYS[key] = dict(meta)
-        _GLOBAL_VERIFIED_KEYS.move_to_end(key)
-        while len(_GLOBAL_VERIFIED_KEYS) > _MAX_GLOBAL_VERIFIED_KEYS:
-            _GLOBAL_VERIFIED_KEYS.popitem(last=False)
 
 
 def _crop_verify_len(
@@ -6674,6 +6748,9 @@ def _install_boltzgen_wrapper(state: _ConvertedModuleState) -> bool:
         call_orig_fp32_fn: Callable[[nn.Module, bool], Any] | None = None,
     ) -> Any:
         _ = cur_mod
+        if primary_t.device.type == "mps":
+            _record_fallback(state, "mps_unsupported")
+            return call_orig_fn()
         if state.verify:
             with state.lock:
                 already_verified = ver_key in state.verified_keys
@@ -6697,6 +6774,7 @@ def _install_boltzgen_wrapper(state: _ConvertedModuleState) -> bool:
                         state.cuda_kernel_hits += hit_delta
                     if report is not None:
                         report.native_dispatch_hits += hit_delta
+                        report.cuda_dispatch_hits += hit_delta
                 if not ok:
                     _revert_state(state, str(metrics.get("reason", "verify_failed")), metrics)
                     _record_fallback(state, str(metrics.get("reason", "verify_failed")))
@@ -6763,6 +6841,8 @@ def _install_boltzgen_wrapper(state: _ConvertedModuleState) -> bool:
                     return _fallback("input_requires_grad")
                 if x.ndim != 4 or x.shape[1] != x.shape[2]:
                     return _fallback("unsupported_input_shape")
+                if x.device.type == "mps" or (isinstance(mask, torch.Tensor) and mask.device.type == "mps"):
+                    return _fallback("mps_unsupported")
                 if x.is_cuda and x.dtype == torch.float16:
                     return _fallback("unsupported_cuda_dtype:torch.float16")
                 if x.dtype not in (torch.float32, torch.bfloat16, torch.float16):
@@ -6869,6 +6949,8 @@ def _install_boltzgen_wrapper(state: _ConvertedModuleState) -> bool:
                     return _fallback("input_not_tensor")
                 if grad_on and (a.requires_grad or s.requires_grad):
                     return _fallback("input_requires_grad")
+                if a.device.type == "mps" or s.device.type == "mps":
+                    return _fallback("mps_unsupported")
                 if a.is_cuda and a.dtype == torch.float16:
                     return _fallback("unsupported_cuda_dtype:torch.float16")
                 if a.dtype not in (torch.float32, torch.bfloat16, torch.float16) or s.dtype != a.dtype:
@@ -6986,6 +7068,13 @@ def _install_boltzgen_wrapper(state: _ConvertedModuleState) -> bool:
                 return _fallback("unsupported_input_shape")
             if grad_on and z.requires_grad:
                 return _fallback("input_requires_grad")
+            if (
+                z.device.type == "mps"
+                or (isinstance(s, torch.Tensor) and s.device.type == "mps")
+                or (isinstance(sm, torch.Tensor) and sm.device.type == "mps")
+                or (isinstance(pm, torch.Tensor) and pm.device.type == "mps")
+            ):
+                return _fallback("mps_unsupported")
             if z.is_cuda and z.dtype == torch.float16:
                 return _fallback("unsupported_cuda_dtype:torch.float16")
             if z.dtype not in (torch.float32, torch.bfloat16, torch.float16):
@@ -7169,18 +7258,20 @@ def _try_non_cuda_device_dispatch(
             return False, None, "mps_training_or_grad_disabled"
         if inputs.get("extra_attn_bias") is not None or inputs.get("extra_single_attn_bias") is not None:
             return False, None, "mps_extra_attn_bias_unsupported"
-        if kind == "esmfold2" and int(inputs.get("_n_passes", 1)) > 1:
-            return False, None, "mps_esmfold2_recycles_unsupported"
         try:
             from ariax_formers.core import backends as _afm_backends
+            from ariax_formers.core import env as _afm_env
             from ariax_formers.metal import _mps_dispatch
         except Exception:
             return False, None, "mps_backend_unavailable"
         afm_backend = _afm_backends.configured_backend()
-        if afm_backend in ("cuda", "tpu"):
+        if afm_backend in ("cuda", "tpu", "cpu"):
             return False, None, f"mps_skipped_for_backend_{afm_backend}"
         require_exp = afm_backend == "auto"
-        mps_opt_in = afm_backend == "metal" or os.environ.get("AFM_MPS_EXPERIMENTAL", "").strip() == "1"
+        mps_opt_in = (
+            not _afm_env.mps_explicitly_disabled()
+            and (afm_backend == "metal" or _afm_env.mps_enabled())
+        )
         if not _mps_dispatch.is_mps_native_available(
             auto_build=mps_opt_in,
             require_experimental_flag=require_exp,
@@ -7202,6 +7293,40 @@ def _try_non_cuda_device_dispatch(
                         mps_inputs.setdefault("weights", state.extractor(cur_mod))
                     except Exception:
                         pass
+                if kind in ("pair_only", "esmfold2"):
+                    pm_in = mps_inputs.get("pair_mask")
+                    z_in = mps_inputs.get("z")
+                    if (
+                        isinstance(pm_in, torch.Tensor)
+                        and isinstance(z_in, torch.Tensor)
+                        and pm_in.ndim == z_in.ndim - 2
+                        and tuple(pm_in.shape) == tuple(z_in.shape[:-2])
+                    ):
+                        mps_inputs["pair_mask"] = _promote_pair_only_mask(
+                            pm_in, z_in, target_dtype=z_in.dtype
+                        )
+                n_passes = max(1, int(inputs.get("_n_passes", 1))) if kind == "esmfold2" else 1
+                if kind == "esmfold2" and n_passes > 1:
+                    ret_none_s = bool(mps_inputs.get("return_none_s_tuple", False))
+                    z_cur = mps_inputs["z"]
+                    pass_inputs = dict(mps_inputs)
+                    pass_inputs["_n_passes"] = 1
+                    pass_inputs["return_none_s_tuple"] = False
+                    for _ in range(n_passes):
+                        pass_inputs["z"] = z_cur
+                        step_res = runner(state.desc, kind, cur_mod, pass_inputs)
+                        if step_res is None:
+                            return False, None, "mps_op_unsupported"
+                        z_cur = (
+                            step_res[1]
+                            if (
+                                isinstance(step_res, tuple)
+                                and len(step_res) == 2
+                                and step_res[0] is None
+                            )
+                            else step_res
+                        )
+                    return True, ((None, z_cur) if ret_none_s else z_cur), "ok"
                 res = runner(state.desc, kind, cur_mod, mps_inputs)
                 if res is not None:
                     return True, res, "ok"
@@ -7210,6 +7335,41 @@ def _try_non_cuda_device_dispatch(
         return False, None, "mps_op_unsupported"
 
     return False, None, "not_non_cuda"
+
+
+def _non_cuda_verify_masks(
+    kind: str,
+    inputs: Mapping[str, Any],
+    pairs: list[tuple[str, Any, Any]],
+) -> list[torch.Tensor | None]:
+    def _opt_t(val: Any) -> torch.Tensor | None:
+        return val if isinstance(val, torch.Tensor) else None
+
+    if kind == "pairformer" and len(pairs) == 2:
+        return [_opt_t(inputs.get("seq_mask")), _opt_t(inputs.get("pair_mask"))]
+    if kind in ("pair_only", "esmfold2") and len(pairs) == 1:
+        pm_raw = _opt_t(inputs.get("pair_mask"))
+        z_in = inputs.get("z")
+        if (
+            pm_raw is not None
+            and isinstance(z_in, torch.Tensor)
+            and pm_raw.ndim == z_in.ndim - 2
+            and tuple(pm_raw.shape) == tuple(z_in.shape[:-2])
+        ):
+            pm_raw = _promote_pair_only_mask(pm_raw, z_in, target_dtype=z_in.dtype)
+        return [pm_raw]
+    if kind == "diffusion" and len(pairs) == 1:
+        return [_opt_t(inputs.get("seq_mask"))]
+    if kind in ("atom_transformer", "atom_swa_transformer") and len(pairs) == 1:
+        return [_opt_t(inputs.get("atom_mask"))]
+    if kind == "msa_module":
+        if bool(inputs.get("return_z_only", False)) and len(pairs) == 1:
+            return [_opt_t(inputs.get("pair_mask"))]
+        if len(pairs) == 2:
+            if bool(inputs.get("return_z_first", False)):
+                return [_opt_t(inputs.get("pair_mask")), _opt_t(inputs.get("msa_mask"))]
+            return [_opt_t(inputs.get("msa_mask")), _opt_t(inputs.get("pair_mask"))]
+    return [None] * len(pairs)
 
 
 def _verify_non_cuda_output(
@@ -7242,8 +7402,9 @@ def _verify_non_cuda_output(
         hard_ok, hard_reason = _check_tensor_pair_hard(name, rt, nt)
         if not hard_ok:
             return False, ref_out, hard_reason, metrics
-    for name, rt, nt in pairs:
-        ok_t, m_t = _check_parity_tensor(name, rt, nt, None)
+    pair_masks = _non_cuda_verify_masks(kind, inputs, pairs)
+    for (name, rt, nt), mask_t in zip(pairs, pair_masks):
+        ok_t, m_t = _check_parity_tensor(name, rt, nt, mask_t)
         metrics.update(m_t)
         if not ok_t:
             return False, ref_out, str(m_t.get("reason", f"{name}_mismatch")), metrics
@@ -7313,6 +7474,12 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                 if a_t.is_cuda and a_t.dtype == torch.float16:
                     return _fallback("unsupported_cuda_dtype:torch.float16")
                 if a_t.device.type in ("xla", "mps"):
+                    am_opt = inputs.get("atom_mask")
+                    if am_opt is not None and am_opt.device != a_t.device:
+                        return _fallback("mask_device_mismatch")
+                    if grad_on and am_opt is not None and am_opt.requires_grad:
+                        return _fallback("mask_requires_grad")
+                    _resolve_call_mask_flags_and_class(kind, inputs)
                     handled_nc, out_nc, reason_nc = _try_non_cuda_device_dispatch(
                         state, kind, cur_mod, inputs, primary_t=a_t, grad_on=grad_on
                     )
@@ -7406,6 +7573,9 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                 if a_t.is_cuda and _detect_arch_id_for_device(a_t.device) is None:
                     return _fallback("unsupported_cuda_arch")
                 if a_t.device.type in ("xla", "mps"):
+                    if grad_on and sm_opt is not None and sm_opt.requires_grad:
+                        return _fallback("mask_requires_grad")
+                    _resolve_call_mask_flags_and_class(kind, inputs)
                     handled_nc, out_nc, reason_nc = _try_non_cuda_device_dispatch(
                         state, kind, cur_mod, inputs, primary_t=a_t, grad_on=grad_on
                     )
@@ -7557,9 +7727,51 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                             return _fallback(f"unsupported_cuda_dtype:{t.dtype}")
                     if _detect_arch_id_for_device(z.device) is None:
                         return _fallback("unsupported_cuda_arch")
+                else:
+                    for t in act_tensors:
+                        if t.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+                            return _fallback(f"unsupported_dtype:{t.dtype}")
+
+                is_mps_pair_prom = (
+                    z.device.type == "mps"
+                    and kind in ("pair_only", "esmfold2")
+                    and isinstance(pm_opt, torch.Tensor)
+                    and pm_opt.ndim == z.ndim - 2
+                    and tuple(pm_opt.shape) == tuple(z.shape[:-2])
+                )
+                pm_chk = (
+                    _promote_pair_only_mask(pm_opt, z, target_dtype=z.dtype)
+                    if (kind in ("pair_only", "esmfold2") and isinstance(pm_opt, torch.Tensor))
+                    else pm_opt
+                )
+                if not _supported_batch_and_masks_for_call(
+                    kind, z, s=s_opt, m=m_opt, seq_mask=sm_opt, pair_mask=pm_chk, msa_mask=mm_opt
+                ):
+                    return _fallback("unsupported_batch_or_masks")
+                if grad_on and (
+                    (sm_opt is not None and sm_opt.requires_grad)
+                    or (pm_opt is not None and pm_opt.requires_grad)
+                    or (mm_opt is not None and mm_opt.requires_grad)
+                ):
+                    return _fallback("mask_requires_grad")
+                nc_inputs = {**inputs, "pair_mask": pm_chk} if is_mps_pair_prom else inputs
+                mask_flags, mask_class = _resolve_call_mask_flags_and_class(kind, nc_inputs)
+                if not _boltz2_plugin._is_pair_mask_supported_for_native(mask_class):
+                    return _fallback("non_separable_2d_mask" if mask_class == "non_separable" else "unclassifiable_pair_mask")
+                eb_opt = inputs.get("extra_attn_bias")
+                if eb_opt is not None and grad_on and eb_opt.requires_grad:
+                    return _fallback("extra_attn_bias_requires_grad")
+                if z.is_cuda:
+                    if eb_opt is not None and _pairformer_extra_attn_bias_kwarg() is None:
+                        return _fallback("extra_single_attn_bias_unsupported")
+                    if kind == "msa_module" and state.desc.arch.C_opm != 32:
+                        return _fallback("msa_unsupported_c_opm")
+                    if kind == "msa_module" and state.desc.arch.C_z > 512:
+                        return _fallback("msa_unsupported_c_z")
                 elif z.device.type in ("xla", "mps"):
+                    dispatch_inputs = nc_inputs if z.device.type == "mps" else inputs
                     handled_nc, out_nc, reason_nc = _try_non_cuda_device_dispatch(
-                        state, kind, cur_mod, inputs, primary_t=z, grad_on=grad_on
+                        state, kind, cur_mod, dispatch_inputs, primary_t=z, grad_on=grad_on
                     )
                     if handled_nc:
                         if state.verify:
@@ -7568,7 +7780,7 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                                 ver_tuple,
                                 str(z.device),
                                 kind,
-                                _semantic_call_sig(kind, inputs, args, kwargs),
+                                _semantic_call_sig(kind, dispatch_inputs, args, kwargs),
                                 "non_cuda_fwd",
                             )
                             with state.lock:
@@ -7587,7 +7799,7 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                                     )
                                 else:
                                     ok_nc, out_nc, fail_nc, metrics_nc = _verify_non_cuda_output(
-                                        state, kind, inputs, ref_nc, out_nc,
+                                        state, kind, dispatch_inputs, ref_nc, out_nc,
                                         primary_t=z, ver_tuple=ver_tuple, args=args, kwargs=kwargs,
                                     )
                                     if not ok_nc:
@@ -7597,38 +7809,6 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                         _record_native_hit(state, z, 1)
                         return out_nc
                     return _fallback(reason_nc)
-                else:
-                    for t in act_tensors:
-                        if t.dtype not in (torch.float32, torch.bfloat16, torch.float16):
-                            return _fallback(f"unsupported_dtype:{t.dtype}")
-
-                pm_chk = (
-                    _promote_pair_only_mask(pm_opt, z, target_dtype=z.dtype)
-                    if (kind in ("pair_only", "esmfold2") and isinstance(pm_opt, torch.Tensor))
-                    else pm_opt
-                )
-                if not _boltz2_plugin._supported_batch_and_masks(
-                    z, s=s_opt, m=m_opt, seq_mask=sm_opt, pair_mask=pm_chk, msa_mask=mm_opt
-                ):
-                    return _fallback("unsupported_batch_or_masks")
-                if grad_on and (
-                    (sm_opt is not None and sm_opt.requires_grad)
-                    or (pm_opt is not None and pm_opt.requires_grad)
-                    or (mm_opt is not None and mm_opt.requires_grad)
-                ):
-                    return _fallback("mask_requires_grad")
-                mask_flags, mask_class = _resolve_call_mask_flags_and_class(kind, inputs)
-                if not _boltz2_plugin._is_pair_mask_supported_for_native(mask_class):
-                    return _fallback("non_separable_2d_mask" if mask_class == "non_separable" else "unclassifiable_pair_mask")
-                eb_opt = inputs.get("extra_attn_bias")
-                if eb_opt is not None and grad_on and eb_opt.requires_grad:
-                    return _fallback("extra_attn_bias_requires_grad")
-                if eb_opt is not None and _pairformer_extra_attn_bias_kwarg() is None:
-                    return _fallback("extra_single_attn_bias_unsupported")
-                if z.is_cuda and kind == "msa_module" and state.desc.arch.C_opm != 32:
-                    return _fallback("msa_unsupported_c_opm")
-                if z.is_cuda and kind == "msa_module" and state.desc.arch.C_z > 512:
-                    return _fallback("msa_unsupported_c_z")
 
                 # Regime 1 (zero-tape inference) vs Regime 2 (frozen-weight dgrad).
                 grad_enabled = grad_on
@@ -7698,6 +7878,7 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                             state.cuda_kernel_hits += hit_delta
                         if report is not None:
                             report.native_dispatch_hits += hit_delta
+                            report.cuda_dispatch_hits += hit_delta
                     if not ok:
                         reason = str(metrics.get("reason", "verify_failed"))
                         _revert_state(state, reason, metrics)
@@ -8198,6 +8379,8 @@ def conversion_stats(model: nn.Module) -> dict[str, Any]:
     return {
         "native_hits": sum(int(v.get("native_hits", 0)) for v in modules.values()),
         "cuda_kernel_hits": sum(int(v.get("cuda_kernel_hits", 0)) for v in modules.values()),
+        "mps_kernel_hits": sum(int(v.get("mps_kernel_hits", 0)) for v in modules.values()),
+        "cpu_kernel_hits": sum(int(v.get("cpu_kernel_hits", 0)) for v in modules.values()),
         "fallback_hits": sum(int(v.get("fallback_hits", 0)) for v in modules.values()),
         "modules": modules,
     }

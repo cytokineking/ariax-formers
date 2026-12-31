@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Zero-patch PyTorch plugin for **OpenFold3** (v0.4.5 preview-2 & v0.5.0/v0.5.1 OpenBind-0).
 
 Distinguishes **v0.4.5 preview-2** (standard transposed ending TriAttn pair bias,
@@ -77,6 +77,7 @@ from ariax_formers.plugins.boltz2 import (
     _get_orig_sig_target,
     _get_sub,
     _get_workspace,
+    _has_fully_masked_attention_row,
     _infer_norm_eps,
     _infer_trans_factor,
     _invoke_orig_attr,
@@ -117,9 +118,13 @@ _OF3_NOOP_PARAMS: dict[str, Any] = {
     "use_kernels": one_of(False, True, None),
     "use_opm_chunk_size": any_value,
     "use_triatt_chunk_size": any_value,
+    "transition_ckpt_chunk_size": any_value,
 }
 _OF3_DEFAULT_ONLY_PARAMS: dict[str, Any] = {
     "_mask_trans": one_of(True, None),
+    "use_cueq_triangle_kernels": one_of(False, None),
+    "use_triton_triangle_kernels": one_of(False, None),
+    "use_high_precision_attention": one_of(False, None),
     "use_deepspeed_evo_attention": one_of(False, None),
     "use_lma": one_of(False, None),
 }
@@ -1697,7 +1702,7 @@ def patch_module(
                         if z.requires_grad or (isinstance(emb, torch.Tensor) and emb.requires_grad):
                             return _decline(op_name, "input_requires_grad")
                     feats_eff = dict(first)
-                    if raw_pm is not None and "pair_mask" not in feats_eff:
+                    if raw_pm is not None and feats_eff.get("pair_mask") is None:
                         feats_eff["pair_mask"] = raw_pm
                     prep = _prepare_dict_msa_inputs(
                         self_mod,
@@ -1750,6 +1755,81 @@ def patch_module(
                 )
                 if not dtype_ok:
                     return _decline(op_name, dt_reason)
+                if z_in.device.type == "mps":
+                    if (
+                        self_mod.training
+                        or _autograd_active(torch)
+                        or (bool(torch.is_grad_enabled()) and (z_in.requires_grad or m_in.requires_grad))
+                    ):
+                        return _decline(op_name, "mps_training_or_grad_disabled")
+                    if m_in.dtype != z_in.dtype or z_in.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                        return _decline(op_name, "mps_dtype_mismatch")
+                    _bit_all_valid = int(getattr(OpFlag, "MASK_ALL_VALID", 1 << 17))
+                    _mps_mask_flags, mps_mask_class = _resolve_op_mask_flags_and_class(
+                        pair_mask=pair_mask,
+                        msa_mask=msa_mask,
+                        pair_mask_was_none=pm_was_none,
+                        msa_mask_was_none=mm_was_none,
+                        assume_all_valid_mask=assume_all_valid_mask,
+                        has_msa_mask=True,
+                        allow_separable_padded=False,
+                        allow_uncached_inference_scan=True,
+                    )
+                    if mps_mask_class != "all_valid" or (_mps_mask_flags & _bit_all_valid) == 0:
+                        return _decline(
+                            op_name,
+                            "mask:msa_partial" if mps_mask_class == "all_valid" else f"mask:{mps_mask_class}",
+                        )
+                    cur_slab_flags_m = _maybe_reprobe_variant(self_mod)
+                    if cur_slab_flags_m is None:
+                        return _decline(op_name, "unknown_of3_variant")
+                    try:
+                        from ariax_formers.metal import _mps_dispatch
+
+                        is_swiglu_m = bool(cur_slab_flags_m & int(getattr(OpFlag, "TRANS_SWIGLU", 0)))
+                        end_no_t_m = bool(
+                            cur_slab_flags_m & int(getattr(OpFlag, "TRIATTN_END_BIAS_NO_TRANSPOSE", 0))
+                        )
+                        mps_res = _mps_dispatch.dispatch_plugin_msa_stack(
+                            self_mod,
+                            m_in,
+                            z_in,
+                            weights=_extract_of3_tensors(self_mod, spec),
+                            n_blocks=spec.n_blocks,
+                            h_pwa=spec.h_msa,
+                            d_pwa=spec.d_msa,
+                            h_tri=spec.h_tri,
+                            d_tri=spec.d_tri,
+                            msa_mask=None if mm_was_none else msa_mask,
+                            pair_mask=None if pm_was_none else pair_mask,
+                            opm_after_pwa=bool(cur_slab_flags_m & int(getattr(OpFlag, "MSA_OPM_AFTER_PWA", 0))),
+                            skip_last_msa=bool(cur_slab_flags_m & int(getattr(OpFlag, "MSA_SKIP_LAST_M_UPDATE", 0))),
+                            opm_bias_after_mean=bool(cur_slab_flags_m & int(getattr(OpFlag, "OPM_BIAS_AFTER_MEAN", 0))),
+                            pair_is_relu=not is_swiglu_m,
+                            msa_is_relu=not is_swiglu_m,
+                            end_bias_no_transpose=end_no_t_m,
+                            norm_has_offset=spec.norm_has_offset,
+                            eps=spec.eps_norm,
+                            opm_eps=1e-3,
+                        )
+                    except Exception:
+                        mps_res = None
+                    if mps_res is None:
+                        return _decline(op_name, "mps_unsupported")
+                    m_out_m, z_out_m = mps_res
+                    z_out_m = _restore_tensor_dtype(z_out_m, orig_z_dt)
+                    m_out_m = _restore_tensor_dtype(m_out_m, orig_m_dt)
+                    cand_out_m = z_out_m if (dict_call or spec.returns_bare_z) else (m_out_m, z_out_m)
+                    out_m = maybe_verify_output(
+                        "openfold3",
+                        op_name,
+                        self_mod,
+                        lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
+                        cand_out_m,
+                    )
+                    if not is_verify_declined("openfold3", op_name, self_mod):
+                        record_dispatch("openfold3", op_name, "mps")
+                    return out_m
                 eff_arch = _resolve_cuda_arch_for_device(z_in.device)
                 if eff_arch is None:
                     return _decline(op_name, "unsupported_cuda_arch")
@@ -1886,6 +1966,61 @@ def patch_module(
             )
             if not dtype_ok:
                 return _decline(op_name, dt_reason)
+            if z_in.device.type == "mps":
+                if self_mod.training or _autograd_active(torch):
+                    return _decline(op_name, "mps_training_or_grad_disabled")
+                _mps_mask_flags, mps_mask_class = _resolve_op_mask_flags_and_class(
+                    pair_mask=pair_mask,
+                    seq_mask=seq_mask,
+                    pair_mask_was_none=pm_was_none,
+                    seq_mask_was_none=sm_was_none,
+                    assume_all_valid_mask=assume_all_valid_mask,
+                    has_seq_mask=True,
+                    allow_uncached_inference_scan=True,
+                )
+                if not _is_pair_mask_supported_for_native(mps_mask_class):
+                    return _decline(op_name, f"mask:{mps_mask_class}")
+                if mps_mask_class != "all_valid" and _has_fully_masked_attention_row(
+                    pair_mask, None if sm_was_none else seq_mask
+                ):
+                    return _decline(op_name, "mask:fully_masked_row")
+                cur_slab_flags_m = _maybe_reprobe_variant(self_mod)
+                if cur_slab_flags_m is None:
+                    return _decline(op_name, "unknown_of3_variant")
+                try:
+                    from ariax_formers.metal import _mps_dispatch
+
+                    mps_res = _mps_dispatch.dispatch_plugin_pair_stack(
+                        "pairformer",
+                        self_mod,
+                        {"s": s_in, "z": z_in, "pair_mask": pair_mask, "seq_mask": seq_mask},
+                        weights=_extract_of3_tensors(self_mod),
+                        n_blocks=spec.n_blocks,
+                        op_flags=cur_slab_flags_m,
+                        h_tri=spec.h_tri,
+                        d_tri=spec.d_tri,
+                        h_s=spec.h_s,
+                        d_s=spec.d_s,
+                        eps=spec.eps_norm,
+                        norm_has_offset=spec.norm_has_offset,
+                        attn_mask_bias=-1e9,
+                    )
+                except Exception:
+                    mps_res = None
+                if mps_res is None:
+                    return _decline(op_name, "mps_unsupported")
+                s_out_m = _restore_tensor_dtype(mps_res[0], orig_s_dt)
+                z_out_m = _restore_tensor_dtype(mps_res[1], orig_z_dt)
+                out_m = maybe_verify_output(
+                    "openfold3",
+                    op_name,
+                    self_mod,
+                    lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
+                    (s_out_m, z_out_m),
+                )
+                if not is_verify_declined("openfold3", op_name, self_mod):
+                    record_dispatch("openfold3", op_name, "mps")
+                return out_m
             eff_arch = _resolve_cuda_arch_for_device(z_in.device)
             if eff_arch is None:
                 return _decline(op_name, "unsupported_cuda_arch")
@@ -2040,13 +2175,9 @@ class OpenFold3Plugin(UpstreamPlugin):
     name = "openfold3"
     trigger_modules = (
         "openfold3.core.model.latent.pairformer",
-        "openfold3.core.model.layers.pairformer",
         "openfold3.core.model.layers.msa",
-        "openfold3.core.model.latent.msa",
         "openfold3.core.model.latent.msa_module",
-        "openfold3.core.model.heads.diffusion_transformer",
         "openfold3.core.model.layers.diffusion_transformer",
-        "openfold3.core.model.structure.diffusion_transformer",
     )
 
     def __init__(self) -> None:
@@ -2085,10 +2216,8 @@ class OpenFold3Plugin(UpstreamPlugin):
         with PATCH_MANAGER.transaction(self.name):
             for mod_name, cls_name in (
                 ("openfold3.core.model.latent.pairformer", "PairFormerStack"),
-                ("openfold3.core.model.layers.pairformer", "PairformerStack"),
                 ("openfold3.core.model.layers.msa", "MSAModule"),
                 ("openfold3.core.model.layers.msa", "MSAModuleStack"),
-                ("openfold3.core.model.latent.msa", "MSAModuleStack"),
                 ("openfold3.core.model.latent.msa_module", "MSAModuleStack"),
             ):
                 try:
@@ -2136,9 +2265,7 @@ class OpenFold3Plugin(UpstreamPlugin):
                 patched.append(sym)
 
             for mod_name, cls_name in (
-                ("openfold3.core.model.heads.diffusion_transformer", "DiffusionTransformer"),
                 ("openfold3.core.model.layers.diffusion_transformer", "DiffusionTransformer"),
-                ("openfold3.core.model.structure.diffusion_transformer", "DiffusionTransformer"),
             ):
                 try:
                     mod = importlib.import_module(mod_name)

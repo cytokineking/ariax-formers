@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 
 from ariax_formers.core.paths import csrc_root
-from ariax_formers.jax import prng_pack
 
 
 def _available_cxx_compilers() -> list[str]:
@@ -344,6 +343,7 @@ def test_p15_draw_single_block_pair_masks_exact_parity():
     """Verify draw_single_block_pair_masks matches upstream JAX bernoulli draws bit-for-bit."""
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
+    from ariax_formers.jax import prng_pack
 
     root_k = jax.random.PRNGKey(12345)
     k0, k1, k2, k3 = jax.random.split(root_k, 4)
@@ -384,7 +384,7 @@ def test_p15_auto_pad16_and_logical_l_dropout_invariance(monkeypatch):
     """Verify AFM_AUTO_PAD16 policy, tail zeroing, and exact logical-L ThreeFry invariance."""
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
-    from ariax_formers.jax import trunk_ops
+    from ariax_formers.jax import prng_pack, trunk_ops
 
     monkeypatch.delenv("AFM_AUTO_PAD16", raising=False)
     assert trunk_ops.auto_pad16_enabled() is True
@@ -501,7 +501,7 @@ def test_p15_extra_msa_empty_gate_and_monomer_eligibility(monkeypatch):
     """Verify extra=0 accepts (0,L)/(N,L) all-zero without empty_extra_msa and monomer is eligible."""
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
-    from ariax_formers.jax import trunk_ops
+    from ariax_formers.jax import prng_pack, trunk_ops
 
     calls: list[tuple[tuple[int, ...], int]] = []
     captured_em: list[jax.Array] = []
@@ -804,10 +804,6 @@ def test_p15_raw_block_validators_sm90_sm120(tmp_path):
         root / "core" / "kernels" / "sm120a" / "trimul_sm120a_panres.cuh",
         "inline bool unpack_sm120_tm_weights(",
     )
-    opt_fn = _extract_fn_block(
-        root / "core" / "kernels" / "sm120a" / "trimul_sm120a_opt.cuh",
-        "inline bool unpack_sm120_tm_weights(",
-    )
     ta90_fb_fn = _extract_fn_block(
         root / "core" / "kernels" / "sm90a" / "triattn_sm90a_fused_bwd_tu.cu",
         "inline bool unpack_weights(",
@@ -816,17 +812,9 @@ def test_p15_raw_block_validators_sm90_sm120(tmp_path):
         root / "core" / "kernels" / "sm90a" / "triattn_sm90a_onchip_tu.cu",
         "inline bool unpack_weights(",
     )
-    tm90_cr_fn = _extract_fn_block(
-        root / "core" / "kernels" / "sm90a" / "trimul_sm90a_chanres_tu.cu",
-        "inline bool unpack_weights(",
-    )
     tm90_c4_fn = _extract_fn_block(
         root / "core" / "kernels" / "sm90a" / "trimul_sm90a_cluster4_tu.cu",
         "inline bool c4_unpack_w(",
-    )
-    tm90_k3_fn = _extract_fn_block(
-        root / "core" / "kernels" / "sm90a" / "trimul_sm90a_fused_ctr_k3_tu.cu",
-        "inline bool unpack_weights(",
     )
     tm90_kf_fn = _extract_fn_block(
         root / "core" / "kernels" / "sm90a" / "trimul_sm90a_k1k3b_fast_tu.cu",
@@ -890,12 +878,9 @@ inline bool range_valid(const void* p, uint64_t n) {{ return p != nullptr && rei
 inline bool c4_range_ok(const void* p, uint64_t n) {{ return range_valid(p, n); }}
 
 namespace sm120_panres {{ {panres_fn} }}
-namespace sm120_opt {{ {opt_fn} }}
 namespace sm90_ta_fb {{ {ta90_fb_fn} }}
 namespace sm90_ta_oc {{ {ta90_oc_fn} }}
-namespace sm90_tm_cr {{ {tm90_cr_fn} }}
 namespace sm90_tm_c4 {{ {tm90_c4_fn} }}
-namespace sm90_tm_k3 {{ {tm90_k3_fn} }}
 namespace sm90_tm_kf {{ {tm90_kf_fn} }}
 namespace sm90_tm_v6 {{ {tm90_v6_fn} }}
 namespace sm90_w8_ta {{ using namespace tc2::trunk; {w8_ta_fn} }}
@@ -928,14 +913,6 @@ int main() {{
     assert(!sm120_panres::unpack_sm120_tm_weights(slab, &d_bad_swap, TC2_ARCH_SM120A, 1u, out != 0, &wp));
     assert(!sm120_panres::unpack_sm120_tm_weights(slab, &d_bad_bytes, TC2_ARCH_SM120A, 1u, out != 0, &wp));
     assert(!sm120_panres::unpack_sm120_tm_weights(slab, &d_bad_lay, TC2_ARCH_SM120A, 1u, out != 0, &wp));
-
-    assert(sm120_opt::unpack_sm120_tm_weights(slab, &d_c1, TC2_ARCH_SM120A, 1u, out != 0, &wp));
-    assert(sm120_opt::unpack_sm120_tm_weights(slab, &d_cm, TC2_ARCH_SM120A, 4u, out != 0, &wp));
-    assert(sm120_opt::unpack_sm120_tm_weights(slab, &d_rw, TC2_ARCH_SM120A, 1u, out != 0, &wp));
-    assert(!sm120_opt::unpack_sm120_tm_weights(slab, &d_rw, TC2_ARCH_SM120A, 2u, out != 0, &wp));
-    assert(!sm120_opt::unpack_sm120_tm_weights(slab, &d_raw_noflag, TC2_ARCH_SM120A, 1u, out != 0, &wp));
-    assert(!sm120_opt::unpack_sm120_tm_weights(slab, &d_can_withflag, TC2_ARCH_SM120A, 1u, out != 0, &wp));
-    assert(!sm120_opt::unpack_sm120_tm_weights(slab, &d_bad_off, TC2_ARCH_SM120A, 1u, out != 0, &wp));
   }}
 
   // SM90 TM & TA validators.
@@ -955,17 +932,6 @@ int main() {{
     Tc2SublayerWeightDesc dbad_noflag = dr; dbad_noflag.flags &= ~TC2_WFLAG_RAW_BLOCK_PAYLOAD;
     Tc2SublayerWeightDesc dbad_off = dr; dbad_off.offset += 256ULL;
     TmSm90Weights w{{}}; TmV6Weights wv6{{}}; TmC4Weights wc4{{}}; uint64_t sb = 0; uint32_t bi = 99;
-    assert(sm90_tm_cr::unpack_weights(&ctx, &d1, &dc, out, &w, &sb, &bi) && sb == expected_s1 && bi == 0);
-    assert(sm90_tm_cr::unpack_weights(&ctx, &d4, &dm, out, &w, &sb, &bi) && bi == 3);
-    assert(sm90_tm_cr::unpack_weights(&ctx, &d1, &dr, out, &w, &sb, &bi) && sb == expected_blk && bi == 0);
-    assert(!sm90_tm_cr::unpack_weights(&ctx, &d4, &dr, out, &w, &sb, &bi));
-    assert(!sm90_tm_cr::unpack_weights(&ctx, &d1, &dbad_noflag, out, &w, &sb, &bi));
-    assert(!sm90_tm_cr::unpack_weights(&ctx, &d1, &dbad_off, out, &w, &sb, &bi));
-
-    assert(sm90_tm_k3::unpack_weights(&ctx, &d1, &dc, out, &w, &sb, &bi) && sb == expected_s1);
-    assert(sm90_tm_k3::unpack_weights(&ctx, &d1, &dr, out, &w, &sb, &bi) && sb == expected_blk && bi == 0);
-    assert(!sm90_tm_k3::unpack_weights(&ctx, &d1, &dbad_noflag, out, &w, &sb, &bi));
-
     assert(sm90_tm_kf::unpack_weights(&ctx, &d1, &dc, out, &w, &sb, &bi) && sb == expected_s1);
     assert(sm90_tm_kf::unpack_weights(&ctx, &d1, &dr, out, &w, &sb, &bi) && sb == expected_blk && bi == 0);
     assert(!sm90_tm_kf::unpack_weights(&ctx, &d1, &dbad_off, out, &w, &sb, &bi));
@@ -1068,6 +1034,7 @@ int main() {
     assert "afm_core_extra_msa_plan_sizes_v2(" in ffi_src
 
     # trunk_ops._ensure_core_api_version rejects missing, v1, v3 and accepts v2.
+    pytest.importorskip("jax")
     from ariax_formers.jax import trunk_ops
 
     def _mk_lib(ver):
@@ -1289,7 +1256,7 @@ extern "C" TC2_EXPORT Tc2Status tc2_trunk_get_arch_ops(uint32_t arch_id, const T
     # Verify try_run_native_extra_msa_stack forwards opm_first=False.
     pytest.importorskip("jax")
     import jax.numpy as jnp
-    from ariax_formers.jax import trunk_ops
+    from ariax_formers.jax import prng_pack, trunk_ops
 
     got_opm: list[bool | None] = []
     monkeypatch.setattr(trunk_ops, "native_aux_enabled", lambda: True)
@@ -1316,7 +1283,7 @@ def test_p15_prepacked_extra_msa_carry_key_parity(monkeypatch):
     """P1 #6: Prepacked ExtraMSA dropout advances safe_subkey identically to draw_evo_masks."""
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
-    from ariax_formers.jax import trunk_ops, prng_compat
+    from ariax_formers.jax import prng_compat, prng_pack, trunk_ops
 
     monkeypatch.setattr(trunk_ops, "native_aux_enabled", lambda: True)
     monkeypatch.setattr(trunk_ops.jax, "default_backend", lambda: "gpu")
@@ -1357,7 +1324,7 @@ def test_p15_monomer_template_pair_stack_config_and_6way_keys(monkeypatch):
     """P1 #7: try_run_native_template_stack accepts bare monomer TPS config and uses 6-way split."""
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
-    from ariax_formers.jax import trunk_ops, prng_compat
+    from ariax_formers.jax import prng_compat, prng_pack, trunk_ops
 
     monkeypatch.setattr(trunk_ops, "native_aux_enabled", lambda: True)
     monkeypatch.setattr(trunk_ops.jax, "default_backend", lambda: "gpu")
@@ -1423,7 +1390,7 @@ def test_p15_structure_module_stop_rot_gradient_forwarding(monkeypatch):
     """P1 #9: try_run_native_structure_module forwards stop_rot_gradient explicitly or from config."""
     pytest.importorskip("jax")
     import jax.numpy as jnp
-    from ariax_formers.jax import trunk_ops
+    from ariax_formers.jax import prng_pack, trunk_ops
 
     monkeypatch.setattr(trunk_ops, "native_sm_enabled", lambda: True)
     monkeypatch.setattr(trunk_ops.jax, "default_backend", lambda: "gpu")

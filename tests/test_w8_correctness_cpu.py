@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU unit tests for Wave 8 correctness, VRAM tape fixes, OF3 variant probe & MSA mask stripping."""
 from __future__ import annotations
 
@@ -115,55 +115,6 @@ def _make_esmc_weights(*, d_model: int = 16, n_heads: int = 2, ff_hidden: int = 
         "b0.w_12": _w(2 * ff_hidden, d_model),
         "b0.w_3": _w(d_model, ff_hidden),
     }
-
-
-def _make_msa_weights(*, c_m: int = 8, c_z: int = 8, c_opm: int = 4, h_tri: int = 2, d_tri: int = 4, h_msa: int = 2, d_msa: int = 4) -> dict[str, torch.Tensor]:
-    g = torch.Generator().manual_seed(31)
-    def _w(o: int, i: int) -> torch.Tensor:
-        return torch.randn((o, i), generator=g) * (0.2 / math.sqrt(i))
-
-    w: dict[str, torch.Tensor] = {
-        "b0.opm.ln.w": torch.ones(c_m),
-        "b0.opm.ln.b": torch.zeros(c_m),
-        "b0.opm.a.w": _w(c_opm, c_m),
-        "b0.opm.b.w": _w(c_opm, c_m),
-        "b0.opm.o.w": _w(c_z, c_opm * c_opm),
-        "b0.pwa.ln_m.w": torch.ones(c_m),
-        "b0.pwa.ln_m.b": torch.zeros(c_m),
-        "b0.pwa.ln_z.w": torch.ones(c_z),
-        "b0.pwa.ln_z.b": torch.zeros(c_z),
-        "b0.pwa.b.w": _w(h_msa, c_z),
-        "b0.pwa.v.w": _w(h_msa * d_msa, c_m),
-        "b0.pwa.g.w": _w(h_msa * d_msa, c_m),
-        "b0.pwa.o.w": _w(c_m, h_msa * d_msa),
-        "b0.tm.ln.w": torch.ones(c_m),
-        "b0.tm.ln.b": torch.zeros(c_m),
-        "b0.tm.a.w": _w(c_m * 2, c_m),
-        "b0.tm.b.w": _w(c_m * 2, c_m),
-        "b0.tm.o.w": _w(c_m, c_m * 2),
-        "b0.tz.ln.w": torch.ones(c_z),
-        "b0.tz.ln.b": torch.zeros(c_z),
-        "b0.tz.a.w": _w(c_z * 2, c_z),
-        "b0.tz.b.w": _w(c_z * 2, c_z),
-        "b0.tz.o.w": _w(c_z, c_z * 2),
-    }
-    for tm_name in ("b0.tm_out", "b0.tm_in"):
-        w[f"{tm_name}.ln_in.w"] = torch.ones(c_z)
-        w[f"{tm_name}.ln_in.b"] = torch.zeros(c_z)
-        w[f"{tm_name}.ln_out.w"] = torch.ones(c_z)
-        w[f"{tm_name}.ln_out.b"] = torch.zeros(c_z)
-        for p in ("pa", "pb", "ga", "gb"):
-            w[f"{tm_name}.{p}.w"] = _w(c_z, c_z)
-        w[f"{tm_name}.o.w"] = _w(c_z, c_z)
-        w[f"{tm_name}.go.w"] = _w(c_z, c_z)
-    for ta_name in ("b0.ta_start", "b0.ta_end"):
-        w[f"{ta_name}.ln.w"] = torch.ones(c_z)
-        w[f"{ta_name}.ln.b"] = torch.zeros(c_z)
-        for p in ("q", "k", "v", "g"):
-            w[f"{ta_name}.{p}.w"] = _w(h_tri * d_tri, c_z)
-        w[f"{ta_name}.b.w"] = _w(h_tri, c_z)
-        w[f"{ta_name}.o.w"] = _w(c_z, h_tri * d_tri)
-    return w
 
 
 # ---------------------------------------------------------------------------
@@ -988,12 +939,15 @@ def test_is_native_pf_bwd_supported_dtri64_and_direct_fwd_guards(monkeypatch: py
     assert torch_ops._is_native_pf_bwd_supported(
         model_kind=int(ModelKind.PROTENIX_V2), op_flags=base, c_z=256, h_tri=8, d_tri=64
     ) is True
-    # D_tri=128 and H_tri=16 rejected cleanly.
+    # D_tri=64 and H_tri=16 accepted; D_tri=128 and H_tri=17 rejected cleanly.
     assert torch_ops._is_native_pf_bwd_supported(
         model_kind=int(ModelKind.BOLTZ2), op_flags=base, c_z=256, h_tri=4, d_tri=128
     ) is False
     assert torch_ops._is_native_pf_bwd_supported(
         model_kind=int(ModelKind.BOLTZ2), op_flags=base, c_z=256, h_tri=16, d_tri=16
+    ) is True
+    assert torch_ops._is_native_pf_bwd_supported(
+        model_kind=int(ModelKind.BOLTZ2), op_flags=base, c_z=256, h_tri=17, d_tri=16
     ) is False
     # Precision / storage / model kind guards remain exact.
     assert torch_ops._is_native_pf_bwd_supported(

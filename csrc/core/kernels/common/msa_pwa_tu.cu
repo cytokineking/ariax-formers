@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Standalone CUDA kernels for AF3 MSAModule / MSA Pairformer:
 //   - OuterProductMean: 2D-tiled Factorization-B for arbitrary N_msa <= 5120,

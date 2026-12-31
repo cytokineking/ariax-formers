@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave-2/3 CPU unit tests for BoltzGen, HF-ESMFold plugins & benchmark CLI."""
 from __future__ import annotations
 

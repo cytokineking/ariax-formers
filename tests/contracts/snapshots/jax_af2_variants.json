@@ -1,0 +1,2026 @@
+{
+  "classes": [
+    {
+      "attributes": {
+        "_cfg": "config.model_config('model_1_multimer')",
+        "_inputs": "{}",
+        "_num": "kwargs.pop('num_seq', 1)",
+        "_params": "{}",
+        "_tmp": "{'traj': {'seq': [], 'xyz': [], 'plddt': [], 'pae': []}, 'log': [], 'best': {}}",
+        "protocol": "protocol"
+      },
+      "bases": [
+        "design_model",
+        "_af_inputs",
+        "_af_loss",
+        "_af_prep",
+        "_af_design",
+        "_af_utils"
+      ],
+      "child_modules": [],
+      "class_name": "mk_af_model",
+      "contract_key": "colabdesign.mk_af_model._get_model",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "_get_model": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "cfg"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "callback"
+            }
+          ],
+          "raw": "(self, cfg, callback = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": true,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": "'fixbb'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "protocol"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_multimer"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_templates"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "debug"
+          },
+          {
+            "annotation": null,
+            "default": "'.'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "data_dir"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "VAR_KEYWORD",
+            "name": "kwargs"
+          }
+        ],
+        "raw": "(self, protocol = 'fixbb', use_multimer = False, use_templates = False, debug = False, data_dir = '.', **kwargs)",
+        "return_annotation": null
+      },
+      "module_path": "colabdesign.af.model",
+      "plugin": "colabdesign",
+      "qualname": "mk_af_model",
+      "source_commit": "8fd167de",
+      "source_file": "colabdesign/af/model.py",
+      "source_repo": "sokrypton/ColabDesign"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "AlphaFoldIteration",
+      "contract_key": "af2.AlphaFoldIteration",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": true,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "batch"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "VAR_KEYWORD",
+              "name": "kwargs"
+            }
+          ],
+          "raw": "(self, batch, **kwargs)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": "'alphafold_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, name = 'alphafold_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "colabdesign.af.alphafold.model.modules",
+      "plugin": "colabdesign",
+      "qualname": "AlphaFoldIteration",
+      "source_commit": "8fd167de",
+      "source_file": "colabdesign/af/alphafold/model/modules.py",
+      "source_repo": "sokrypton/ColabDesign"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config",
+        "is_extra_msa": "is_extra_msa"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "EvoformerIteration",
+      "contract_key": "af2.EvoformerIteration",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "activations"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "masks"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "use_dropout"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "safe_key"
+            }
+          ],
+          "raw": "(self, activations, masks, use_dropout, safe_key = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "is_extra_msa"
+          },
+          {
+            "annotation": null,
+            "default": "'evoformer_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, is_extra_msa, name = 'evoformer_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "colabdesign.af.alphafold.model.modules",
+      "plugin": "colabdesign",
+      "qualname": "EvoformerIteration",
+      "source_commit": "8fd167de",
+      "source_file": "colabdesign/af/alphafold/model/modules.py",
+      "source_repo": "sokrypton/ColabDesign"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "AlphaFoldIteration",
+      "contract_key": "af2.AlphaFoldIterationMultimer",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "batch"
+            },
+            {
+              "annotation": null,
+              "default": "False",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "return_representations"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "safe_key"
+            }
+          ],
+          "raw": "(self, batch, return_representations = False, safe_key = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": "'alphafold_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, name = 'alphafold_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "colabdesign.af.alphafold.model.modules_multimer",
+      "plugin": "colabdesign",
+      "qualname": "AlphaFoldIteration",
+      "source_commit": "8fd167de",
+      "source_file": "colabdesign/af/alphafold/model/modules_multimer.py",
+      "source_repo": "sokrypton/ColabDesign"
+    },
+    {
+      "attributes": {
+        "_cfg": "config.model_config('model_1_multimer')",
+        "_inputs": "{}",
+        "_num": "kwargs.pop('num_seq', 1)",
+        "_params": "{}",
+        "_tmp": "{'traj': {'seq': [], 'xyz': [], 'plddt': [], 'pae': []}, 'log': [], 'best': {}}",
+        "protocol": "protocol"
+      },
+      "bases": [
+        "design_model",
+        "_af_inputs",
+        "_af_loss",
+        "_af_prep",
+        "_af_design",
+        "_af_utils"
+      ],
+      "child_modules": [],
+      "class_name": "mk_custom_af_model",
+      "contract_key": "colabdesign.mk_custom_af_model._get_model",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "_get_model": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "cfg"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "callback"
+            }
+          ],
+          "raw": "(self, cfg, callback = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": true,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": "'fixbb'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "protocol"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_multimer"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_templates"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "debug"
+          },
+          {
+            "annotation": null,
+            "default": "'.'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "data_dir"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "VAR_KEYWORD",
+            "name": "kwargs"
+          }
+        ],
+        "raw": "(self, protocol = 'fixbb', use_multimer = False, use_templates = False, debug = False, data_dir = '.', **kwargs)",
+        "return_annotation": null
+      },
+      "module_path": "custom_design.colabdesign.af.model",
+      "notes": "PartialCraft outer hook class defining _get_model(cfg, callback=None).",
+      "plugin": "colabdesign",
+      "qualname": "mk_custom_af_model",
+      "source_commit": "6a4b1598",
+      "source_file": "src/custom_design/colabdesign/af/model.py",
+      "source_repo": "HardyLaboratory/PartialCraft"
+    },
+    {
+      "attributes": {},
+      "bases": [
+        "mk_af_model",
+        "_mber_af_design",
+        "_mber_af_prep",
+        "_mber_af_loss",
+        "_mber_af_inputs",
+        "_mber_af_utils"
+      ],
+      "child_modules": [],
+      "class_name": "AFModel",
+      "contract_key": "mber.AFModel",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": true,
+        "has_var_positional": true,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "VAR_POSITIONAL",
+            "name": "args"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "VAR_KEYWORD",
+            "name": "kwargs"
+          }
+        ],
+        "raw": "(self, *args, **kwargs)",
+        "return_annotation": null
+      },
+      "module_path": "mber.models.colabdesign.model",
+      "notes": "Subclasses mk_af_model; vendored AF2 stack lives under mber.models.alphafold.model.*.",
+      "plugin": "alphafold2",
+      "qualname": "AFModel",
+      "source_commit": "5cc8e053",
+      "source_file": "src/mber/models/colabdesign/model.py",
+      "source_repo": "manifoldbio/mber-open"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "AlphaFoldIteration",
+      "contract_key": "af2.AlphaFoldIteration",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "ensembled_batch"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "non_ensembled_batch"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "is_training"
+            },
+            {
+              "annotation": null,
+              "default": "False",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "compute_loss"
+            },
+            {
+              "annotation": null,
+              "default": "False",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "ensemble_representations"
+            },
+            {
+              "annotation": null,
+              "default": "False",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "return_representations"
+            }
+          ],
+          "raw": "(self, ensembled_batch, non_ensembled_batch, is_training, compute_loss = False, ensemble_representations = False, return_representations = False)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": "'alphafold_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, name = 'alphafold_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "mber.models.alphafold.model.modules",
+      "plugin": "alphafold2",
+      "qualname": "AlphaFoldIteration",
+      "source_commit": "5cc8e053",
+      "source_file": "src/mber/models/alphafold/model/modules.py",
+      "source_repo": "manifoldbio/mber-open"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config",
+        "is_extra_msa": "is_extra_msa"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "EvoformerIteration",
+      "contract_key": "af2.EvoformerIteration",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "activations"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "masks"
+            },
+            {
+              "annotation": null,
+              "default": "True",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "is_training"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "safe_key"
+            }
+          ],
+          "raw": "(self, activations, masks, is_training = True, safe_key = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "is_extra_msa"
+          },
+          {
+            "annotation": null,
+            "default": "'evoformer_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, is_extra_msa, name = 'evoformer_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "mber.models.alphafold.model.modules",
+      "plugin": "alphafold2",
+      "qualname": "EvoformerIteration",
+      "source_commit": "5cc8e053",
+      "source_file": "src/mber/models/alphafold/model/modules.py",
+      "source_repo": "manifoldbio/mber-open"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "AlphaFoldIteration",
+      "contract_key": "af2.AlphaFoldIterationMultimer",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "batch"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "is_training"
+            },
+            {
+              "annotation": null,
+              "default": "False",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "return_representations"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "safe_key"
+            }
+          ],
+          "raw": "(self, batch, is_training, return_representations = False, safe_key = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": "'alphafold_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, name = 'alphafold_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "mber.models.alphafold.model.modules_multimer",
+      "plugin": "alphafold2",
+      "qualname": "AlphaFoldIteration",
+      "source_commit": "5cc8e053",
+      "source_file": "src/mber/models/alphafold/model/modules_multimer.py",
+      "source_repo": "manifoldbio/mber-open"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "AlphaFoldIteration",
+      "contract_key": "af2.AlphaFoldIteration",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": true,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "batch"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "VAR_KEYWORD",
+              "name": "kwargs"
+            }
+          ],
+          "raw": "(self, batch, **kwargs)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": "'alphafold_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, name = 'alphafold_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "bindcraft.af.alphafold.model.modules",
+      "plugin": "bindcraft2",
+      "qualname": "AlphaFoldIteration",
+      "source_commit": "6725b08b",
+      "source_file": "bindcraft/af/alphafold/model/modules.py",
+      "source_repo": "PacesaLab/BindCraft2"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config",
+        "is_extra_msa": "is_extra_msa"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "EvoformerIteration",
+      "contract_key": "af2.EvoformerIteration",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "activations"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "masks"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "use_dropout"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "safe_key"
+            }
+          ],
+          "raw": "(self, activations, masks, use_dropout, safe_key = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "is_extra_msa"
+          },
+          {
+            "annotation": null,
+            "default": "'evoformer_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, is_extra_msa, name = 'evoformer_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "bindcraft.af.alphafold.model.modules",
+      "plugin": "bindcraft2",
+      "qualname": "EvoformerIteration",
+      "source_commit": "6725b08b",
+      "source_file": "bindcraft/af/alphafold/model/modules.py",
+      "source_repo": "PacesaLab/BindCraft2"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "AlphaFoldIteration",
+      "contract_key": "af2.AlphaFoldIterationMultimer",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "batch"
+            },
+            {
+              "annotation": null,
+              "default": "False",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "return_representations"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "safe_key"
+            }
+          ],
+          "raw": "(self, batch, return_representations = False, safe_key = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": "'alphafold_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, name = 'alphafold_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "bindcraft.af.alphafold.model.modules_multimer",
+      "plugin": "bindcraft2",
+      "qualname": "AlphaFoldIteration",
+      "source_commit": "6725b08b",
+      "source_file": "bindcraft/af/alphafold/model/modules_multimer.py",
+      "source_repo": "PacesaLab/BindCraft2"
+    },
+    {
+      "attributes": {
+        "entity_kind": "function"
+      },
+      "bases": [],
+      "child_modules": [],
+      "class_name": "load_models_and_params",
+      "contract_key": "colabfold.load_models_and_params",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_models"
+          },
+          {
+            "annotation": "bool",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_templates"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_recycles"
+          },
+          {
+            "annotation": "Optional[float]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "recycle_early_stop_tolerance"
+          },
+          {
+            "annotation": "int",
+            "default": "1",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_ensemble"
+          },
+          {
+            "annotation": "Optional[List[int]]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "model_order"
+          },
+          {
+            "annotation": "str",
+            "default": "''",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "model_type"
+          },
+          {
+            "annotation": "Path",
+            "default": "Path('.')",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "data_dir"
+          },
+          {
+            "annotation": "float",
+            "default": "100",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "stop_at_score"
+          },
+          {
+            "annotation": "str",
+            "default": "'auto'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "rank_by"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "max_seq"
+          },
+          {
+            "annotation": "Optional[int]",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "max_extra_seq"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_cluster_profile"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_fuse"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_bfloat16"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_dropout"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "save_all"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "calc_extra_ptm"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_probs_extra"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_fast_kernels"
+          },
+          {
+            "annotation": "str",
+            "default": "'auto'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "kernel_backend"
+          },
+          {
+            "annotation": "str",
+            "default": "'tuned'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "compile_mode"
+          }
+        ],
+        "raw": "(num_models: int, use_templates: bool, num_recycles: Optional[int] = None, recycle_early_stop_tolerance: Optional[float] = None, num_ensemble: int = 1, model_order: Optional[List[int]] = None, model_type: str = '', data_dir: Path = Path('.'), stop_at_score: float = 100, rank_by: str = 'auto', max_seq: Optional[int] = None, max_extra_seq: Optional[int] = None, use_cluster_profile: bool = True, use_fuse: bool = True, use_bfloat16: bool = True, use_dropout: bool = False, save_all: bool = False, calc_extra_ptm: bool = False, use_probs_extra: bool = True, use_fast_kernels: bool = False, kernel_backend: str = 'auto', compile_mode: str = 'tuned') -> List[Tuple[str, model.RunModel, haiku.Params]]",
+        "return_annotation": "List[Tuple[str, model.RunModel, haiku.Params]]"
+      },
+      "init_signature": null,
+      "module_path": "colabfold.alphafold.models",
+      "notes": "Returns list of 3-tuples (name, RunModel, haiku.Params); preload must inspect item[2], not item[1].",
+      "plugin": "colabfold",
+      "qualname": "load_models_and_params",
+      "source_commit": "1b5ff19c",
+      "source_file": "colabfold/alphafold/models.py",
+      "source_repo": "sokrypton/ColabFold"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "AlphaFoldIteration",
+      "contract_key": "af2.AlphaFoldIteration",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "ensembled_batch"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "non_ensembled_batch"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "is_training"
+            },
+            {
+              "annotation": null,
+              "default": "False",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "compute_loss"
+            },
+            {
+              "annotation": null,
+              "default": "False",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "ensemble_representations"
+            },
+            {
+              "annotation": null,
+              "default": "False",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "return_representations"
+            }
+          ],
+          "raw": "(self, ensembled_batch, non_ensembled_batch, is_training, compute_loss = False, ensemble_representations = False, return_representations = False)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": "'alphafold_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, name = 'alphafold_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "alphafold.model.modules",
+      "plugin": "alphafold2",
+      "qualname": "AlphaFoldIteration",
+      "source_commit": "c77e5d2a",
+      "source_file": "alphafold/model/modules.py",
+      "source_repo": "google-deepmind/alphafold"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config",
+        "is_extra_msa": "is_extra_msa"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "EvoformerIteration",
+      "contract_key": "af2.EvoformerIteration",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "activations"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "masks"
+            },
+            {
+              "annotation": null,
+              "default": "True",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "is_training"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "safe_key"
+            }
+          ],
+          "raw": "(self, activations, masks, is_training = True, safe_key = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "is_extra_msa"
+          },
+          {
+            "annotation": null,
+            "default": "'evoformer_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, is_extra_msa, name = 'evoformer_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "alphafold.model.modules",
+      "plugin": "alphafold2",
+      "qualname": "EvoformerIteration",
+      "source_commit": "c77e5d2a",
+      "source_file": "alphafold/model/modules.py",
+      "source_repo": "google-deepmind/alphafold"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "AlphaFoldIteration",
+      "contract_key": "af2.AlphaFoldIterationMultimer",
+      "disposition": "native_candidate",
+      "expected_op": "af2_evoformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "batch"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "is_training"
+            },
+            {
+              "annotation": null,
+              "default": "False",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "return_representations"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "safe_key"
+            }
+          ],
+          "raw": "(self, batch, is_training, return_representations = False, safe_key = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": "'alphafold_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, name = 'alphafold_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "alphafold.model.modules_multimer",
+      "plugin": "alphafold2",
+      "qualname": "AlphaFoldIteration",
+      "source_commit": "c77e5d2a",
+      "source_file": "alphafold/model/modules_multimer.py",
+      "source_repo": "google-deepmind/alphafold"
+    },
+    {
+      "attributes": {
+        "compute_loss": "compute_loss",
+        "config": "config",
+        "global_config": "global_config"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "StructureModule",
+      "contract_key": "af2.StructureModule",
+      "disposition": "native_candidate",
+      "expected_op": "ipa_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "representations"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "batch"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "is_training"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "safe_key"
+            }
+          ],
+          "raw": "(self, representations, batch, is_training, safe_key = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "compute_loss"
+          },
+          {
+            "annotation": null,
+            "default": "'structure_module'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config, global_config, compute_loss = True, name = 'structure_module')",
+        "return_annotation": null
+      },
+      "module_path": "alphafold.model.folding",
+      "plugin": "alphafold2",
+      "qualname": "StructureModule",
+      "source_commit": "c77e5d2a",
+      "source_file": "alphafold/model/folding.py",
+      "source_repo": "google-deepmind/alphafold"
+    }
+  ],
+  "commit": "multi",
+  "family": "jax_af2_variants",
+  "package": "jax_af2_variants",
+  "schema_version": 1,
+  "source_commits": {
+    "HardyLaboratory/PartialCraft": "6a4b1598",
+    "PacesaLab/BindCraft2": "6725b08b",
+    "google-deepmind/alphafold": "c77e5d2a",
+    "manifoldbio/mber-open": "5cc8e053",
+    "sokrypton/ColabDesign": "8fd167de",
+    "sokrypton/ColabFold": "1b5ff19c"
+  },
+  "source_kind": "source_ast",
+  "trigger_modules": [
+    "colabdesign.af.model",
+    "colabdesign.af.alphafold.model.model",
+    "colabdesign.af.alphafold.model.modules",
+    "colabdesign.af.alphafold.model.modules_multimer",
+    "custom_design.colabdesign.af.model",
+    "mber.models.colabdesign.model",
+    "mber.models.alphafold.model.model",
+    "mber.models.alphafold.model.modules",
+    "mber.models.alphafold.model.modules_multimer",
+    "bindcraft.af.alphafold.model.model",
+    "bindcraft.af.alphafold.model.modules",
+    "bindcraft.af.alphafold.model.modules_multimer",
+    "colabfold.alphafold.models",
+    "alphafold.model.model",
+    "alphafold.model.modules",
+    "alphafold.model.modules_multimer",
+    "alphafold.model.folding"
+  ],
+  "upstream_repo": "sokrypton/ColabDesign+HardyLaboratory/PartialCraft+manifoldbio/mber-open+PacesaLab/BindCraft2+sokrypton/ColabFold+google-deepmind/alphafold",
+  "version": "multi"
+}

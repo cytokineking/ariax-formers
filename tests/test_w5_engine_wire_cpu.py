@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave 5 end-to-end CPU verification for C-ABI v2.2, engine wiring, and plugins.
 
 Verifies every merged Wave 5 pillar without requiring a GPU:
@@ -38,6 +38,7 @@ import subprocess
 import sys
 
 import pytest
+from _cuda_mock_helpers import ENGINE_FP32_LAUNCHER_STUBS_BODY
 import torch
 import torch.nn as nn
 
@@ -626,6 +627,9 @@ int32_t pf_atom_window_attn_fwd_v2_launch(const PfAtomWindowAttnParams&, uint8_t
 int32_t pf_boltzgen_mini_trimul_fwd_launch(const PfBoltzGenMiniTriMulParams&, const void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_miniformer_stack_fwd_launch(const PfBoltzGenMiniformerLayerParams*, uint32_t, const void*, const void*, void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_cond_trans_fwd_launch(const PfBoltzGenCondTransParams&, const void*, const void*, const void*, void*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+"""
+        + ENGINE_FP32_LAUNCHER_STUBS_BODY
+        + r"""
 void pf_diff_set_cublaslt_tile(int) noexcept { }
 int32_t pf_diff_gemm_nt_bf16_lt(cublasHandle_t, int, cudaStream_t, void*, uint64_t, int, int, int, const void*, int, const void*, int, void*, int, float, float) noexcept { return AFM_PF_OK; }
 int32_t pf_kabsch_align_fwd_launch(const float*, const float*, const float*, float*, uint32_t, uint32_t, cudaStream_t) noexcept { return AFM_PF_OK; }
@@ -635,9 +639,20 @@ int32_t pf_diff_add_q_bias_inplace_launch(void*, const float*, uint64_t, uint32_
 int32_t pf_diff_unpack_llbh_to_bhll_launch(const void*, void*, uint32_t, uint32_t, uint32_t, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_diff_fold_extra_and_mask_bf16_launch(void*, uint32_t, uint32_t, uint32_t, const void*, uint8_t, const uint8_t*, const uint8_t*, float, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_diff_precompute_all_biases_launch(const PfDiffPrecomputeBiasParams&, const void*, const PfDiffBiasBlockWeights*, void*, cudaStream_t) noexcept { return AFM_PF_OK; }
-int32_t pf_diff_adaln_cond_direct_asym_launch(uint64_t, uint32_t, uint32_t, float, uint8_t, const void*, const float*, const void*, const void*, const void*, void*, void*, void*, void*, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
-int32_t pf_diff_adaln_cond_direct_2site_asym_launch(uint64_t, uint32_t, uint32_t, float, float, uint8_t, const void*, const float*, const void*, const void*, const void*, const float*, const void*, const void*, const void*, void*, void*, void*, void*, void*, void*, void*, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
-int32_t pf_diff_adaln_norm_modulate_v3_launch(const void*, const void*, const float*, const void*, uint64_t, void*, uint64_t, uint32_t, uint8_t, float, uint64_t, cudaStream_t) noexcept { return AFM_PF_OK; }
+int32_t pf_diff_adaln_cond_direct_asym_launch(uint64_t, uint32_t, uint32_t, float, uint8_t, const void*, const float*, const void*, const void*, const void*, void*, void*, void*, void*, void*, uint64_t, int, cudaStream_t) noexcept {
+  ++g_diff_cond_win;
+  return AFM_PF_OK;
+}
+int32_t pf_diff_adaln_cond_direct_2site_asym_launch(uint64_t M, uint32_t, uint32_t, float, float, uint8_t, const void*, const float*, const void*, const void*, const void*, const float*, const void*, const void*, const void*, void*, void*, void*, void*, void*, void*, void*, void*, uint64_t, int, cudaStream_t) noexcept {
+  ++g_diff_cond_2site;
+  g_diff_cond_2site_M = M;
+  return AFM_PF_OK;
+}
+int32_t pf_diff_adaln_norm_modulate_v3_launch(const void*, const void*, const float*, const void*, uint64_t, void*, uint64_t, uint32_t, uint8_t, float, uint64_t cond_L, cudaStream_t) noexcept {
+  ++g_diff_norm_mod_v2;
+  g_diff_norm_mod_v2_cond_L = cond_L;
+  return AFM_PF_OK;
+}
 int32_t pf_diff_adaln_double_gate_cublas_v2_launch(const PfDiffAdalnSwigluParams&, const void*, const void*, const float*, const void*, uint64_t, const void*, const void*, const void*, const float*, const float*, const float*, uint8_t, void*, void*, void*, void*, uint64_t, void*, uint64_t, int, uint64_t, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_qk_norm_packed_qkvg_launch(const PfBoltzGenQkNormParams&, void*, cudaStream_t) noexcept { return AFM_PF_OK; }
 namespace megafuse {
@@ -710,7 +725,7 @@ int main() {
     assert(g_diff_ms_v2 == 1 && g_diff_ms_v2_has_qb == 1 && g_diff_ms_v2_is_e4m3 == 1);
     assert(g_diff_cond_win == 2 && g_diff_adaln_swiglu_fused == 1 && g_mxfp8_diff_ffw == 0);
 
-    // Same with FAST_MXFP8 routes Diffusion FFW to launch_mxfp8_diff_ffw_swiglu.
+    // With FAST_MXFP8 (L=64 -> routed to launch_mxfp8_diff_ffw_swiglu_ws).
     c.op_flags |= AFM_PF_OP_FAST_MXFP8;
     assert(afm_pf_query_sizes(&c, &sz) == AFM_PF_OK);
     da.cfg = c; da.slab_bytes = sz.slab_bytes; da.scratch_bytes = sz.fwd_scratch_bytes;

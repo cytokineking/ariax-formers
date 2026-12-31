@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Phase 2A bounded-scratch T0 forward engine for Deep-MSA Evoformer (9 <= S <= 512,
 // C_m=256, C_z=128, L <= 2048). Pure C++20 header (zero CUDA/XLA/JAX/PyTorch deps)

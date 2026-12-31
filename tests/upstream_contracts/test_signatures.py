@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Suite 1: Real harvested upstream ``forward()`` signature vs ``CallContract`` binding."""
 from __future__ import annotations
 
@@ -30,7 +30,28 @@ from .registry import (
 )
 
 _EXPECTED_FAMILIES = frozenset(
-    {"opendde", "boltz2", "esmfold2_hf", "protenix", "ipa_ecosystem", "ligandmpnn"}
+    {
+        "alphafold3",
+        "bioemu2_promera_mol1",
+        "biohub_esm",
+        "boltz2",
+        "boltz_community",
+        "boltz_protein_hunter",
+        "boltzgen",
+        "disco",
+        "esmfold2_hf",
+        "foundry_rfd4_proteina",
+        "ipa_ecosystem",
+        "jax_af2_variants",
+        "ligandmpnn",
+        "mpnn_variants",
+        "opendde",
+        "openfold3",
+        "protenix",
+    }
+)
+_VALID_DISPOSITIONS = frozenset(
+    {"native_candidate", "structural_component", "expected_reference", "decline_verified"}
 )
 
 _CONTRACT_LOOKUP: dict[str, CallContract] = {
@@ -101,17 +122,24 @@ def _dummy_kwargs_for_class(cls_name: str, family: str) -> dict[str, Any]:
     if family == "protenix" and cls_name == "DiffusionTransformer":
         return {"a": t, "s": t, "z": torch.zeros(1, 8, 4, 4), "inplace_safe": True, "chunk_size": 16, "enable_efficient_fusion": True}
     if family == "protenix" and cls_name == "AtomTransformer":
-        return {"q_l": t, "c_l": t, "p_lm": torch.zeros(1, 2, 32, 128, 8), "inplace_safe": True, "chunk_size": 8}
+        return {"q": t, "c": t, "p": torch.zeros(1, 2, 32, 128, 8), "inplace_safe": True, "chunk_size": 8}
     raise AssertionError(f"Missing fixture kwargs for {family}.{cls_name}")
 
 
 def test_all_six_core_snapshots_present_and_clean() -> None:
     snaps = load_all_snapshots(SNAPSHOT_DIR)
-    assert _EXPECTED_FAMILIES.issubset(snaps.keys())
+    assert len(snaps) == 17
+    assert set(snaps.keys()) == _EXPECTED_FAMILIES
     for fam, snap in snaps.items():
         assert snap.classes, f"empty snapshot: {fam}"
         assert snap.trigger_modules, f"missing trigger_modules: {fam}"
-        for p in (SNAPSHOT_DIR / f"{fam}.json").read_text(encoding="utf-8").splitlines():
+        text = (SNAPSHOT_DIR / f"{fam}.json").read_text(encoding="utf-8")
+        assert "verified_reference_spec" not in text, f"legacy disposition in {fam}.json"
+        for cls in snap.classes:
+            assert cls.disposition in _VALID_DISPOSITIONS, (
+                f"invalid disposition {cls.disposition!r} in {fam}.{cls.class_name}"
+            )
+        for p in text.splitlines():
             assert "/Users/" not in p and "/home/" not in p, f"local path leak in {fam}.json: {p}"
 
 
@@ -129,7 +157,6 @@ def test_core_contract_signatures_bind_strictly() -> None:
         ("esmfold2_hf", "EsmFold2DiffusionTransformer", "esmfold2.diff_transformer.token_a"),
         ("esmfold2_hf", "EsmFold2Trunk", "esmfold2.trunk"),
         ("protenix", "PairformerStack", "protenix.PairformerStack.forward"),
-        ("protenix", "PairformerNoSeq", "protenix.PairformerNoSeq.forward"),
         ("protenix", "MSAModule", "protenix.MSAModule.forward[dict]"),
         ("protenix", "DiffusionTransformer", "DiffusionTransformer.forward"),
         ("protenix", "AtomTransformer", "AtomTransformer.forward"),

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Host C++20 Sparse Neighborhood / Edge-Attention / Segmented-Reduction engine
 // and C-ABI exports (`afm_edge_*`).

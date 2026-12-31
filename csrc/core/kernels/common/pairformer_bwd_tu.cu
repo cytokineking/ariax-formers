@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Wave-3 Differentiable Frozen-Weight Pairformer Backward Kernels:
 //   - pf_trimul_bwd_launch            (Out/In, SWAP_AB, coalesced 32x32 SMEM-tiled transposes)

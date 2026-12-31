@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Python XLA FFI bindings, weight slab packer, and Shadow Oracle for the native CUDA trunk."""
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ _FP8_WARMED: set[tuple[str, int]] = set()
 _WARMED_ENGINES: dict[tuple[str, int], set[str]] = {}
 _CAPTURE_READY: set[tuple[str, int]] = set()
 _CPU_MOCK_CMD_READY: set[tuple[str, int]] = set()
+_CMDBUF_UNSUPPORTED: set[tuple[str, int]] = set()
 
 _PAIR_TARGETS = (
     ("tc2_trunk_warmup_blas", "tc2_trunk_warmup_blas_ffi"),
@@ -121,6 +122,24 @@ _ALLOWED_PAIR_BLOCK_KEYS = frozenset(("tm_out", "tm_in", "ta_start", "ta_end"))
 _UNSUPPORTED_EVO_BLOCK_KEYS = frozenset(("opm", "msa_row", "msa_col", "msa_trans", "pair_trans"))
 _DEFAULT_RESIDENT_MODELS = 5
 _EXPECTED_CORE_API_VERSION = 3
+_XLA_ALIGN_PAD_BYTES = 256  # TC2_CACHE_ALIGN slack for 128B-aligned XLA 0.5.3 internal temps.
+
+
+def _is_in_jax_trace() -> bool:
+    trace_ctx = getattr(getattr(jax, "core", None), "trace_ctx", None)
+    trace = getattr(trace_ctx, "trace", None)
+    if trace is not None and type(trace).__name__ != "EvalTrace":
+        return True
+    return False
+
+
+def _slab_pad_bytes(args: Sequence[Any]) -> int:
+    """Pad weight slabs by 256B only when tracing inside JIT/vmap (XLA 0.5.3 128B temp arena).
+
+    Eager/host-packed slabs allocate exact-size 256B-aligned top-level GPU buffers so
+    zero-copy slicing and MXFP8 prep stay exact and relocation-safe.
+    """
+    return _XLA_ALIGN_PAD_BYTES if (any(_is_jax_tracer(a) for a in args) or _is_in_jax_trace()) else 0
 
 _TM_KEYS_BF16 = ("wp", "bp", "wg", "bg", "wo", "bo", "wgo", "bgo")
 _TM_KEYS_F32 = ("gi", "bi", "go", "bo_ln")
@@ -330,6 +349,7 @@ def ensure_trunk_registered(
             _WARMED_ENGINES.pop(key, None)
             _CAPTURE_READY.discard(key)
             _CPU_MOCK_CMD_READY.discard(key)
+            _CMDBUF_UNSUPPORTED.discard(key)
 
             for base_name, sym in _PAIR_TARGETS:
                 target_name = _scoped_target_name(base_name, arch_tag, dev_ord, cmd=False)
@@ -389,7 +409,7 @@ def ensure_trunk_registered(
                             wb_name = _scoped_target_name("tc2_trunk_warmup_blas", arch_tag, dev_ord, cmd=False)
                             ws = jax.ffi.ffi_call(
                                 wb_name,
-                                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
                                 vmap_method="sequential",
                             )()
                             if _is_jax_tracer(ws):
@@ -407,7 +427,7 @@ def ensure_trunk_registered(
                             wa_name = _scoped_target_name("tc2_trunk_warmup_aux", arch_tag, dev_ord, cmd=False)
                             ws2 = jax.ffi.ffi_call(
                                 wa_name,
-                                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
                                 vmap_method="sequential",
                             )()
                             if _is_jax_tracer(ws2):
@@ -444,27 +464,54 @@ def ensure_trunk_registered(
             and (not want_fp8 or "fp8" in _WARMED_ENGINES.get(key, ()))
         )
         _cpu_mock_reg = (target_dev is None and jax.default_backend() != "gpu" and key in _WARMED)
-        if cmdbuf and ((_gpu_warmed and key not in _CAPTURE_READY) or (_cpu_mock_reg and key not in _CPU_MOCK_CMD_READY)):
+        if (
+            cmdbuf
+            and key not in _CMDBUF_UNSUPPORTED
+            and ((_gpu_warmed and key not in _CAPTURE_READY) or (_cpu_mock_reg and key not in _CPU_MOCK_CMD_READY))
+        ):
             from jaxlib import xla_client
 
             ffi_so = _SO_PATHS[key]
             ffi_lib = _FFI_LIBS[key]
-            for base_name, sym in _PAIR_TARGETS:
-                target_name = _scoped_target_name(base_name, arch_tag, dev_ord, cmd=True)
-                fn = getattr(ffi_lib, sym)
-                jax.ffi.register_ffi_target(
-                    target_name,
-                    jax.ffi.pycapsule(fn),
-                    platform="CUDA",
-                    traits=xla_client.CustomCallTargetTraits.COMMAND_BUFFER_COMPATIBLE,
-                )
-                trunk_build.register_runtime_op(arch_tag, dev_ord, target_name, ffi_so)
-            # Only mark _CAPTURE_READY after concrete GPU warmup succeeds for all enabled engines.
-            if _gpu_warmed:
-                _CAPTURE_READY.add(key)
-                _CPU_MOCK_CMD_READY.discard(key)
+            cmd_traits = getattr(
+                getattr(xla_client, "CustomCallTargetTraits", None),
+                "COMMAND_BUFFER_COMPATIBLE",
+                None,
+            )
+            if cmd_traits is None:
+                _CMDBUF_UNSUPPORTED.add(key)
             else:
-                _CPU_MOCK_CMD_READY.add(key)
+                try:
+                    for base_name, sym in _PAIR_TARGETS:
+                        target_name = _scoped_target_name(base_name, arch_tag, dev_ord, cmd=True)
+                        fn = getattr(ffi_lib, sym)
+                        jax.ffi.register_ffi_target(
+                            target_name,
+                            jax.ffi.pycapsule(fn),
+                            platform="CUDA",
+                            traits=cmd_traits,
+                        )
+                        trunk_build.register_runtime_op(arch_tag, dev_ord, target_name, ffi_so)
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if (
+                        "custom call traits" in msg
+                        or "custom_call_traits" in msg
+                        or "command_buffer" in msg
+                        or ("traits" in msg and "not supported" in msg)
+                    ):
+                        # Older PJRT plugins (e.g. jaxlib 0.5.3) lack custom-call
+                        # COMMAND_BUFFER_COMPATIBLE traits; fall back to non-_cmd targets.
+                        _CMDBUF_UNSUPPORTED.add(key)
+                    else:
+                        raise
+                else:
+                    # Only mark _CAPTURE_READY after concrete GPU warmup succeeds for all enabled engines.
+                    if _gpu_warmed:
+                        _CAPTURE_READY.add(key)
+                        _CPU_MOCK_CMD_READY.discard(key)
+                    else:
+                        _CPU_MOCK_CMD_READY.add(key)
 
         return lib, arch_tag, dev_ord
 
@@ -500,7 +547,7 @@ def _target_name(base: str, *, arch_tag: str, dev_ord: int, cmdbuf: bool) -> str
     is_gpu = jax.default_backend() == "gpu"
     fp8_ok = (not fp8_enabled()) or (k in _FP8_WARMED)
     use_cmd = bool(
-        cmdbuf and fp8_ok and (
+        cmdbuf and fp8_ok and k not in _CMDBUF_UNSUPPORTED and (
             k in _CAPTURE_READY
             or (k in _CPU_MOCK_CMD_READY and not is_gpu)
         )
@@ -633,7 +680,7 @@ def pack_evoformer_weight_slab(
     tname = _target_name("tc2_trunk_pack_slab", arch_tag=arch_tag, dev_ord=dev_ord, cmdbuf=cmdbuf)
     call = jax.ffi.ffi_call(
         tname,
-        jax.ShapeDtypeStruct((slab_bytes,), jnp.uint8),
+        jax.ShapeDtypeStruct((slab_bytes + _slab_pad_bytes(args),), jnp.uint8),
         vmap_method="sequential",
     )
     return _record_slab_kind(call(
@@ -787,7 +834,18 @@ def _resolve_vram_budget(
                 frac = _xla_mem_fraction() or 0.75
                 frac_cap = int(tot * frac)
                 eff_limit = min(frac_cap, max(limit, in_use + int(mem_info[0]) + reclaim))
-            free = int(free_vram_bytes) if free_vram_bytes is not None else max(1, eff_limit - in_use)
+            if free_vram_bytes is not None:
+                free = int(free_vram_bytes)
+            else:
+                free = max(1, eff_limit - in_use)
+                prealloc_off = os.environ.get("XLA_PYTHON_CLIENT_PREALLOCATE", "").strip().lower() in (
+                    "0", "false", "no", "off",
+                )
+                if prealloc_off and mem_info is not None:
+                    # Under XLA_PYTHON_CLIENT_PREALLOCATE=false with default BFC, bytes_limit is
+                    # not reserved upfront; clamp against actual CUDA free memory (+ reclaimable
+                    # same-process ext tape) so an external GPU tenant cannot cause tape OOM.
+                    free = max(1, min(free, int(mem_info[0]) + reclaim))
             return tot, free
         if mem_info is not None:
             free_raw, total_raw = mem_info
@@ -1475,7 +1533,10 @@ def _ext_mps_lock(dev_ord: int):
 
 
 def _xla_mem_fraction() -> float | None:
-    raw = os.environ.get("XLA_PYTHON_CLIENT_MEM_FRACTION", "").strip()
+    raw = (
+        os.environ.get("XLA_PYTHON_CLIENT_MEM_FRACTION", "").strip()
+        or os.environ.get("XLA_CLIENT_MEM_FRACTION", "").strip()
+    )
     if not raw:
         return None
     try:
@@ -1588,26 +1649,38 @@ def _ext_non_tape_overhead_bytes(
     jax_in_use_bytes: int = 0,
     mapped_main_bytes: int = 0,
     mapped_extra_bytes: int = 0,
+    is_growing: bool | None = None,
 ) -> int:
     """Estimate peak physical non-tape HBM3 bytes needed alongside Main+Extra tapes.
 
-    When a VMM tape slot is already mapped (warm trajectory reuse), driver
-    ``phys_free`` already excludes the initialized CUDA context and any already-
+    When reusing already-mapped VMM tape slots without growing (``is_growing=False``),
+    driver ``phys_free`` already excludes the initialized CUDA context and any already-
     resident JAX weight storage, so neither is double-charged against ``phys_free``.
-    Genuine future safety margin, heads/carry allocations, peak scratch, harness,
-    and explicit reserve overrides are always preserved.
+    On cold compile #1 (including when ``ext1`` traced before ``ext0``) or when growing
+    a slot to a larger length, full context/safety headroom and weight slabs are reserved.
+    Explicit ``AFM_EXTERNAL_TAPE_RESERVE_GIB`` overrides are always preserved.
     """
-    _ = extra_tape_bytes, num_blocks, n_msa
+    _ = num_blocks, n_msa
     pair_bytes = int(L) * int(L) * 128 * 2
     override = _external_tape_reserve_override_bytes()
     if override is not None:
         peak_sc = max(int(plan.peak_scratch_bytes) + int(extra_harness_bytes), int(extra_scratch_bytes))
         return override + peak_sc
-    has_resident_slot = int(mapped_main_bytes) > 0 or int(mapped_extra_bytes) > 0
+    eff_growing = (
+        bool(is_growing)
+        if is_growing is not None
+        else (
+            int(plan.total_tape_bytes) > int(mapped_main_bytes)
+            or int(extra_tape_bytes) > int(mapped_extra_bytes)
+        )
+    )
+    has_resident_slot = (not eff_growing) and (
+        int(mapped_main_bytes) > 0 or int(mapped_extra_bytes) > 0
+    )
     if has_resident_slot:
         ctx_and_safety = max(1 << 30, int(phys_total * 0.03))
     else:
-        ctx_and_safety = max(int(2.5 * (1 << 30)), int(phys_total * 0.04))
+        ctx_and_safety = max(int(3.5 * (1 << 30)), int(phys_total * 0.04))
     heads_tmpl_sm = max(1 << 30, 36 * pair_bytes)
     weight_bytes = int(plan.raw_plan.weight_slab_bytes)
     rec0_bytes = int(plan.raw_plan.rec0_carry_bytes)
@@ -1680,6 +1753,13 @@ def _plan_external_main_for_budget(
     def _fits(p: trunk_build.TapePlanResult | None) -> bool:
         if p is None:
             return False
+        req_main = int(p.total_tape_bytes)
+        req_extra = int(extra_tape_bytes)
+        is_growing = (req_main > int(mapped_main_bytes)) or (req_extra > int(mapped_extra_bytes))
+        if not is_growing:
+            # Reusing already-mapped VMM slots requires 0 new physical bytes;
+            # refusing reuse forces a second JAX-internal tape on top of ext0/ext1.
+            return True
         non_tape_ov = _ext_non_tape_overhead_bytes(
             phys_total=phys_total, L=L, num_blocks=num_blocks, n_msa=n_msa, plan=p,
             extra_tape_bytes=0, extra_scratch_bytes=extra_scratch_bytes,
@@ -1687,13 +1767,14 @@ def _plan_external_main_for_budget(
             jax_in_use_bytes=jax_in_use_bytes,
             mapped_main_bytes=mapped_main_bytes,
             mapped_extra_bytes=mapped_extra_bytes,
+            is_growing=True,
         )
         return _ext_incremental_bytes_fit(
             phys_free=eff_phys_free,
             mapped_main=mapped_main_bytes,
             mapped_extra=mapped_extra_bytes,
-            req_main=int(p.total_tape_bytes),
-            req_extra=int(extra_tape_bytes),
+            req_main=req_main,
+            req_extra=req_extra,
             non_tape_overhead=non_tape_ov,
             main_is_vmm=main_is_vmm,
             extra_is_vmm=extra_is_vmm,
@@ -2357,8 +2438,8 @@ def _make_pair_stack_op(
         sc_bytes = max(256, p0.peak_scratch_bytes + extra)
         out_types = (
             jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
-            jax.ShapeDtypeStruct((sc_bytes,), jnp.uint8),
-            jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+            jax.ShapeDtypeStruct((sc_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+            jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
         )
         return jax.ffi.ffi_call(nosave_name, out_types, vmap_method="sequential")(
             z_in, seq_mask_u8, slab, keep_pair_u8, pair_kr_f32,
@@ -2381,9 +2462,9 @@ def _make_pair_stack_op(
         sc_bytes = max(256, plan.peak_scratch_bytes + extra)
         out_types = (
             jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
-            jax.ShapeDtypeStruct((tape_bytes,), jnp.uint8),
-            jax.ShapeDtypeStruct((sc_bytes,), jnp.uint8),
-            jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+            jax.ShapeDtypeStruct((tape_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+            jax.ShapeDtypeStruct((sc_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+            jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
         )
         z_out, tape, _sc, _ws = jax.ffi.ffi_call(fwd_name, out_types, vmap_method="sequential")(
             z_in, seq_mask_u8, slab, keep_pair_u8, pair_kr_f32,
@@ -2407,8 +2488,8 @@ def _make_pair_stack_op(
         sc_bytes = max(256, plan.peak_scratch_bytes + extra)
         out_types = (
             jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
-            jax.ShapeDtypeStruct((sc_bytes,), jnp.uint8),
-            jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+            jax.ShapeDtypeStruct((sc_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+            jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
         )
         dz_in = jax.ffi.ffi_call(bwd_name, out_types, vmap_method="sequential")(
             jnp.asarray(dz_out, jnp.bfloat16), seq_mask_u8, slab, tape, keep_pair_u8, pair_kr_f32,
@@ -2541,8 +2622,8 @@ def trunk_pair_stack_nosave(
     nosave_name = _target_name("tc2_trunk_pair_fwd_nosave", arch_tag=arch_tag, dev_ord=dev_ord, cmdbuf=cmdbuf)
     out_types = (
         jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
-        jax.ShapeDtypeStruct((sc_bytes,), jnp.uint8),
-        jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+        jax.ShapeDtypeStruct((sc_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+        jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
     )
     return jax.ffi.ffi_call(nosave_name, out_types, vmap_method="sequential")(
         jnp.asarray(z, jnp.bfloat16), jnp.asarray(seq_mask_u8, jnp.uint8), slab, kp, kr,
@@ -2605,11 +2686,11 @@ def trunk_pair_stack_diag(
     diag_name = _target_name("tc2_trunk_pair_fwd_diag", arch_tag=arch_tag, dev_ord=dev_ord, cmdbuf=cmdbuf)
     out_types = (
         jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
-        jax.ShapeDtypeStruct((max(256, plan.total_tape_bytes),), jnp.uint8),
+        jax.ShapeDtypeStruct((max(256, plan.total_tape_bytes) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
         jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
         jax.ShapeDtypeStruct((nb, 2), jnp.float32),
-        jax.ShapeDtypeStruct((max(256, plan.peak_scratch_bytes + extra),), jnp.uint8),
-        jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+        jax.ShapeDtypeStruct((max(256, plan.peak_scratch_bytes + extra) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+        jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
     )
     z_out, _tape, tap_out, summary, _sc, _ws = jax.ffi.ffi_call(
         diag_name, out_types, vmap_method="sequential"
@@ -2801,13 +2882,29 @@ def slice_evo_slab_blocks(
     data_off = _wl_data_offset(nb)
     blk_bytes = _wl_block_bytes(aid)
     expected = data_off + nb * blk_bytes
-    if raw.ndim != 1 or raw.dtype != jnp.uint8 or int(raw.size) != expected:
+    if raw.ndim != 1 or raw.dtype != jnp.uint8:
         raise ValueError(
             f"Slab shape/dtype/size mismatch: got shape={getattr(raw, 'shape', None)} "
             f"dtype={getattr(raw, 'dtype', None)} size={int(raw.size)}, expected {expected} uint8 bytes "
             f"(arch_id={aid}, num_blocks={nb})"
         )
-    return jax.lax.slice_in_dim(raw, data_off, data_off + nb * blk_bytes).reshape((nb, blk_bytes))
+    raw_size = int(raw.size)
+    if raw_size == expected:
+        pad = 0
+    elif raw_size == expected + _XLA_ALIGN_PAD_BYTES:
+        if _is_jax_tracer(raw):
+            raise ValueError(
+                "Cannot zero-copy slice a padded traced weight slab without a concrete device address"
+            )
+        addr = int(raw.unsafe_buffer_pointer()) if hasattr(raw, "unsafe_buffer_pointer") else 0
+        pad = ((-addr) & (_XLA_ALIGN_PAD_BYTES - 1)) if addr else 0
+    else:
+        raise ValueError(
+            f"Slab shape/dtype/size mismatch: got shape={getattr(raw, 'shape', None)} "
+            f"dtype={getattr(raw, 'dtype', None)} size={raw_size}, expected {expected} uint8 bytes "
+            f"(arch_id={aid}, num_blocks={nb})"
+        )
+    return jax.lax.slice_in_dim(raw, pad + data_off, pad + data_off + nb * blk_bytes).reshape((nb, blk_bytes))
 
 
 def trunk_pair_step_from_evo_slab(
@@ -2915,8 +3012,8 @@ def trunk_pair_step_from_evo_slab(
             nosave_name,
             (
                 jax.ShapeDtypeStruct((l_pad, l_pad, 128), jnp.bfloat16),
-                jax.ShapeDtypeStruct((sc0_bytes,), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((sc0_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             vmap_method="sequential",
         )(
@@ -2930,9 +3027,9 @@ def trunk_pair_step_from_evo_slab(
             fwd_name,
             (
                 jax.ShapeDtypeStruct((l_pad, l_pad, 128), jnp.bfloat16),
-                jax.ShapeDtypeStruct((tape_bytes,), jnp.uint8),
-                jax.ShapeDtypeStruct((sc_bytes,), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((tape_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((sc_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             vmap_method="sequential",
         )(zp, smp, blk, kpp, krp, **{**common_attrs, "preset": np.int32(eff_preset)})
@@ -2945,8 +3042,8 @@ def trunk_pair_step_from_evo_slab(
             bwd_name,
             (
                 jax.ShapeDtypeStruct((l_pad, l_pad, 128), jnp.bfloat16),
-                jax.ShapeDtypeStruct((sc_bytes,), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((sc_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             vmap_method="sequential",
         )(
@@ -3181,10 +3278,24 @@ def trunk_evoformer_stack(
                 )
                 jax_cmp_feasible = jax_cmp.status == trunk_build.TC2_OK and bool(jax_cmp.fits_budget)
                 bfc_fp8 = int(getattr(jax_cmp, "fp8_tape_mode", 0))
+                _jax_prealloc_disabled = False
+                try:
+                    _dev = _gpu_device_for_ordinal(dev_ord) or _target_cuda_device()
+                    _ms = (_dev.memory_stats() or {}) if _dev is not None else None
+                    if _ms is not None:
+                        _jax_prealloc_disabled = int(_ms.get("bytes_limit") or 0) <= 0
+                except Exception:
+                    _jax_prealloc_disabled = False
                 if not jax_cmp_feasible:
                     ext_wins = True
                 elif ext_fp8 == bfc_fp8:
-                    ext_wins = int(ext_p.total_tape_bytes) >= int(jax_cmp.total_tape_bytes)
+                    if _jax_prealloc_disabled and _main_t1_blocks(ext_p) <= _main_t1_blocks(jax_cmp):
+                        # Under cuda_async + PREALLOCATE=false, JAX holds no preallocated pool;
+                        # prefer headroom-safe external VMM tape over dumping an equal/worse-T1
+                        # internal tape into XLA claimed_bytes.
+                        ext_wins = True
+                    else:
+                        ext_wins = int(ext_p.total_tape_bytes) >= int(jax_cmp.total_tape_bytes)
                 elif hybb_auto_gate and ext_fp8 == 0 and bfc_fp8 == 1 and _main_t1_blocks(ext_p) == 0:
                     # Under HybB+ AUTO, external BF16 already achieved 0 T1 blocks (so
                     # _plan_joint_main_and_extra_auto intentionally kept BF16 over HybB+);
@@ -3217,16 +3328,21 @@ def trunk_evoformer_stack(
             jax_in_use = _jax_in_use_bytes(dev_ord)
             main_is_vmm, extra_is_vmm = _ext_slot_vmm_flags(lib, dev_ord)
             main_harness = int(lib.tc2_trunk_extra_scratch_bytes(l_dim, n_msa, 1))
-            non_tape_ov = _ext_non_tape_overhead_bytes(
-                phys_total=phys_total, L=l_dim, num_blocks=int(num_blocks), n_msa=n_msa,
-                plan=plan, extra_tape_bytes=0, extra_scratch_bytes=0, extra_harness_bytes=main_harness,
-                jax_in_use_bytes=jax_in_use, mapped_main_bytes=mapped_main, mapped_extra_bytes=mapped_extra,
-            )
-            if _ext_incremental_bytes_fit(
-                phys_free=phys_free, mapped_main=mapped_main, mapped_extra=mapped_extra,
-                req_main=int(plan.total_tape_bytes), req_extra=0, non_tape_overhead=non_tape_ov,
-                main_is_vmm=main_is_vmm, extra_is_vmm=extra_is_vmm,
-            ):
+            req_main_expl = int(plan.total_tape_bytes)
+            expl_fits = req_main_expl <= int(mapped_main)
+            if not expl_fits:
+                non_tape_ov = _ext_non_tape_overhead_bytes(
+                    phys_total=phys_total, L=l_dim, num_blocks=int(num_blocks), n_msa=n_msa,
+                    plan=plan, extra_tape_bytes=0, extra_scratch_bytes=0, extra_harness_bytes=main_harness,
+                    jax_in_use_bytes=jax_in_use, mapped_main_bytes=mapped_main, mapped_extra_bytes=mapped_extra,
+                    is_growing=True,
+                )
+                expl_fits = _ext_incremental_bytes_fit(
+                    phys_free=phys_free, mapped_main=mapped_main, mapped_extra=mapped_extra,
+                    req_main=req_main_expl, req_extra=0, non_tape_overhead=non_tape_ov,
+                    main_is_vmm=main_is_vmm, extra_is_vmm=extra_is_vmm,
+                )
+            if expl_fits:
                 ext_candidate_plan = plan
                 _set_ext_tape_last_plan({
                     "used": True, "reason": "explicit_ext_ok", "L": l_dim,
@@ -3282,8 +3398,8 @@ def trunk_evoformer_stack(
             (
                 jax.ShapeDtypeStruct((n_msa, l_dim, 256), jnp.bfloat16),
                 jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
-                jax.ShapeDtypeStruct((sc0_bytes,), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((sc0_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             vmap_method="sequential",
         )(m_pad, z_pad, sm_pad, mm_pad, raw_slab, km, kp, mkr, pkr,
@@ -3316,8 +3432,8 @@ def trunk_evoformer_stack(
             (
                 jax.ShapeDtypeStruct((n_msa, l_dim, 256), jnp.bfloat16),
                 jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
-                jax.ShapeDtypeStruct((sc0_bytes,), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((sc0_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             vmap_method="sequential",
         )(m, z, sm, mm, sl, km_, kp_, mkr_, pkr_,
@@ -3411,8 +3527,8 @@ def trunk_evoformer_stack(
                                 jax.ShapeDtypeStruct((n_msa, l_dim, 256), jnp.bfloat16),
                                 jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
                                 jax.ShapeDtypeStruct((1,), jnp.uint64),
-                                jax.ShapeDtypeStruct((e_sc_bytes,), jnp.uint8),
-                                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                                jax.ShapeDtypeStruct((e_sc_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
                             ),
                             vmap_method="sequential",
                         )(m, z, sm, mm, sl, km_, kp_, mkr_, pkr_, **ext_attrs)
@@ -3455,9 +3571,9 @@ def trunk_evoformer_stack(
             (
                 jax.ShapeDtypeStruct((n_msa, l_dim, 256), jnp.bfloat16),
                 jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
-                jax.ShapeDtypeStruct((jax_tape_bytes,), jnp.uint8),
-                jax.ShapeDtypeStruct((jax_sc_bytes,), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((jax_tape_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((jax_sc_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             vmap_method="sequential",
         )(m, z, sm, mm, sl, km_, kp_, mkr_, pkr_, **jax_attrs)
@@ -3476,8 +3592,8 @@ def trunk_evoformer_stack(
                     (
                         jax.ShapeDtypeStruct((n_msa, l_dim, 256), jnp.bfloat16),
                         jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
-                        jax.ShapeDtypeStruct((bwd_sc_bytes,), jnp.uint8),
-                        jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                        jax.ShapeDtypeStruct((bwd_sc_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                        jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
                     ),
                     vmap_method="sequential",
                 )(jnp.asarray(dm_out, jnp.bfloat16), jnp.asarray(dz_out, jnp.bfloat16), sm, mm, sl, tape_or_tok, km_, kp_, mkr_, pkr_, **bwd_attrs)
@@ -3489,8 +3605,8 @@ def trunk_evoformer_stack(
                 (
                     jax.ShapeDtypeStruct((n_msa, l_dim, 256), jnp.bfloat16),
                     jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
-                    jax.ShapeDtypeStruct((bwd_sc_bytes,), jnp.uint8),
-                    jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                    jax.ShapeDtypeStruct((bwd_sc_bytes + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                    jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
                 ),
                 vmap_method="sequential",
             )(jnp.asarray(dm_out, jnp.bfloat16), jnp.asarray(dz_out, jnp.bfloat16), sm, mm, sl, tape_or_tok, km_, kp_, mkr_, pkr_, **bwd_attrs)
@@ -3890,16 +4006,27 @@ def _prepare_mxfp8_slab_impl(
         return 0
     nb = int(num_blocks)
     aid = trunk_build.ARCH_IDS[arch_tag]
-    slab_bytes = int(raw.nbytes)
+    slab_bytes = int(lib.tc2_trunk_weight_slab_bytes(aid, nb))
+    raw_size = int(raw.size)
+    if raw_size == slab_bytes:
+        if (addr & (_XLA_ALIGN_PAD_BYTES - 1)) != 0:
+            raise ValueError(f"Unpadded weight slab pointer 0x{addr:x} is not 256B-aligned")
+        eff_addr = addr
+    elif raw_size == slab_bytes + _XLA_ALIGN_PAD_BYTES:
+        eff_addr = addr + ((-addr) & (_XLA_ALIGN_PAD_BYTES - 1))
+    else:
+        raise ValueError(
+            f"Weight slab size mismatch for MXFP8 prep: got {raw_size}, expected {slab_bytes}"
+        )
     epoch = _get_or_alloc_mxfp8_epoch(
-        raw, key_prefix=(int(actual_dev), addr, nb), force_epoch=force_epoch
+        raw, key_prefix=(int(actual_dev), eff_addr, nb), force_epoch=force_epoch
     )
     st = int(lib.tc2_trunk_mxfp8_cache_prepare(
-        int(actual_dev), addr, slab_bytes, aid, nb, epoch, None,
+        int(actual_dev), eff_addr, slab_bytes, aid, nb, epoch, None,
     ))
     if st != trunk_build.TC2_OK:
         raise RuntimeError(f"tc2_trunk_mxfp8_cache_prepare failed: status={st}")
-    key = (int(actual_dev), addr, nb, epoch)
+    key = (int(actual_dev), eff_addr, nb, epoch)
     _attach_mxfp8_owner(raw, lib, key)
     return epoch
 
@@ -4073,11 +4200,12 @@ def _nvcc_probe_env_key() -> tuple[str | None, str | None, str | None, str | Non
 
 
 def _trunk_build_available(arch_tag: str) -> bool:
-    """Return True iff nvcc is available (bounded single-slot TTL + O(1) stat validation)."""
+    """Return True iff validated prebuilt wheel libs exist or nvcc is available."""
     import time
     import weakref
 
-    _ = arch_tag
+    if trunk_build.prebuilt_trunk_libs(arch_tag) is not None:
+        return True
     with _NVCC_AVAIL_LOCK:
         fn = trunk_build._find_nvcc
         key = _nvcc_probe_env_key()
@@ -4465,7 +4593,7 @@ def _extract_full_stacked_from_scope(
 ) -> list[jax.Array]:
     """Extract 79 stacked [num_blocks, ...] arrays matching tc2_trunk_pack_full_slab_ffi.
 
-    Preserves exact FoldJet [out, in] orientation for TriMul/TriAttn and exact Haiku
+    Preserves exact native [out, in] orientation for TriMul/TriAttn and exact Haiku
     [in, out] orientation for OPM/MSARow/MSACol/MSATrans/PairTrans.
     """
     nb = int(num_blocks)
@@ -4635,7 +4763,7 @@ def pack_full_evoformer_stacked_args(
     tname = _target_name("tc2_trunk_pack_full_slab", arch_tag=arch_tag, dev_ord=dev_ord, cmdbuf=cmdbuf)
     call = jax.ffi.ffi_call(
         tname,
-        jax.ShapeDtypeStruct((slab_bytes,), jnp.uint8),
+        jax.ShapeDtypeStruct((slab_bytes + _slab_pad_bytes(stacked_args),), jnp.uint8),
         vmap_method="sequential",
     )
     raw = _record_slab_kind(call(
@@ -5337,7 +5465,7 @@ def pack_model_tmpl64_slab(
     aid = trunk_build.ARCH_IDS[arch_tag]
     tname = _target_name("tc2_trunk_pack_tmpl64_slab", arch_tag=arch_tag, dev_ord=dev_ord, cmdbuf=cmdbuf)
     raw = jax.ffi.ffi_call(
-        tname, jax.ShapeDtypeStruct((slab_bytes,), jnp.uint8), vmap_method="sequential"
+        tname, jax.ShapeDtypeStruct((slab_bytes + _slab_pad_bytes(args),), jnp.uint8), vmap_method="sequential"
     )(*args, num_blocks=np.int32(nb))
     _record_slab_meta(raw, 0, stage_kind="tmpl", arch_id=aid, num_blocks=nb)
     return _NativeTrunkSlab(raw, is_full_evo=False, stage_kind="tmpl", arch_id=aid, num_blocks=nb, _token=_SLAB_PROVENANCE_TOKEN)
@@ -5418,7 +5546,7 @@ def pack_model_extra_msa_slab(
     ]
     tname = _target_name("tc2_trunk_pack_extra_msa_slab", arch_tag=arch_tag, dev_ord=dev_ord, cmdbuf=cmdbuf)
     raw = jax.ffi.ffi_call(
-        tname, jax.ShapeDtypeStruct((slab_bytes,), jnp.uint8), vmap_method="sequential"
+        tname, jax.ShapeDtypeStruct((slab_bytes + _slab_pad_bytes(args),), jnp.uint8), vmap_method="sequential"
     )(*args, arch_id=np.int32(aid), num_blocks=np.int32(nb))
     _record_slab_meta(raw, 0, stage_kind="extra", arch_id=aid, num_blocks=nb)
     actual_dev = _validate_concrete_slab_device(raw, dev_ord)
@@ -5527,7 +5655,7 @@ def pack_model_sm_slab(
     aid = trunk_build.ARCH_IDS[arch_tag]
     tname = _target_name("tc2_trunk_pack_sm_slab", arch_tag=arch_tag, dev_ord=dev_ord, cmdbuf=cmdbuf)
     raw = jax.ffi.ffi_call(
-        tname, jax.ShapeDtypeStruct((int(sz.weight_slab_bytes),), jnp.uint8), vmap_method="sequential"
+        tname, jax.ShapeDtypeStruct((int(sz.weight_slab_bytes) + _slab_pad_bytes(args),), jnp.uint8), vmap_method="sequential"
     )(*args, has_scalar_bias=has_scalar_bias)
     _record_slab_meta(raw, 0, stage_kind="sm", arch_id=aid, num_blocks=8)
     return _NativeTrunkSlab(raw, is_full_evo=False, stage_kind="sm", arch_id=aid, num_blocks=8, _token=_SLAB_PROVENANCE_TOKEN)
@@ -5601,8 +5729,8 @@ def trunk_tmpl64_stack(
             nosave_name,
             (
                 jax.ShapeDtypeStruct(out_shape, jnp.bfloat16),
-                jax.ShapeDtypeStruct((max(256, int(lay0.peak_scratch_bytes)),), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((max(256, int(lay0.peak_scratch_bytes)) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             input_layouts=_tmpl_in_layouts,
             output_layouts=(_tmpl_out_layout, (0,), (0,)),
@@ -5614,9 +5742,9 @@ def trunk_tmpl64_stack(
             fwd_name,
             (
                 jax.ShapeDtypeStruct(out_shape, jnp.bfloat16),
-                jax.ShapeDtypeStruct((max(256, int(lay_s.total_tape_bytes)),), jnp.uint8),
-                jax.ShapeDtypeStruct((max(256, int(lay_s.peak_scratch_bytes)),), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((max(256, int(lay_s.total_tape_bytes)) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((max(256, int(lay_s.peak_scratch_bytes)) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             input_layouts=_tmpl_in_layouts,
             output_layouts=(_tmpl_out_layout, (0,), (0,), (0,)),
@@ -5630,8 +5758,8 @@ def trunk_tmpl64_stack(
             bwd_name,
             (
                 jax.ShapeDtypeStruct((nt, l_dim, l_dim, 64), jnp.bfloat16),
-                jax.ShapeDtypeStruct((max(256, int(lay_s.peak_scratch_bytes)),), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((max(256, int(lay_s.peak_scratch_bytes)) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             input_layouts=_tmpl_bwd_in_layouts,
             output_layouts=((0, 1, 2, 3), (0,), (0,)),
@@ -5728,8 +5856,8 @@ def trunk_extra_msa_stack(
             (
                 jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
                 jax.ShapeDtypeStruct((1,), jnp.uint32),
-                jax.ShapeDtypeStruct((max(256, sc0_b),), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((max(256, sc0_b) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             vmap_method="sequential",
         )(z, sm, emm, sl, kp_, pkr_, **{**attrs, "preset": np.int32(trunk_build.TC2_TAPE_TIER_0_NONE)})[0]
@@ -5741,16 +5869,15 @@ def trunk_extra_msa_stack(
                 if bud is not None:
                     phys_total, phys_free, mapped_main, mapped_extra = bud
                     main_is_vmm, extra_is_vmm = _ext_slot_vmm_flags(lib, dev_ord)
-                    safety = (
-                        max(1 << 30, int(phys_total * 0.03))
-                        if (mapped_main > 0 or mapped_extra > 0)
-                        else max(int(2.5 * (1 << 30)), int(phys_total * 0.04))
-                    )
-                    if _ext_incremental_bytes_fit(
-                        phys_free=phys_free, mapped_main=mapped_main, mapped_extra=mapped_extra,
-                        req_main=0, req_extra=int(tape_b), non_tape_overhead=int(sc_b) + safety,
-                        main_is_vmm=main_is_vmm, extra_is_vmm=extra_is_vmm,
-                    ):
+                    extra_fits = int(tape_b) <= int(mapped_extra)
+                    if not extra_fits:
+                        safety = max(int(3.5 * (1 << 30)), int(phys_total * 0.04))
+                        extra_fits = _ext_incremental_bytes_fit(
+                            phys_free=phys_free, mapped_main=mapped_main, mapped_extra=mapped_extra,
+                            req_main=0, req_extra=int(tape_b), non_tape_overhead=int(sc_b) + safety,
+                            main_is_vmm=main_is_vmm, extra_is_vmm=extra_is_vmm,
+                        )
+                    if extra_fits:
                         trace_key = _claim_ext_slot_for_trace(z, dev_ord, _EXT_TAPE_SLOT_EXTRA)
                         if trace_key is not None:
                             try:
@@ -5781,8 +5908,8 @@ def trunk_extra_msa_stack(
                                         jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
                                         jax.ShapeDtypeStruct((1,), jnp.uint32),
                                         jax.ShapeDtypeStruct((1,), jnp.uint64),
-                                        jax.ShapeDtypeStruct((max(256, sc_b),), jnp.uint8),
-                                        jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                                        jax.ShapeDtypeStruct((max(256, sc_b) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                                        jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
                                     ),
                                     vmap_method="sequential",
                                 )(z, sm, emm, sl, kp_, pkr_, **ext_attrs)
@@ -5799,9 +5926,9 @@ def trunk_extra_msa_stack(
             (
                 jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
                 jax.ShapeDtypeStruct((1,), jnp.uint32),
-                jax.ShapeDtypeStruct((max(256, tape_b),), jnp.uint8),
-                jax.ShapeDtypeStruct((max(256, sc_b),), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((max(256, tape_b) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((max(256, sc_b) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             vmap_method="sequential",
         )(z, sm, emm, sl, kp_, pkr_, **attrs)
@@ -5819,8 +5946,8 @@ def trunk_extra_msa_stack(
                     (
                         jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
                         jax.ShapeDtypeStruct((1,), jnp.uint32),
-                        jax.ShapeDtypeStruct((max(256, sc_b),), jnp.uint8),
-                        jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                        jax.ShapeDtypeStruct((max(256, sc_b) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                        jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
                     ),
                     vmap_method="sequential",
                 )(jnp.asarray(dz_out, jnp.bfloat16), sm, emm, sl, tape_or_tok, err_flag, kp_, pkr_, **bwd_attrs)
@@ -5832,8 +5959,8 @@ def trunk_extra_msa_stack(
                 (
                     jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.bfloat16),
                     jax.ShapeDtypeStruct((1,), jnp.uint32),
-                    jax.ShapeDtypeStruct((max(256, sc_b),), jnp.uint8),
-                    jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                    jax.ShapeDtypeStruct((max(256, sc_b) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                    jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
                 ),
                 vmap_method="sequential",
             )(jnp.asarray(dz_out, jnp.bfloat16), sm, emm, sl, tape_or_tok, err_flag, kp_, pkr_, **bwd_attrs)
@@ -5908,8 +6035,8 @@ def trunk_structure_module(
                 jax.ShapeDtypeStruct((l_dim, 37, 3), jnp.float32),
                 jax.ShapeDtypeStruct((l_dim, 7, 2), jnp.float32),
                 jax.ShapeDtypeStruct((l_dim, 384), jnp.float32),
-                jax.ShapeDtypeStruct((max(256, int(sz0.scratch_bytes)),), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((max(256, int(sz0.scratch_bytes)) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             vmap_method="sequential",
         )(s_in, p_in, aa, smask, ir_, sl, ksm_, skr_, **attrs)
@@ -5924,9 +6051,9 @@ def trunk_structure_module(
                 jax.ShapeDtypeStruct((l_dim, 37, 3), jnp.float32),
                 jax.ShapeDtypeStruct((l_dim, 7, 2), jnp.float32),
                 jax.ShapeDtypeStruct((l_dim, 384), jnp.float32),
-                jax.ShapeDtypeStruct((max(256, int(sz_s.tape_bytes)),), jnp.uint8),
-                jax.ShapeDtypeStruct((max(256, int(sz_s.scratch_bytes)),), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((max(256, int(sz_s.tape_bytes)) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((max(256, int(sz_s.scratch_bytes)) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             vmap_method="sequential",
         )(s_in, p_in, aa, smask, ir_, sl, ksm_, skr_, **attrs)
@@ -5940,8 +6067,8 @@ def trunk_structure_module(
             (
                 jax.ShapeDtypeStruct((l_dim, 384), jnp.float32),
                 jax.ShapeDtypeStruct((l_dim, l_dim, 128), jnp.float32),
-                jax.ShapeDtypeStruct((max(256, int(sz_s.scratch_bytes)),), jnp.uint8),
-                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((max(256, int(sz_s.scratch_bytes)) + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
+                jax.ShapeDtypeStruct((trunk_build.TC2_CUBLAS_WS_BYTES + _XLA_ALIGN_PAD_BYTES,), jnp.uint8),
             ),
             vmap_method="sequential",
         )(

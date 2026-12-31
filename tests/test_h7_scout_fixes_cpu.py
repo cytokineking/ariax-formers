@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Track H7 regression tests for the 9 verified 10-tool ecosystem scout P0/P1 findings."""
 from __future__ import annotations
 
@@ -457,7 +457,7 @@ def test_h7_06_esmc_live_descendant_hooks_fire_on_warmed_plan(
 
 
 # ---------------------------------------------------------------------------
-# 9. High-ROI ecosystem unlocks & guardrails (OpenDDE, Mol-1, ProMera2, Germinal)
+# 9. High-ROI ecosystem unlocks & guardrails (OpenDDE, Mol-1, ProMera2)
 # ---------------------------------------------------------------------------
 
 

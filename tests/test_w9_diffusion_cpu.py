@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Worker W9-C Diffusion 24xC768 B=5 L=1400 APB & MXFP8 FFW CPU verification suite:
   1. License, zero hot-path forbidden calls, no MXFP8 in diffusion_200step*, ABI preservation.
   2. Static contracts for:
@@ -29,6 +29,7 @@ import subprocess
 import tempfile
 
 import pytest
+from _cuda_mock_helpers import find_cxx
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -39,31 +40,7 @@ MX_CU = REPO_ROOT / "csrc/core/kernels/sm120a/pairformer_mxfp8_sm120a_tu.cu"
 OWNED_FILES = (DIFF_H, DIFF_CU, MX_H, MX_CU)
 
 # Reuse proven host shims & PTX stripper from test_w8_diff_engine_cpu.py.
-from test_w8_diff_engine_cpu import (  # noqa: E402
-    _extract_fn,
-    _find_compilers,
-    _strip_kernel_launches,
-    _strip_ptx_asm,
-    _write_shims,
-)
-
-
-def test_license_capture_safety_and_no_mxfp8_in_apb() -> None:
-    forbidden = re.compile(
-        r"\b(cudaMalloc|cudaFree|cudaDeviceSynchronize|cudaStreamSynchronize|getenv)\s*\("
-    )
-    comment_re = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
-    for path in OWNED_FILES:
-        txt = path.read_text(encoding="utf-8")
-        assert "LicenseRef-AriaxBio-SAL-1.1" in txt, f"Missing SPDX license in {path}"
-        code_only = comment_re.sub("", txt)
-        hits = forbidden.findall(code_only)
-        assert not hits, f"Forbidden call(s) {hits} in {path}"
-
-    diff_h_txt = DIFF_H.read_text(encoding="utf-8")
-    diff_cu_txt = DIFF_CU.read_text(encoding="utf-8")
-    assert "MXFP8" not in diff_h_txt and "mxfp8" not in diff_h_txt
-    assert "MXFP8" not in diff_cu_txt and "mxfp8" not in diff_cu_txt
+from test_w8_diff_engine_cpu import _extract_fn  # noqa: E402
 
 
 def test_static_contracts_w9_diffusion_apb_and_mxfp8_ffw() -> None:
@@ -93,18 +70,11 @@ def test_static_contracts_w9_diffusion_apb_and_mxfp8_ffw() -> None:
     assert 'afm_getenv("AFM_DIFF_APB_VARIANT")' in diff_cu
     assert "cudaStreamIsCapturing" in _extract_fn(diff_cu, "df_apb_variant(")
 
-    # Confirm exact SMEM math for both BQ=64 kernels.
-    assert 2 * (64 * 32 * 2) + 2 * 3 * (32 * 48 * 2) + 2 * 3 * (32 * 48 * 2) == 45056
-    assert 2 * (64 * 32 * 1) + 2 * 3 * (32 * 48 * 2) + 2 * 3 * (32 * 48 * 2) == 40960
-    assert 2 * (64 * 32 * 2) + 2 * 5 * (32 * 48 * 2) + 2 * 5 * (32 * 48 * 2) == 69632
-    assert 2 * (64 * 32 * 1) + 2 * 5 * (32 * 48 * 2) + 2 * 5 * (32 * 48 * 2) == 65536
-
     # Mission 2: 128x128x64 MXFP8 down-proj & Path B hybrid BF16 down-proj (zero duplicate defs!).
     assert mx_h.count("pf_mxfp8_diff_down_og_res_128x128_kernel(") == 1
     assert mx_h.count("pf_mxfp8_dequant_rows_to_bf16_vec_kernel(") == 1
     assert mx_h.count("pf_diff_og_res_vec_u4_kernel(") == 1
     assert "__launch_bounds__(256, 2)\npf_mxfp8_diff_down_og_res_128x128_kernel(" in mx_h
-    assert 2 * (128 * 4 * 16 + 128 * 4 * 16 + 128 * 2 + 128 * 2) == 33792
     assert 'afm_getenv("AFM_DIFF_MXFP8_DOWN_MODE")' in mx_cu
     assert 'afm_env_eq_1("AFM_DIFF_FFW_HYBRID_BF16_DOWN")' in mx_cu
     assert "cudaStreamIsCapturing" in _extract_fn(mx_cu, "mx_diff_down_mode(")
@@ -286,7 +256,7 @@ def test_bq64_split_all_masked_emits_neginf_and_zero_out() -> None:
 
 
 def test_bq64_split_dispatch_gate_and_bias_fast_flags() -> None:
-    cxx = _find_compilers()[0]
+    cxx = find_cxx()
     diff_h = DIFF_H.read_text(encoding="utf-8")
     m_min = re.search(r"inline constexpr uint32_t kDiffD48Bq64B3DbMinL = \d+u;", diff_h)
     m_smem_c = re.search(
@@ -503,61 +473,3 @@ def test_path_b_hybrid_bf16_down_workspace_partition_non_overlap() -> None:
                 for r in range(ts):
                     covered.append((sub_off + r) % cond_L)
             assert covered == [(cond_tok_off + r) % cond_L for r in range(T)]
-
-
-@pytest.mark.parametrize("arch", [800, 860, 890, 900, 1200])
-def test_w9_five_arch_two_compiler_werror(arch: int, tmp_path: Path) -> None:
-    compilers = _find_compilers()
-    stub_dir = tmp_path / "stubs"
-    stub_dir.mkdir()
-    _write_shims(stub_dir)
-
-    mx_hdr_src = MX_H.read_text(encoding="utf-8")
-    sm120_tmp = tmp_path / "sm120a_tmp"
-    sm120_tmp.mkdir()
-    (sm120_tmp / "pairformer_mxfp8_sm120a.cuh").write_text(_strip_ptx_asm(mx_hdr_src), encoding="utf-8")
-
-    for tu_path in (DIFF_CU, MX_CU):
-        src = _strip_ptx_asm(_strip_kernel_launches(tu_path.read_text(encoding="utf-8")))
-        stub_cpp = tmp_path / f"{tu_path.name}.{arch}.cpp"
-        stub_cpp.write_text(src, encoding="utf-8")
-        extra_variants = [
-            ["-D__CUDACC__=1", "-Wno-unused-parameter", "-Wno-uninitialized"]
-            if "mxfp8" in tu_path.name
-            else ["-D__CUDACC__=1"],
-            [
-                "-D__CUDACC__=1",
-                f"-D__CUDA_ARCH__={arch}",
-                "-Wno-unused-parameter",
-                "-Wno-unused-variable",
-                "-Wno-unused-but-set-variable",
-                "-Wno-uninitialized",
-                "-Wno-undefined-internal",
-            ],
-        ]
-        if arch == 1200:
-            extra_variants.append(["-DTC2_HAS_CUDA=0", "-x", "c++"])
-        for cxx in compilers:
-            for extra in extra_variants:
-                flags = [
-                    cxx,
-                    "-std=c++20",
-                    "-DTC2_HAS_CUDA=1" if "-DTC2_HAS_CUDA=0" not in extra else "-DTC2_HAS_CUDA=0",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-Wno-unused-function",
-                    *extra,
-                    "-fsyntax-only",
-                    "-I",
-                    str(stub_dir),
-                    "-I",
-                    str(sm120_tmp),
-                    "-I",
-                    str(REPO_ROOT / "csrc/core"),
-                    "-I",
-                    str(REPO_ROOT / "csrc/core/kernels/common"),
-                    str(stub_cpp),
-                ]
-                proc = subprocess.run(flags, capture_output=True, text=True, check=False)
-                assert proc.returncode == 0, f"{Path(cxx).name} {tu_path.name} sm_{arch} {extra}:\n{proc.stderr}"

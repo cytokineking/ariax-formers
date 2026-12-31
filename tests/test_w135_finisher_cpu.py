@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification suite for Wave 13.5 surgical finisher fixes (Track W13.5-A)."""
 from __future__ import annotations
 
@@ -100,8 +100,18 @@ def test_fix1_seam1_cz512_and_wide_unaligned_dispatch_cuda_stubs(tmp_path: Path)
 
 def test_fix1_auto_convert_wide_h_tri_bwd_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AFM_ALLOW_WIDE_H16_BWD", raising=False)
+    monkeypatch.delenv("AFM_WIDE_BWD_TC", raising=False)
+    # Aligned D_tri=32 TC backward is unlocked for certified C_z widths and H_tri <= 16.
+    assert afm_convert._allow_auto_bwd_for_h_tri(256, 12, 0) is True
+    assert afm_convert._allow_auto_bwd_for_h_tri(512, 16, 0) is True
+    # Non-D32 wide H_tri stays off by default; AFM_WIDE_BWD_TC=off disables wide TC backward.
+    assert afm_convert._allow_auto_bwd_for_h_tri(256, 12, 0, d_tri=16) is False
+    assert afm_convert._allow_auto_bwd_for_h_tri(512, 16, 0, d_tri=64) is False
+    monkeypatch.setenv("AFM_WIDE_BWD_TC", "off")
     assert afm_convert._allow_auto_bwd_for_h_tri(256, 12, 0) is False
     assert afm_convert._allow_auto_bwd_for_h_tri(512, 16, 0) is False
+    monkeypatch.delenv("AFM_WIDE_BWD_TC", raising=False)
+
     assert afm_convert._allow_auto_bwd_for_h_tri(128, 16, 0) is True
     assert afm_convert._allow_auto_bwd_for_h_tri(256, 8, 0) is True
     assert afm_convert._allow_auto_bwd_for_h_tri(256, 16, int(OpFlag.SKIP_TRIATTN)) is True
@@ -116,7 +126,7 @@ def test_fix1_auto_convert_wide_h_tri_bwd_guard(monkeypatch: pytest.MonkeyPatch)
     ) is True
 
     monkeypatch.setenv("AFM_ALLOW_WIDE_H16_BWD", "1")
-    assert afm_convert._allow_auto_bwd_for_h_tri(256, 16, 0) is True
+    assert afm_convert._allow_auto_bwd_for_h_tri(256, 16, 0, d_tri=16) is True
 
 
 # ---------------------------------------------------------------------------
@@ -443,7 +453,7 @@ def test_fix3b_esmfold2_swa_reexport_window_config_and_verbose_diag(
     monkeypatch.setenv("AFM_VERBOSE", "1")
     assert ef2_plugin._lazy_patch_child_swa_modules(_Outer()) == 0
     captured = capsys.readouterr()
-    assert "unmatched candidates=['_MyAtomDummy']" in captured.out
+    assert "unmatched candidates=['_MyAtomDummy']" in captured.err
 
 
 class _FakeBf16NormHfEsmc(nn.Module):

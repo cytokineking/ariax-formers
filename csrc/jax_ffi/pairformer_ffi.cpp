@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Thin XLA FFI adapter for AlphaFold 3 / Pairformer C-ABI v2.1 handlers
 // (Option-1 Dual-DSO Split).
@@ -334,8 +334,8 @@ inline ffi::Error query_sizes_checked(const AfmPfConfig& cfg, AfmPfSizes* out_si
 
 inline ffi::Error validate_slab_and_ws(
     const ffi::Buffer<ffi::U8>& slab,
-    const ffi::ResultBuffer<ffi::U8>& scratch,
-    const ffi::ResultBuffer<ffi::U8>& cublas_ws,
+    ffi::ResultBuffer<ffi::U8>& scratch,
+    ffi::ResultBuffer<ffi::U8>& cublas_ws,
     const AfmPfSizes& sizes,
     uint64_t min_scratch_bytes,
     const char* where) {

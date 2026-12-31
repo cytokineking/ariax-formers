@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification & lane-by-lane simulations for Worker W8-E:
   1. Fast single-pass frozen plan validation speed & exhaustive mutation/reorder/assign/guard safety
      in hf_esmfold.py (ESM2-3B scale) and esmfold2_pipeline.py (ESMC-600M scale).
@@ -9,7 +9,7 @@
      - Lane-by-lane warp simulations of 64x128x64 & 64x32x128 sm_120a NT wave-balance kernels
      - Dispatch CTA-count checks for ESM2-3B L=384 & L=128/256
   3. 5-arch x 2-compiler -std=c++20 -Wall -Wextra -Werror compile checks (nocuda + mock-CUDA).
-  4. Hygiene & LicenseRef-AriaxBio-SAL-1.1 checks.
+  4. Hygiene & LicenseRef-AriaxBio-SAL-1.2 checks.
 """
 from __future__ import annotations
 
@@ -127,60 +127,6 @@ def _make_esm2(
     for p in m.parameters():
         p.requires_grad_(False)
     return m
-
-
-def _make_esmc(
-    n_layers: int = 36,
-    d_model: int = 64,
-    ff_hidden: int = 128,
-    dtype: torch.dtype = torch.bfloat16,
-) -> nn.Module:
-    class _SwiGLU(nn.Module):
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            a, b = x.chunk(2, dim=-1)
-            return F.silu(a) * b
-
-    class _Attn(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.layernorm_qkv = nn.Sequential(
-                nn.LayerNorm(d_model, eps=1e-5, bias=True, dtype=dtype),
-                nn.Linear(d_model, 3 * d_model, bias=False, dtype=dtype),
-            )
-            self.q_ln = nn.LayerNorm(d_model, eps=1e-5, bias=False, dtype=dtype)
-            self.k_ln = nn.LayerNorm(d_model, eps=1e-5, bias=False, dtype=dtype)
-            self.out_proj = nn.Linear(d_model, d_model, bias=False, dtype=dtype)
-            self.rotary = SimpleNamespace(base=10000.0)
-
-    class _Block(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.attn = _Attn()
-            self.ffn = nn.Sequential(
-                nn.LayerNorm(d_model, eps=1e-5, bias=True, dtype=dtype),
-                nn.Linear(d_model, 2 * ff_hidden, bias=False, dtype=dtype),
-                _SwiGLU(),
-                nn.Linear(ff_hidden, d_model, bias=False, dtype=dtype),
-            )
-            self.residue_scaling_factor = math.sqrt(float(n_layers) / 36.0)
-
-    def _init(self: nn.Module) -> None:
-        nn.Module.__init__(self)
-        self.blocks = nn.ModuleList([_Block() for _ in range(n_layers)])
-        self.norm = nn.LayerNorm(d_model, eps=1e-5, bias=False, dtype=dtype)
-
-    def _fwd(self: nn.Module, x: torch.Tensor, **_kw: Any) -> Any:
-        return self.norm(x), x, tuple(x for _ in range(n_layers)), None
-
-    cls = type(
-        "EsmcTransformerStack",
-        (nn.Module,),
-        {"__module__": "esm.models.esmc.layers", "__init__": _init, "forward": _fwd},
-    )
-    stk = cls().eval()
-    for p in stk.parameters():
-        p.requires_grad_(False)
-    return stk
 
 
 # ---------------------------------------------------------------------------
@@ -888,7 +834,7 @@ def test_w8_mxfp8_zero_transpose_wave_dispatch_smem_and_license() -> None:
         ESMC_ENGINE_HPP, ESMC_ENGINE_CPP, ESMC_CUH, ESMC_CU,
         HF_ESMFOLD_PY, Path(__file__),
     ):
-        assert "LicenseRef-AriaxBio-SAL-1.1" in path.read_text(encoding="utf-8"), path
+        assert "LicenseRef-AriaxBio-SAL-1.2" in path.read_text(encoding="utf-8"), path
 
 
 # ---------------------------------------------------------------------------

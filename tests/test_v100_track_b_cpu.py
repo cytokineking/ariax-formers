@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU unit tests for Track B (v1.0.0 plugins, contract/doctor/env/cache, CLI, hooks, packaging)."""
 from __future__ import annotations
 
 import json
 import logging
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tomllib
@@ -42,7 +43,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_v100_version_extras_and_release_workflow() -> None:
-    assert afm.__version__ == "1.0.0"
+    assert afm.__version__
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", afm.__version__)
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     proj = pyproject["project"]
     assert proj["version"] == afm.__version__
@@ -63,7 +65,7 @@ def test_v100_version_extras_and_release_workflow() -> None:
     assert wf.count("needs: build-and-verify") == 2
 
     banner = afm_backends.format_startup_banner("cuda", "sm_120a")
-    assert "ariax-formers 1.0.0" in banner
+    assert f"ariax-formers {afm.__version__}" in banner
 
 
 # ---------------------------------------------------------------------------
@@ -573,7 +575,6 @@ def test_nvcc_jobs_and_slab_cache_dir_and_cli_cache_symlinks(
     tmp_path: Path,
 ) -> None:
     monkeypatch.delenv("AFM_NVCC_JOBS", raising=False)
-    monkeypatch.delenv("BC2_CUDA_FOLDJET_NVCC_JOBS", raising=False)
     monkeypatch.setattr(afm_env, "_available_cpu_count", lambda: 64)
     monkeypatch.setattr(afm_env, "_read_available_memory_gib", lambda: 20.0)
     assert afm_env.nvcc_jobs() == 8  # int(20 // 2.5) == 8
@@ -588,7 +589,7 @@ def test_nvcc_jobs_and_slab_cache_dir_and_cli_cache_symlinks(
     monkeypatch.setenv("AFM_CACHE_DIR", str(custom_cache))
     assert sdc.default_slab_cache_dir() == custom_cache / "slabs"
 
-    # Symlink dedupe, dangling symlink removal, .air & .build.lock cleanup, empty subdir pruning.
+    # Symlink dedupe, dangling symlink removal, .air cleanup, .build.lock preservation.
     core_dir = custom_cache / "cuda_trunk"
     torch_dir = custom_cache / "torch_ext"
     metal_sub = custom_cache / "metal_mps" / "m1_abcd"
@@ -613,7 +614,9 @@ def test_nvcc_jobs_and_slab_cache_dir_and_cli_cache_symlinks(
     assert clr["freed_bytes"] == 1040
     assert not sym_core.is_symlink()
     assert not dangling.is_symlink()
-    assert not metal_sub.exists()
+    assert not (metal_sub / "afm_metal_kernels.air").exists()
+    assert (metal_sub / ".build.lock").is_file()
+    assert metal_sub.is_dir()
 
 
 def test_cli_prebuild_metal_mps_print_env_and_doctor_polish(

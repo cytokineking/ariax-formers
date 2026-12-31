@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Track H2 regression tests for PyTorch Core (convert, ops, build, weight_cache)."""
 from __future__ import annotations
 
@@ -957,3 +957,41 @@ def test_8e_esmc_cpu_fp16_precision_and_dynamo_capture_fail_open(monkeypatch: py
     assert torch.equal(gs3, ref_s) and torch.equal(gz3, ref_z)
     assert state.last_fallback_reason == "native_dispatch_error:RuntimeError"
     assert afm_contract.get_dispatch_stats()["total_declines"] >= 1
+
+
+def test_build_torch_ext_emits_compile_notice_and_honors_quiet(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+):
+    from pathlib import Path
+    import types
+
+    out_dir = tmp_path / "torch_ext"
+    out_dir.mkdir()
+    out_path = out_dir / "libariax_formers_torch_ext_sm89_2_7_1_deadbeefdeadbeef.so"
+    fake_core = tmp_path / "libariax_formers_core_sm89_0123456789abcdef.so"
+    fake_core.write_bytes(b"core")
+    monkeypatch.setattr(torch_build, "find_csrc_root", lambda: tmp_path)
+    monkeypatch.setattr(torch_build, "_csrc_paths", lambda: (tmp_path, tmp_path, tmp_path, tmp_path / "v.ver", tmp_path / "b.cpp"))
+    monkeypatch.setattr(torch_build, "_ensure_colocated_core", lambda c, _d: c)
+    monkeypatch.setattr(torch_build, "_torch_include_flags", lambda: [])
+    monkeypatch.setattr(torch_build, "write_torch_ext_manifest", lambda *_a, **_kw: None)
+    monkeypatch.setattr(torch_build, "_torch_ext_build_spec", lambda **_kw: {
+        "is_linux": True, "cxx": "g++", "cflags": [], "out_dir": out_dir, "out_path": out_path,
+        "digest": "deadbeefdeadbeef", "core_digest": "0123456789abcdef",
+        "short_ver": "2_7_1", "torch_abi_tag": "torch27", "cuda_incs": [],
+    })
+    monkeypatch.setattr(torch_build, "torch_ext_link_command", lambda _c, _o, t, **_kw: (Path(t).write_bytes(b"so"), ["true"])[1])
+    monkeypatch.setattr(torch_build.subprocess, "run", lambda cmd, **_kw: (Path(cmd[cmd.index("-o") + 1]).write_bytes(b"o") if "-o" in cmd else None, types.SimpleNamespace(returncode=0, stdout="", stderr=""))[1])
+    monkeypatch.delenv("AFM_QUIET", raising=False)
+    monkeypatch.delenv("AFM_NO_BANNER", raising=False)
+
+    torch_build.build_torch_ext(arch_tag="sm89", core_so_path=fake_core, has_cuda=True)
+    assert "[ariax-formers] Compiling native PyTorch bridge for sm89 (Torch 2.7.1 into " in capsys.readouterr().err
+    # Warm-cache call must stay silent.
+    torch_build.build_torch_ext(arch_tag="sm89", core_so_path=fake_core, has_cuda=True)
+    assert capsys.readouterr().err == ""
+    for var in ("AFM_QUIET", "AFM_NO_BANNER"):
+        monkeypatch.setenv(var, "1")
+        torch_build.build_torch_ext(arch_tag="sm89", core_so_path=fake_core, has_cuda=True, force=True)
+        assert capsys.readouterr().err == ""
+        monkeypatch.delenv(var, raising=False)

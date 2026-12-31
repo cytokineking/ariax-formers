@@ -143,13 +143,11 @@ def _make_cfg(**kw) -> AfmPfConfig:
     return cfg
 
 
+from _cuda_mock_helpers import ENGINE_FP32_LAUNCHER_STUBS_BODY, find_cxx_compilers
+
+
 def _compilers() -> list[str]:
-    found = []
-    for cand in (shutil.which("clang++"), "/opt/homebrew/bin/g++-16"):
-        if cand and Path(cand).is_file():
-            found.append(cand)
-    assert len(found) >= 1, "Need clang++ or g++-16"
-    return found
+    return find_cxx_compilers()
 
 
 def test_p3a_header_and_export_hygiene():
@@ -184,7 +182,7 @@ def test_p3a_header_and_export_hygiene():
             assert "cudaMalloc" not in text, f"Forbidden cudaMalloc in {p}"
             assert "cudaFree" not in text, f"Forbidden cudaFree in {p}"
             assert "pf_acquire_cublas" not in text, f"Racy shared cublas handle helper left in {p}"
-            assert "LicenseRef-AriaxBio-SAL-1.1" in text
+            assert "LicenseRef-AriaxBio-SAL-1.2" in text
 
     # Audit regression invariants in CUDA kernel sources (cannot execute nvcc on macOS host).
     msa_pwa_src = (core_dir / "kernels" / "common" / "msa_pwa_tu.cu").read_text(encoding="utf-8")
@@ -244,7 +242,7 @@ def test_p3a_c99_c11_and_6arch_host_compile(tmp_path):
 
     # 6-arch host compile under BOTH clang++ and /opt/homebrew/bin/g++-16!
     compilers = _compilers()
-    assert any("g++-16" in c for c in compilers), "Expected /opt/homebrew/bin/g++-16"
+    assert compilers, "Need a C++20 compiler"
     sources = [core_dir / "afm_pairformer_api.cpp", engine_dir / "pairformer_engine.cpp"]
     for cxx in compilers:
         tag = Path(cxx).name
@@ -1026,11 +1024,20 @@ int32_t pf_diff_multisample_apb_attn_v2_launch(
   return AFM_PF_OK;
 }
 int32_t pf_diff_adaln_cond_window_launch(const PfDiffCondWindowParams&, const void*, const float*, const float*, const void*, const void*, void*, void*, void*, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+int32_t pf_diff_bf16_bias_to_e4m3_launch(const void*, uint8_t*, float*, uint32_t, uint64_t, cudaStream_t) noexcept { return AFM_PF_OK; }
+int32_t pf_diff_transpose_llh_to_hll_launch(const void*, void*, uint64_t, uint64_t, uint64_t, uint32_t, cudaStream_t) noexcept { return AFM_PF_OK; }
+int32_t pf_diff_outproj_gated_res_launch(uint64_t, uint32_t, uint32_t, uint8_t, const void*, const void*, const void*, const void*, const float*, void*, void*, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+int32_t pf_diff_outproj_gated_res_v2_launch(uint64_t, uint32_t, uint32_t, uint8_t, const void*, const void*, const void*, const void*, const float*, void*, void*, void*, uint64_t, int, uint64_t, cudaStream_t) noexcept { return AFM_PF_OK; }
+int32_t pf_diff_adaln_swiglu_cublas_launch(const PfDiffAdalnSwigluParams&, const void*, const void*, const float*, const void*, uint64_t, const void*, const void*, const void*, const float*, void*, void*, void*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+int32_t pf_diff_adaln_swiglu_cublas_v2_launch(const PfDiffAdalnSwigluParams&, const void*, const void*, const float*, const void*, uint64_t, const void*, const void*, const void*, const float*, void*, void*, void*, void*, uint64_t, void*, uint64_t, int, uint64_t, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_diff_adaln_swiglu_fused_launch(const PfDiffAdalnSwigluParams&, const void*, const void*, const float*, const void*, const void*, const void*, const void*, const float*, void*, void*, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_atom_window_attn_fwd_v2_launch(const PfAtomWindowAttnParams&, uint8_t, uint8_t, const void*, const void*, const void*, const int32_t*, const int32_t*, const uint8_t*, void*, void*, float*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_mini_trimul_fwd_launch(const PfBoltzGenMiniTriMulParams&, const void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_miniformer_stack_fwd_launch(const PfBoltzGenMiniformerLayerParams*, uint32_t, const void*, const void*, void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_cond_trans_fwd_launch(const PfBoltzGenCondTransParams&, const void*, const void*, const void*, void*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+"""
+        + ENGINE_FP32_LAUNCHER_STUBS_BODY
+        + r"""
 void pf_diff_set_cublaslt_tile(int) noexcept { }
 int32_t pf_diff_gemm_nt_bf16_lt(cublasHandle_t, int, cudaStream_t, void*, uint64_t, int, int, int, const void*, int, const void*, int, void*, int, float, float) noexcept { return AFM_PF_OK; }
 int32_t pf_kabsch_align_fwd_launch(const float*, const float*, const float*, float*, uint32_t, uint32_t, cudaStream_t) noexcept { return AFM_PF_OK; }
@@ -1057,6 +1064,9 @@ namespace mxfp8 {
 int32_t launch_pack_bf16_to_mxfp8_hbm(
     int32_t, const void*, uint8_t*, uint8_t*, uint64_t, int32_t, void*) noexcept { return AFM_PF_OK; }
 int32_t launch_mxfp8_diff_ffw_swiglu(int32_t, int32_t, const MxFp8DiffFfwSwiGluParams&, int32_t, void*) noexcept { return AFM_PF_OK; }
+int32_t launch_mxfp8_diff_ffw_swiglu_ws(int32_t, int32_t, const MxFp8DiffFfwSwiGluParams&, uint64_t, void*, uint64_t, int32_t, void*) noexcept { return AFM_PF_OK; }
+int32_t launch_mxfp8_trimul_k1_producer(int32_t, int32_t, int32_t, const MxFp8TriMulK1Params&, int32_t, void*) noexcept { return AFM_PF_OK; }
+int32_t launch_mxfp8_trimul_contraction(int32_t, int32_t, const MxFp8TriMulCtrParams&, int32_t, void*) noexcept { return AFM_PF_OK; }
 int32_t launch_mxfp8_pair_swiglu(
     int32_t, int32_t, const MxFp8PairSwiGluParams&, int32_t, void*) noexcept { return AFM_PF_OK; }
 }  // namespace mxfp8

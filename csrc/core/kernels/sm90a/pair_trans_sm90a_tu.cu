@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Hopper (sm_90a) native SRAM-fused 1-bit-mask PairTransition (C_z=128, H=512).
 // Uses Hopper WGMMA (wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16)
@@ -9,8 +9,8 @@
 // H100's 228 KiB per-SM SMEM (96 KiB/CTA -> 2 CTAs/SM, 256 threads/CTA, 0 B spills).
 //
 // Weight slab layout matches tc2_weight_layout.hpp PairTransSublayerLayout and
-// weight_pack_tu.cu:pack_aux_sublayers raw copy-through in Haiku [in, out] order
-// (distinct from FoldJet [out, in] TriMul/TriAttn views; 265,728 B total, 256B-aligned).
+// weight_pack_tu.cu:pack_aux_sublayers raw copy-through in Haiku [in, out] order.
+// TriMul and TriAttn use [out, in]. The PairTransition slab is 265,728 B, 256B-aligned.
 
 #include "afm_env.hpp"
 #include <cuda.h>

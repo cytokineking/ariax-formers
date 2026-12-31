@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Mega-Fused Exact-IEEE-FP32 StructureModule & IPA launcher TU (W5-SM).
 // - Zero raw cudaMalloc/cudaFree/cublasCreate; zero atomics in hot path.
@@ -10,7 +10,7 @@
 #include "../../engine/structure_module.hpp"
 #include "tc2_l2_pdl.cuh"
 #include "structure_ipa_megafused.cuh"
-#include "tc2_fj_capture_safe.cuh"
+#include "../../core/afm_cuda_runtime.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -407,7 +407,7 @@ TC2_EXPORT Tc2Status tc2_trunk_sm_mf_warmup(int dev) {
     if (cudaSetDevice(dev) != cudaSuccess) return TC2_ERR_CUDA;
     switched = true;
   }
-  cudaError_t err = tc2_fj_runtime::ScopedCublasHandle::warmup(dev);
+  cudaError_t err = afm::cuda::ScopedCublasHandle::warmup(dev);
   if (err != cudaSuccess) {
     if (switched) (void)cudaSetDevice(prev);
     return TC2_ERR_CUDA;
@@ -459,7 +459,7 @@ TC2_EXPORT Tc2Status tc2_trunk_sm_mf_forward(const Tc2SmFwdArgs* a) {
   using namespace tc2::trunk::sm_mf;
   cudaStream_t stream = static_cast<cudaStream_t>(a->ctx->stream);
   // Capture-safety gate: fail closed with TC2_ERR_CAPTURE_UNSAFE if called cold during capture.
-  tc2_fj_runtime::ScopedCublasHandle ch(
+  afm::cuda::ScopedCublasHandle ch(
       static_cast<int>(a->ctx->device_ordinal), stream, a->ctx->cublas_ws_ptr);
   cublasHandle_t h = ch.get();
   if (!h) return TC2_ERR_CAPTURE_UNSAFE;
@@ -822,7 +822,7 @@ TC2_EXPORT Tc2Status tc2_trunk_sm_mf_backward(const Tc2SmBwdArgs* a) {
   using namespace tc2::trunk;
   using namespace tc2::trunk::sm_mf;
   cudaStream_t stream = static_cast<cudaStream_t>(a->ctx->stream);
-  tc2_fj_runtime::ScopedCublasHandle ch(
+  afm::cuda::ScopedCublasHandle ch(
       static_cast<int>(a->ctx->device_ordinal), stream, a->ctx->cublas_ws_ptr);
   cublasHandle_t h = ch.get();
   if (!h) return TC2_ERR_CAPTURE_UNSAFE;
@@ -1159,7 +1159,7 @@ TC2_EXPORT Tc2Status tc2_trunk_sm_mf_ipa_forward(const Tc2SmIpaFwdArgs* a) {
   if (!mf_no_overlap(rs)) return TC2_ERR_INVALID_ARG;
 
   cudaStream_t stream = static_cast<cudaStream_t>(a->ctx->stream);
-  tc2_fj_runtime::ScopedCublasHandle ch(
+  afm::cuda::ScopedCublasHandle ch(
       static_cast<int>(a->ctx->device_ordinal), stream, a->ctx->cublas_ws_ptr);
   cublasHandle_t h = ch.get();
   if (!h) return TC2_ERR_CAPTURE_UNSAFE;
@@ -1241,7 +1241,7 @@ TC2_EXPORT Tc2Status tc2_trunk_sm_mf_ipa_backward(const Tc2SmIpaBwdArgs* a) {
   if (!mf_no_overlap(rs)) return TC2_ERR_INVALID_ARG;
 
   cudaStream_t stream = static_cast<cudaStream_t>(a->ctx->stream);
-  tc2_fj_runtime::ScopedCublasHandle ch(
+  afm::cuda::ScopedCublasHandle ch(
       static_cast<int>(a->ctx->device_ordinal), stream, a->ctx->cublas_ws_ptr);
   cublasHandle_t h = ch.get();
   if (!h) return TC2_ERR_CAPTURE_UNSAFE;

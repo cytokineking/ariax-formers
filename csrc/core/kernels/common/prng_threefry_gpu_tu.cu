@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 // Bit-exact fused JAX ThreeFry-2x32 (partitionable=True) dropout mask generator.
 // Derives the entire SafeKey split tree on-device from root uint32[2] key(s) with
 // zero H2D key copies, zero scratch, zero dynamic allocations, and 0 B spills.

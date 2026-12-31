@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Hopper (sm_90a) WGMMA + Weight-Pinned Persistent + PDL kernels for
 // C=64 TemplatePairStack PairTransition (64 -> 128 -> 64, no dropout).

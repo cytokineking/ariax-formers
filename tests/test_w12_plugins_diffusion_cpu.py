@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave 12 Track D CPU unit tests (plugins, graph runner, bias cache, kabsch, slab views, SWA)."""
 from __future__ import annotations
 
@@ -193,10 +193,13 @@ def test_w12_diffusion_graph_runner_nested_mutation_and_rollout(monkeypatch: pyt
     runner_err = dg.DiffusionGraphRunner(
         capture_backend=lambda fn, db, kw, _w: (g := _FakeGraph(fn, db, kw, counts_err), g.out)
     )
+    def _err_step(x: torch.Tensor) -> torch.Tensor:
+        return x + 1.0
+
     with torch.no_grad():
-        _ = runner_err.run_step(lambda x: x + 1.0, (torch.ones(2),))
+        _ = runner_err.run_step(_err_step, (torch.ones(2),))
         with pytest.raises(RuntimeError, match="CUDA error"):
-            _ = runner_err.run_step(lambda x: x + 2.0, (torch.ones(2),))
+            _ = runner_err.run_step(_err_step, (torch.ones(2),))
 
     # Global WeakSet cleanup resets all active runners & bias caches.
     bc = dg.PairBiasHoistCache(max_entries=4)

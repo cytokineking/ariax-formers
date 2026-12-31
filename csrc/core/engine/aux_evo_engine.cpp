@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Strict C++20 RAII orchestration engine for ariax-formers Wave 3C-1:
 //   - C=64 TemplatePairStack (N_tmpl >= 1, 2 blocks/template, Tier 0/1/4)
@@ -8,6 +8,11 @@
 // Zero raw CUDA allocations; all buffers come from caller/XLA-owned operands.
 // Exhaustive overflow checks, alignment checks, and pairwise writable-range overlap
 // rejection happen strictly BEFORE launching the first mutating kernel.
+
+// Core headers use #ifdef TC2_HAS_CUDA, so normalize an explicit host-only build first.
+#if defined(TC2_HAS_CUDA) && (TC2_HAS_CUDA == 0)
+#undef TC2_HAS_CUDA
+#endif
 
 #include "aux_evo_engine.hpp"
 
@@ -589,10 +594,11 @@ bool compute_extra_sublayer_transient_bytes(
   if (!is_bwd) {
     uint64_t tm_ws = 0, ta_ws = 0;
     if (sm90 && Lp != bt.tm_l_pad) {
-      // tc2_sm90a_trimul_dispatch_fwd allocates live-dropout sub_ws (pair_b)
-      // before tc2_sm90a_trimul_fwd pads zp, op, mp alongside planes and tri.
+      // Standalone tc2_sm90a_trimul_persist_fwd pads L < 64 to 64x64 (z_pad, o_pad, m_pad,
+      // optional k_pad[64*128]) alongside planes and tri.
       if (!add_aligned(&tm_ws, pair_b) || !add_aligned(&tm_ws, tm_tri_b) ||
           !add_aligned(&tm_ws, tm_tri_b) || !add_aligned(&tm_ws, bt.tm_l_pad) ||
+          (Lp < 64ULL && !add_aligned(&tm_ws, 64ULL * kCz)) ||
           !add_aligned(&tm_ws, tm_pl_b) || !add_aligned(&tm_ws, tm_tri_b)) return false;
     } else {
       if ((sm90 && !add_aligned(&tm_ws, pair_b)) || !add_aligned(&tm_ws, tm_tri_b) ||
@@ -622,8 +628,8 @@ bool compute_extra_sublayer_transient_bytes(
 
   uint64_t tm_ws = 0, ta_ws = 0, pt_ws = 0;
   if (sm90) {
-    // tc2_sm90a_trimul_dispatch_bwd allocates live-dropout dsub_ws (pair_b) before
-    // tc2_sm90a_trimul_bwd allocates zp+dyp+dxp+mp when padded, plus dg+dt+dl+dr, ring_ws, and flags_ws.
+    // Standalone tc2_sm90a_trimul_persist_bwd allocates dt+dxg+dl+dr and, when L < 64,
+    // pads z_pad+dy_pad+dx_pad+m_pad(+optional k_pad[64*128]).
     const bool tm_pad = (Lp != bt.tm_l_pad);
     const uint64_t pair_cnt = tm_pad ? 7ULL : 4ULL;
     const uint64_t raw_clusters = arch_max_sm_count_local(arch_id) / 8ULL;
@@ -635,8 +641,9 @@ bool compute_extra_sublayer_transient_bytes(
     if (!cmul(tm_tri_b, pair_cnt, &pair_ws) || !add_aligned(&tm_ws, pair_b) ||
         !add_aligned(&tm_ws, pair_ws) ||
         (tm_pad && !add_aligned(&tm_ws, bt.tm_l_pad)) ||
+        (tm_pad && Lp < 64ULL && !add_aligned(&tm_ws, 64ULL * kCz)) ||
         !add_aligned(&tm_ws, ring_b) || !add_aligned(&tm_ws, flags_b)) return false;
-    // tc2_sm90a_triattn_dispatch_bwd allocates live-dropout dsub_ws (pair_b) before tc2_sm90a_triattn_bwd.
+    // Reserve pair_b for optional staging plus W8 TriAttn bwd workspace (dropout is fused inside W8).
     uint64_t five_o = 0, s_sq = 0, db_b = 0;
     if (!cmul(ta_o_b, 5ULL, &five_o) || !cmul(bt.ta_s_pad, bt.ta_s_pad, &s_sq) ||
         !cmul3(s_sq, 4ULL, 4ULL, &db_b)) return false;
@@ -1530,8 +1537,7 @@ Tc2Status validate_extra_blocks_tape(
     const bool tm_nops = sm90_nops || sm120_nops;
     const uint32_t tm_ab_pad =
         tc2::trunk::sm90_tm_ab_pitch64_pad(arch_id, plan.num_blocks, Lp, 1u, bt.opm_first, exp_tm_pad);
-    if (bt.tm_l_pad != exp_tm_pad || bt.ta_s_pad != exp_ta_pad ||
-        !(bt.ta_y_cols == 512u || (!sm90 && bt.ta_y_cols == 520u))) {
+    if (bt.tm_l_pad != exp_tm_pad || bt.ta_s_pad != exp_ta_pad || bt.ta_y_cols != 512u) {
       return TC2_ERR_INVALID_ARG;
     }
     if ((bt.save_mask & ~TC2_SAVE_MASK_ALL) != 0u) return TC2_ERR_UNSUPPORTED_ARCH;

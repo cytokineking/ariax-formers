@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Apple Silicon Metal backend adapter for ``ariax-formers``.
 
@@ -10,30 +10,456 @@ capability probing, and device queries happen lazily on demand.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import os
 import sys
 import threading
 from typing import Any, Callable, Mapping
+import weakref
 
 from ariax_formers.core import contract as afm_contract
 from . import _apple
 from . import _metal_dispatch_policy as policy
 from . import _metal_memory_policy as mem_policy
 
-# M7/M8 capability bit constants mirrored here so describe_hardware() stays zero-JAX.
-CAP_M7_TEMPLATE_STACK = 0x40000000
-CAP_M7_LOWERCACHE = 1 << 33
-CAP_M8_POOL_RNG = 1 << 34
-CAP_M8_TRIATTN_V2 = 1 << 35
-CAP_M8_TRIMUL_POST_V3 = 1 << 36
-CAP_M8_PREP_TAPE = 1 << 37
+# M6-M11 capability bit constants re-exported from pure-stdlib policy module
+# so describe_hardware() stays zero-JAX.
+CAP_FBC9_NATIVE_TRUNK = policy.CAP_FBC9_NATIVE_TRUNK
+CAP_FBC10_EVO_TRUNK_GRAD = policy.CAP_FBC10_EVO_TRUNK_GRAD
+CAP_FBC10_FLASH_IPA = policy.CAP_FBC10_FLASH_IPA
+CAP_FBC11_FLASH_IPA_FUSED_LN = policy.CAP_FBC11_FLASH_IPA_FUSED_LN
+CAP_FBC12_IPA_PAIR_LN_BIAS = policy.CAP_FBC12_IPA_PAIR_LN_BIAS
+CAP_M6_T25_YT_TAPE = policy.CAP_M6_T25_YT_TAPE
+CAP_M6_TRIMUL_V3_STATIC = policy.CAP_M6_TRIMUL_V3_STATIC
+CAP_M6_TRIATTN_MW = policy.CAP_M6_TRIATTN_MW
+CAP_M6_MSA_S2_FUSED = policy.CAP_M6_MSA_S2_FUSED
+CAP_M7_MONOMER_EPILOGUE = policy.CAP_M7_MONOMER_EPILOGUE
+CAP_M7_NREAL_COMPACT = policy.CAP_M7_NREAL_COMPACT
+CAP_M7_STRUCT_MODULE = policy.CAP_M7_STRUCT_MODULE
+CAP_M7_TEMPLATE_STACK = policy.CAP_M7_TEMPLATE_STACK
+CAP_ABI_V2_EXT = policy.CAP_ABI_V2_EXT
+CAP_M7_DIRECT_ARENA = policy.CAP_M7_DIRECT_ARENA
+CAP_M7_LOWERCACHE = policy.CAP_M7_LOWERCACHE
+CAP_M8_POOL_RNG = policy.CAP_M8_POOL_RNG
+CAP_M8_TRIATTN_V2 = policy.CAP_M8_TRIATTN_V2
+CAP_M8_TRIMUL_POST_V3 = policy.CAP_M8_TRIMUL_POST_V3
+CAP_M8_PREP_TAPE = policy.CAP_M8_PREP_TAPE
+CAP_M9_UNIVERSAL_GOV = policy.CAP_M9_UNIVERSAL_GOV
+CAP_M9_TRIATTN_STRIDED_DKV_SRAM = policy.CAP_M9_TRIATTN_STRIDED_DKV_SRAM
+CAP_M9_PAIR_TRANS_MPP_V2 = policy.CAP_M9_PAIR_TRANS_MPP_V2
+CAP_M9_COMPACT_TPL_BUDGET = policy.CAP_M9_COMPACT_TPL_BUDGET
+CAP_M10_TRIATTN_BWD_MPP = policy.CAP_M10_TRIATTN_BWD_MPP
+CAP_M10_KV_COOP_EXACT_MPP = policy.CAP_M10_KV_COOP_EXACT_MPP
+CAP_M10_TRIMUL_SLC_MPP = policy.CAP_M10_TRIMUL_SLC_MPP
+CAP_M10_POSTOPS_V4_MPP = policy.CAP_M10_POSTOPS_V4_MPP
+CAP_M10_DESYNC_SLIM_TAPE = policy.CAP_M10_DESYNC_SLIM_TAPE
+CAP_M11_WAVE = policy.CAP_M11_WAVE
+jax_metal_tier_summary = policy.jax_metal_tier_summary
 
 _GIB = float(1 << 30)
 _FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
+_TRUE_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
+ENV_DISABLE_COARSE = "AFM_METAL_DISABLE_COARSE"
+ENV_NATIVE_TMPL_STACK = "TC2_METAL_NATIVE_TMPL_STACK"
+_RATE_MSA_ROW = 0.15
+_RATE_PAIR = 0.25
+_MAX_NATIVE_S = 8
+_MAX_EVO_BLOCKS = 48
+_MAX_EXTRA_BLOCKS = 4
+_MAX_TMPL_BLOCKS = 2
+_METAL_EXTRA_EMPTY_SENTINEL = object()
 
 _SINGLETON_LOCK = threading.Lock()
 _SINGLETON: MetalAf2Backend | None = None
+_METAL_EXTRA_PROOF_PYTREE_LOCK = threading.Lock()
+_METAL_EXTRA_PROOF_PYTREE_REFS: list[weakref.ReferenceType[Any]] = []
+
+
+def _register_metal_extra_empty_pytree(*, import_if_needed: bool = False) -> bool:
+    """Lazily register ``_MetalExtraMaskProvenEmpty`` as a zero-child JAX PyTree."""
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is None:
+        if not import_if_needed:
+            return False
+        try:
+            import jax as jax_mod  # noqa: PLC0415
+        except Exception:
+            return False
+    tree_util = getattr(jax_mod, "tree_util", None)
+    register = getattr(tree_util, "register_pytree_node", None) if tree_util is not None else None
+    if not callable(register):
+        return False
+    with _METAL_EXTRA_PROOF_PYTREE_LOCK:
+        alive: list[weakref.ReferenceType[Any]] = []
+        already = False
+        for ref in _METAL_EXTRA_PROOF_PYTREE_REFS:
+            obj = ref()
+            if obj is not None:
+                alive.append(ref)
+                if obj is jax_mod:
+                    already = True
+        _METAL_EXTRA_PROOF_PYTREE_REFS[:] = alive
+        if already:
+            return True
+        try:
+            register(
+                _MetalExtraMaskProvenEmpty,
+                lambda x: x.tree_flatten(),
+                lambda aux, children: _MetalExtraMaskProvenEmpty.tree_unflatten(aux, children),
+            )
+        except ValueError as exc:
+            if "duplicate" not in str(exc).lower() and "already registered" not in str(exc).lower():
+                return False
+        except Exception:
+            return False
+        try:
+            _METAL_EXTRA_PROOF_PYTREE_REFS.append(weakref.ref(jax_mod))
+        except TypeError:
+            pass
+        return True
+
+
+class _MetalExtraMaskProvenEmpty:
+    """Private zero-child JAX PyTree proof token emitted after host-side empty ExtraMSA validation."""
+
+    __slots__ = ("_verified_token",)
+
+    def __init__(self, *, _token: object = _METAL_EXTRA_EMPTY_SENTINEL) -> None:
+        if _token is not _METAL_EXTRA_EMPTY_SENTINEL:
+            raise ValueError("Cannot construct _MetalExtraMaskProvenEmpty without internal token")
+        self._verified_token = _METAL_EXTRA_EMPTY_SENTINEL
+        _register_metal_extra_empty_pytree(import_if_needed=False)
+
+    def _ensure_pytree_registered(self) -> bool:
+        return _register_metal_extra_empty_pytree(import_if_needed=True)
+
+    def tree_flatten(self) -> tuple[tuple[()], tuple[object]]:
+        return (), (_METAL_EXTRA_EMPTY_SENTINEL,)
+
+    @classmethod
+    def tree_unflatten(cls, aux_data: Any, children: Any) -> _MetalExtraMaskProvenEmpty:
+        del children
+        if aux_data != (_METAL_EXTRA_EMPTY_SENTINEL,):
+            raise ValueError("Unverified _MetalExtraMaskProvenEmpty token in tree_unflatten")
+        return cls(_token=_METAL_EXTRA_EMPTY_SENTINEL)
+
+
+def _is_coarse_disabled() -> bool:
+    """Return True when coarse Metal trunk/aux/SM execution is disabled by env or precision."""
+    if policy.is_metal_disabled():
+        return True
+    if policy.get_metal_env(ENV_DISABLE_COARSE, default="").strip().lower() in _TRUE_VALUES:
+        return True
+    afm_choice = policy.requested_backend()
+    if afm_choice and afm_choice not in ("auto", "metal"):
+        return True
+    prec_ok, _ = policy.is_metal_precision_supported()
+    if not prec_ok:
+        return True
+    return policy.resolve_metal_precision() == "fp32"
+
+
+def _is_ad_tracer_obj(x: Any) -> bool:
+    if x is None:
+        return False
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is not None:
+        interp = getattr(jax_mod, "interpreters", None)
+        ad_mod = getattr(interp, "ad", None) if interp is not None else None
+        if ad_mod is not None:
+            for cls_name in ("JVPTracer", "LinearizeTracer"):
+                tcls = getattr(ad_mod, cls_name, None)
+                if isinstance(tcls, type) and isinstance(x, tcls):
+                    return True
+    cls = type(x)
+    mod_name = getattr(cls, "__module__", "") or ""
+    cls_name = getattr(cls, "__name__", "") or ""
+    return (mod_name == "jax" or mod_name.startswith("jax.")) and (
+        "JVPTracer" in cls_name or "LinearizeTracer" in cls_name
+    )
+
+
+def _tree_has_tracer(tree: Any, *, ad_only: bool = False) -> bool:
+    """Return True when *tree* contains any JAX tracer (or AD tracer only), without importing JAX."""
+    pred = _is_ad_tracer_obj if ad_only else afm_contract.is_jax_tracer
+    if tree is None:
+        return False
+    if isinstance(tree, Mapping):
+        return any(_tree_has_tracer(v, ad_only=ad_only) for v in tree.values())
+    if isinstance(tree, (list, tuple)):
+        return any(_tree_has_tracer(v, ad_only=ad_only) for v in tree)
+    return pred(tree)
+
+
+def _is_frozen_weight_slab(slab: Any, *, allow_non_ad_tracer: bool = False) -> bool:
+    """Return True iff *slab* is a non-None ``(bf16_slab, f32_slab)`` pair free of AD (and, unless proven frozen, any) tracers."""
+    if not (isinstance(slab, tuple) and len(slab) == 2):
+        return False
+    bf16_slab, f32_slab = slab
+    if bf16_slab is None or f32_slab is None:
+        return False
+    if _tree_has_tracer(slab, ad_only=True):
+        return False
+    if not allow_non_ad_tracer and _tree_has_tracer(slab, ad_only=False):
+        return False
+    return True
+
+
+def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
+    if cfg is None:
+        return default
+    getter = getattr(cfg, "get", None)
+    if callable(getter):
+        try:
+            return getter(key, default)
+        except TypeError:
+            try:
+                val = getter(key)
+                return default if val is None else val
+            except Exception:
+                return default
+    return getattr(cfg, key, default)
+
+
+def _cfg_bool(cfg: Any, key: str, default: bool = False) -> bool:
+    val = _cfg_get(cfg, key, default)
+    try:
+        return bool(val)
+    except Exception:
+        return default
+
+
+def _check_metal_evo_config(
+    evo_cfg: Any,
+    *,
+    num_blocks: int,
+    pair_only: bool = False,
+    model_family: str | None = "multimer",
+) -> tuple[bool, str, bool]:
+    """Validate AF2 Evoformer/ExtraMSA config against fixed Metal slab layout.
+
+    Returns ``(ok, reason, opm_first)``.
+    """
+    nb = int(num_blocks)
+    max_nb = _MAX_EXTRA_BLOCKS if pair_only else _MAX_EVO_BLOCKS
+    if nb < 1 or nb > max_nb:
+        return False, f"num_blocks={nb}", True
+    if model_family is not None and model_family not in ("multimer", "monomer"):
+        return False, f"model_family={model_family}", True
+    opm_first = True
+    if evo_cfg is None:
+        return True, "ok", opm_first
+    opm = _cfg_get(evo_cfg, "outer_product_mean", None)
+    if opm is not None:
+        opm_first = _cfg_bool(opm, "first", True)
+        if not pair_only:
+            if int(_cfg_get(opm, "num_outer_channel", 32)) != 32:
+                return False, "opm_num_outer_channel!=32", opm_first
+            if float(_cfg_get(opm, "dropout_rate", 0.0)) != 0.0:
+                return False, "opm_dropout_rate!=0.0", opm_first
+        elif model_family == "multimer" and not opm_first:
+            return False, "extra_opm_first_false", opm_first
+    if not pair_only:
+        mr = _cfg_get(evo_cfg, "msa_row_attention_with_pair_bias", None)
+        if mr is not None:
+            if int(_cfg_get(mr, "num_head", 8)) != 8:
+                return False, "msa_row.num_head!=8", opm_first
+            if float(_cfg_get(mr, "dropout_rate", _RATE_MSA_ROW)) != _RATE_MSA_ROW:
+                return False, "msa_row.dropout_rate!=0.15", opm_first
+        mc = _cfg_get(evo_cfg, "msa_column_attention", None)
+        if mc is not None:
+            if int(_cfg_get(mc, "num_head", 8)) != 8:
+                return False, "msa_col.num_head!=8", opm_first
+            if float(_cfg_get(mc, "dropout_rate", 0.0)) != 0.0:
+                return False, "msa_col.dropout_rate!=0.0", opm_first
+        mt = _cfg_get(evo_cfg, "msa_transition", None)
+        if mt is not None:
+            if int(_cfg_get(mt, "num_intermediate_factor", 4)) != 4:
+                return False, "msa_trans.num_intermediate_factor!=4", opm_first
+            if float(_cfg_get(mt, "dropout_rate", 0.0)) != 0.0:
+                return False, "msa_trans.dropout_rate!=0.0", opm_first
+    for name in ("triangle_attention_starting_node", "triangle_attention_ending_node"):
+        sub = _cfg_get(evo_cfg, name, None)
+        if sub is not None:
+            if int(_cfg_get(sub, "num_head", 4)) != 4:
+                return False, f"{name}.num_head!=4", opm_first
+            if float(_cfg_get(sub, "dropout_rate", _RATE_PAIR)) != _RATE_PAIR:
+                return False, f"{name}.dropout_rate!=0.25", opm_first
+    for name in ("triangle_multiplication_outgoing", "triangle_multiplication_incoming"):
+        sub = _cfg_get(evo_cfg, name, None)
+        if sub is not None and float(_cfg_get(sub, "dropout_rate", _RATE_PAIR)) != _RATE_PAIR:
+            return False, f"{name}.dropout_rate!=0.25", opm_first
+    pt = _cfg_get(evo_cfg, "pair_transition", None)
+    if pt is not None:
+        if int(_cfg_get(pt, "num_intermediate_factor", 4)) != 4:
+            return False, "pair_trans.num_intermediate_factor!=4", opm_first
+        if float(_cfg_get(pt, "dropout_rate", 0.0)) != 0.0:
+            return False, "pair_trans.dropout_rate!=0.0", opm_first
+    return True, "ok", opm_first
+
+
+def _extract_struct_and_leaves(tree: Any) -> tuple[object, list[Any]]:
+    leaves: list[Any] = []
+
+    def _walk(node: Any) -> object:
+        if isinstance(node, Mapping):
+            items = []
+            for k in sorted(node.keys(), key=lambda x: (type(x).__qualname__, str(x))):
+                items.append((k, _walk(node[k])))
+            return ("dict", tuple(items))
+        if isinstance(node, list):
+            return ("list", tuple(_walk(v) for v in node))
+        if isinstance(node, tuple):
+            return ("tuple", tuple(_walk(v) for v in node))
+        idx = len(leaves)
+        leaves.append(node)
+        return ("leaf", idx)
+
+    return _walk(tree), leaves
+
+
+def _is_array_or_base_writeable(obj: Any) -> bool:
+    cur = obj
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        flags = getattr(cur, "flags", None)
+        if flags is not None and bool(getattr(flags, "writeable", False)):
+            return True
+        cur = getattr(cur, "base", None)
+    return False
+
+
+def _leaf_content_digest(leaf: Any) -> tuple[object, ...] | None:
+    tobytes = getattr(leaf, "tobytes", None)
+    if not callable(tobytes):
+        return None
+    shape = getattr(leaf, "shape", None)
+    dtype = getattr(leaf, "dtype", None)
+    try:
+        raw = tobytes()
+        digest = hashlib.blake2b(raw, digest_size=16).digest()
+        return (tuple(shape) if shape is not None else None, str(dtype), digest)
+    except Exception:
+        return None
+
+
+class _MetalWeightSlabCache:
+    """Thread-safe LRU cache for packed ``(bf16_slab, f32_slab)`` Metal weight slabs.
+
+    Supports both weakrefable device arrays (O(1) identity check, auto-eviction
+    on GC) and plain ``numpy.ndarray`` checkpoint dicts (content-hash key so
+    5-model ColabFold rotation reuses packed slabs without repacking or leaking).
+    """
+
+    def __init__(self, max_entries: int = 16) -> None:
+        self._lock = threading.RLock()
+        self._max_entries = max(1, int(max_entries))
+        self._entries: dict[
+            tuple[object, ...],
+            tuple[Any, tuple[weakref.ReferenceType[Any], ...] | None, tuple[tuple[int, object], ...]],
+        ] = {}
+
+    def _evict_key(self, key: tuple[object, ...]) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+
+    def get_or_build(
+        self,
+        params: Mapping[str, Any],
+        *,
+        meta_key: tuple[object, ...],
+        builder: Callable[[], Any],
+    ) -> Any:
+        if _tree_has_tracer(params, ad_only=False):
+            return builder()
+        struct, leaves = _extract_struct_and_leaves(params)
+        if not leaves:
+            return builder()
+
+        weakref_ok = True
+        mut_fps: list[tuple[int, object]] = []
+        for idx, leaf in enumerate(leaves):
+            try:
+                weakref.ref(leaf)
+            except TypeError:
+                weakref_ok = False
+                break
+            if _is_array_or_base_writeable(leaf):
+                fp = _leaf_content_digest(leaf)
+                if fp is None:
+                    return builder()
+                mut_fps.append((idx, fp))
+
+        if weakref_ok:
+            leaf_ids = tuple(id(leaf) for leaf in leaves)
+            key: tuple[object, ...] = ("weak", meta_key, struct, leaf_ids)
+            mut_fps_t = tuple(mut_fps)
+            with self._lock:
+                hit = self._entries.get(key)
+                if hit is not None:
+                    slab, refs, saved_fps = hit
+                    if (
+                        refs is not None
+                        and len(refs) == len(leaves)
+                        and saved_fps == mut_fps_t
+                        and all(r() is lf for r, lf in zip(refs, leaves))
+                    ):
+                        self._entries.pop(key, None)
+                        self._entries[key] = hit
+                        return slab
+                    self._entries.pop(key, None)
+            built = builder()
+            if built is None:
+                return None
+            if _tree_has_tracer(built, ad_only=False):
+                return built
+            with self._lock:
+                if len(self._entries) >= self._max_entries:
+                    self._entries.pop(next(iter(self._entries)), None)
+
+                def _on_dead(_ref: object, k: tuple[object, ...] = key) -> None:
+                    self._evict_key(k)
+
+                refs = tuple(weakref.ref(lf, _on_dead) for lf in leaves)
+                self._entries[key] = (built, refs, mut_fps_t)
+            return built
+
+        digests: list[tuple[object, ...]] = []
+        for leaf in leaves:
+            fp = _leaf_content_digest(leaf)
+            if fp is None:
+                return builder()
+            digests.append(fp)
+        key = ("hash", meta_key, struct, tuple(digests))
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is not None:
+                self._entries.pop(key, None)
+                self._entries[key] = hit
+                return hit[0]
+        built = builder()
+        if built is None:
+            return None
+        if _tree_has_tracer(built, ad_only=False):
+            return built
+        with self._lock:
+            if len(self._entries) >= self._max_entries:
+                self._entries.pop(next(iter(self._entries)), None)
+            self._entries[key] = (built, None, ())
+        return built
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+_WEIGHT_SLAB_CACHE = _MetalWeightSlabCache(max_entries=16)
 
 
 def _metaljax_version() -> str | None:
@@ -223,51 +649,8 @@ def _probe_caps_pair(*, probe_device: bool = False) -> tuple[int, int, bool, boo
     return 0, 0, False, False
 
 
-def _decode_caps(caps_v1: int, caps_v2: int) -> dict[str, bool]:
-    return {
-        "portable": policy.caps_has_portable(caps_v1),
-        "r2_portable": policy.caps_has_r2_portable(caps_v1),
-        "nax_flash": policy.caps_has_nax(caps_v1),
-        "r2_nax": policy.caps_has_r2_nax(caps_v1),
-        "simdgroup_flash": policy.caps_has_simdgroup_flash(caps_v1),
-        "r2_simdgroup_flash": policy.caps_has_r2_simdgroup_flash(caps_v1),
-        "o2_dbias": policy.caps_has_o2_dbias(caps_v1),
-        "native_batched_ffi": policy.caps_has_native_batched_ffi(caps_v1),
-        "super_kernels": policy.caps_has_super_kernels(caps_v1),
-        "wave5_kernels": policy.caps_has_wave5_kernels(caps_v1),
-        "drop_res_add_ln": policy.caps_has_drop_res_add_ln(caps_v1),
-        "tri_mul_v2": policy.caps_has_tri_mul_v2(caps_v1),
-        "pair_trans_addres": policy.caps_has_pair_trans_addres(caps_v1),
-        "native_trunk_t0": policy.caps_has_native_trunk(caps_v1),
-        "evo_trunk_grad": policy.caps_has_evo_trunk_grad(caps_v1),
-        "flash_ipa": policy.caps_has_flash_ipa(caps_v1),
-        "flash_kv_only": policy.caps_has_flash_kv_only(caps_v1),
-        "governor_trunk": policy.caps_has_governor_trunk(caps_v1),
-        "trimul_out_post": policy.caps_has_trimul_out_post(caps_v1),
-        "flash_ipa_fused_ln": policy.caps_has_flash_ipa_fused_ln(caps_v1),
-        "triattn_out_post": policy.caps_has_triattn_out_post(caps_v1),
-        "ipa_pair_ln_bias": policy.caps_has_ipa_pair_ln_bias(caps_v1),
-        "template_stack_m7": bool(caps_v1 & CAP_M7_TEMPLATE_STACK),
-        "lowercache_m7": bool(caps_v2 & CAP_M7_LOWERCACHE),
-        "pool_rng_m8": bool(caps_v2 & CAP_M8_POOL_RNG),
-        "triattn_v2_m8": bool(caps_v2 & CAP_M8_TRIATTN_V2),
-        "trimul_post_v3_m8": bool(caps_v2 & CAP_M8_TRIMUL_POST_V3),
-        "prep_tape_m8": bool(caps_v2 & CAP_M8_PREP_TAPE),
-    }
-
-
-def _lazy_call(module_name: str, attr_name: str) -> Callable[..., Any]:
-    """Return a zero-JAX-import callable that resolves ``module_name.attr_name`` on call."""
-
-    def _wrapper(*args: Any, **kwargs: Any) -> Any:
-        import importlib
-
-        mod = importlib.import_module(module_name, package=__package__)
-        return getattr(mod, attr_name)(*args, **kwargs)
-
-    _wrapper.__name__ = attr_name
-    _wrapper.__qualname__ = f"MetalAf2Backend.{attr_name}"
-    return _wrapper
+def _decode_caps(caps_v1: int, caps_v2: int | None = None) -> dict[str, bool]:
+    return policy.decode_metal_caps(caps_v1, caps_v2)
 
 
 def _is_static_bool(val: Any) -> bool:
@@ -279,32 +662,6 @@ def _precision_ok_for_bf16() -> bool:
     if not ok:
         return False
     return policy.resolve_metal_precision() != "fp32"
-
-
-def _extract_act_mask_training(
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-    *,
-    act_keys: tuple[str, ...] = ("act", "left_act", "pair_act"),
-    mask_keys: tuple[str, ...] = ("mask", "left_mask", "pair_mask"),
-) -> tuple[Any, Any, bool, bool]:
-    """Extract ``(act, mask, is_training, ok)`` from standard Haiku AF2 sublayer args."""
-    act = args[0] if len(args) >= 1 else None
-    mask = args[1] if len(args) >= 2 else None
-    is_training = bool(args[2]) if len(args) >= 3 else bool(kwargs.get("is_training", False))
-    if act is None:
-        for key in act_keys:
-            if key in kwargs:
-                act = kwargs[key]
-                break
-    if mask is None:
-        for key in mask_keys:
-            if key in kwargs:
-                mask = kwargs[key]
-                break
-    if "is_training" in kwargs:
-        is_training = bool(kwargs["is_training"])
-    return act, mask, is_training, (act is not None and mask is not None)
 
 
 _TRIMUL_CONTRACT = afm_contract.CallContract(
@@ -359,8 +716,12 @@ def _bind_act_mask_training(
     contract: afm_contract.CallContract,
     act_key: str = "act",
     mask_key: str = "mask",
-) -> tuple[Any, Any, bool, bool]:
-    """Bind AF2 sublayer args strictly via ``CallContract.bind_strict``."""
+) -> tuple[Any, Any, Any, bool]:
+    """Bind AF2 sublayer args strictly via ``CallContract.bind_strict``.
+
+    Accepts static Python/NumPy bools and traced JAX bools for ``is_training``
+    without calling ``bool(tracer)``.
+    """
     bound = afm_contract.bind_strict(orig_fn, inst, args, kwargs, contract=contract)
     if bound is None:
         return None, None, False, False
@@ -368,8 +729,11 @@ def _bind_act_mask_training(
     mask = bound.values.get(mask_key)
     if act is None or mask is None:
         return None, None, False, False
-    is_training = afm_contract.static_bool_or_none(bound.values.get("is_training", False))
+    raw_is_training = bound.values.get("is_training", False)
+    is_training = afm_contract.static_bool_or_none(raw_is_training)
     if is_training is None:
+        if afm_contract.is_jax_tracer(raw_is_training):
+            return act, mask, raw_is_training, True
         return None, None, False, False
     return act, mask, is_training, True
 
@@ -407,7 +771,13 @@ def _restore_hk_names(snap: tuple[Any, dict[Any, int], set[Any]] | None) -> None
 
 
 def _metal_sublayer_trimul(inst: Any, orig_fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any | None:
-    """Haiku-compatible TriangleMultiplication adapter for ``_af2_common``."""
+    """Haiku-compatible TriangleMultiplication adapter for ``_af2_common``.
+
+    In AF2/ColabDesign/BindCraft2, dropout is applied outside the sublayer by
+    ``dropout_wrapper`` (never inside ``TriangleMultiplication.__call__``), and
+    Metal TriMul kernels carry full F+B ``custom_vjp``s, so ``is_training=True``
+    is safely routed.
+    """
     if policy.is_metal_disabled() or not _precision_ok_for_bf16():
         return None
     afm_choice = policy.requested_backend()
@@ -415,10 +785,10 @@ def _metal_sublayer_trimul(inst: Any, orig_fn: Callable[..., Any], *args: Any, *
         return None
     if not (hasattr(inst, "config") and hasattr(inst, "global_config")):
         return None
-    act, mask, is_training, ok = _bind_act_mask_training(
+    act, mask, _is_training, ok = _bind_act_mask_training(
         orig_fn, inst, args, kwargs, contract=_TRIMUL_CONTRACT, act_key="act", mask_key="mask"
     )
-    if not ok or is_training:
+    if not ok:
         return None
     if not _apple.is_metal_backend():
         return None
@@ -460,7 +830,9 @@ def _metal_sublayer_triattn(inst: Any, orig_fn: Callable[..., Any], *args: Any, 
         return _accel_metal.metal_attention_forward(inst, q_data, m_data, bias, nonbatched_bias)
 
     # Phase 1: Pure-Admit contract binding & full eligibility + selftest (ZERO Haiku mutation).
-    pair_act, pair_mask, is_training, ok = _bind_act_mask_training(
+    # AF2 applies dropout outside TriangleAttention via dropout_wrapper, and Metal Flash
+    # TriAttn kernels carry full F+B custom_vjps, so is_training=True is safely routed.
+    pair_act, pair_mask, _is_training, ok = _bind_act_mask_training(
         orig_fn,
         inst,
         args,
@@ -469,7 +841,7 @@ def _metal_sublayer_triattn(inst: Any, orig_fn: Callable[..., Any], *args: Any, 
         act_key="pair_act",
         mask_key="pair_mask",
     )
-    if not ok or is_training or gc.subbatch_size is not None:
+    if not ok or gc.subbatch_size is not None:
         return None
     orientation = str(getattr(cfg, "orientation", ""))
     if orientation not in ("per_row", "per_column"):
@@ -548,7 +920,13 @@ def _metal_sublayer_triattn(inst: Any, orig_fn: Callable[..., Any], *args: Any, 
 
 
 def _metal_sublayer_transition(inst: Any, orig_fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any | None:
-    """Haiku-compatible Transition adapter for ``_af2_common``."""
+    """Haiku-compatible Transition adapter for ``_af2_common``.
+
+    In AF2/ColabDesign/BindCraft2, dropout is applied outside the sublayer by
+    ``dropout_wrapper`` (never inside ``Transition.__call__``), and Metal
+    PairTransition kernels carry full F+B ``custom_vjp``s, so ``is_training=True``
+    is safely routed.
+    """
     if policy.is_metal_disabled() or not _precision_ok_for_bf16():
         return None
     afm_choice = policy.requested_backend()
@@ -556,10 +934,10 @@ def _metal_sublayer_transition(inst: Any, orig_fn: Callable[..., Any], *args: An
         return None
     if not (hasattr(inst, "config") and hasattr(inst, "global_config")):
         return None
-    act, mask, is_training, ok = _bind_act_mask_training(
+    act, mask, _is_training, ok = _bind_act_mask_training(
         orig_fn, inst, args, kwargs, contract=_TRANSITION_CONTRACT, act_key="act", mask_key="mask"
     )
-    if not ok or is_training:
+    if not ok:
         return None
     if not _apple.is_metal_backend():
         return None
@@ -574,31 +952,40 @@ def _metal_sublayer_opm(inst: Any, orig_fn: Callable[..., Any], *args: Any, **kw
     return None
 
 
+_PREPROJECTED_IPA_CONTRACT = afm_contract.CallContract(
+    name="af2.ipa_preprojected",
+    accepted_params={
+        "q_scalar": ("q_scalar",),
+        "k_scalar": ("k_scalar",),
+        "v_scalar": ("v_scalar",),
+        "q_point": ("q_point",),
+        "k_point": ("k_point",),
+        "v_point": ("v_point",),
+        "pair_act": ("pair_act", "raw_pair_bf16"),
+        "pair_bias": ("pair_bias",),
+        "mask_2d": ("mask_2d",),
+        "point_weights": ("point_weights",),
+        "w_c": ("w_c",),
+        "w_l": ("w_l",),
+        "pair_ln_mean": ("pair_ln_mean",),
+        "pair_ln_rstd": ("pair_ln_rstd",),
+        "pair_ln_scale": ("pair_ln_scale",),
+        "pair_ln_offset": ("pair_ln_offset",),
+    },
+    allow_unknown_kwargs=False,
+    max_positional=14,
+)
+
+
 def _metal_sublayer_ipa(inst: Any, orig_fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any | None:
-    """Haiku-compatible InvariantPointAttention adapter.
+    """Haiku-compatible InvariantPointAttention adapter for preprojected IEEE-FP32 Flash-IPA.
 
-    Declines raw ``(inputs_1d, inputs_2d, mask, affine, is_training=False)`` calls
-    so ``_af2_common`` falls back cleanly without signature mismatch. Low-level
-    pre-projected Flash-IPA remains available via ``MetalAf2Backend.structure_module()``.
+    Routes calls matching ``_metal_ipa.py``'s preprojected Flash-IPA F+B contract
+    when ``caps & CAP_FBC10_FLASH_IPA`` (``0x10000``) — or fused-LN when all 4
+    LN tensors are supplied and ``caps & CAP_FBC11_FLASH_IPA_FUSED_LN`` (``0x100000``).
+    Declines raw ``(inputs_1d, inputs_2d, mask, affine/rigid)`` calls and any
+    unsupported shape/dtype/config cleanly with zero Haiku mutation.
     """
-    del inst, orig_fn, args, kwargs
-    return None
-
-
-_AF3_SUPPORTED_CLASSES: frozenset[str] = frozenset({
-    "PairformerStack",
-    "PairformerIteration",
-    "MsaModule",
-    "DiffusionTransformer",
-})
-
-
-def _metal_af3_dispatch(cname: str, inst: Any, *args: Any, **kwargs: Any) -> Any | None:
-    """AF3-JAX class-level adapter contract ``(cname, inst, *args, **kwargs) -> Any | None``.
-
-    Declines cleanly until AF3 Linen/Sonnet parameter layouts are wired to Metal kernels.
-    """
-    del inst, args, kwargs
     if policy.is_metal_disabled():
         return None
     afm_choice = policy.requested_backend()
@@ -607,9 +994,82 @@ def _metal_af3_dispatch(cname: str, inst: Any, *args: Any, **kwargs: Any) -> Any
     prec_ok, _ = policy.is_metal_precision_supported()
     if not prec_ok:
         return None
-    if cname not in _AF3_SUPPORTED_CLASSES:
+    bound = afm_contract.bind_strict(orig_fn, inst, args, kwargs, contract=_PREPROJECTED_IPA_CONTRACT)
+    if bound is None:
         return None
-    return None
+    if not _apple.is_metal_backend():
+        return None
+    vals = bound.values
+    ln_vals = (
+        vals.get("pair_ln_mean"),
+        vals.get("pair_ln_rstd"),
+        vals.get("pair_ln_scale"),
+        vals.get("pair_ln_offset"),
+    )
+    has_any_ln = any(v is not None for v in ln_vals)
+    want_fused_ln = all(v is not None for v in ln_vals)
+    if has_any_ln and not want_fused_ln:
+        return None
+    from . import _metal_ipa
+
+    ok, _reason = _metal_ipa.validate_preprojected_flash_ipa_inputs(
+        vals.get("q_scalar"),
+        vals.get("k_scalar"),
+        vals.get("v_scalar"),
+        vals.get("q_point"),
+        vals.get("k_point"),
+        vals.get("v_point"),
+        vals.get("pair_act"),
+        vals.get("pair_bias"),
+        vals.get("mask_2d"),
+        vals.get("point_weights"),
+        w_c=vals.get("w_c"),
+        w_l=vals.get("w_l"),
+        fused_ln=want_fused_ln,
+        pair_ln_mean=ln_vals[0],
+        pair_ln_rstd=ln_vals[1],
+        pair_ln_scale=ln_vals[2],
+        pair_ln_offset=ln_vals[3],
+    )
+    if not ok:
+        return None
+    if want_fused_ln:
+        if not _metal_ipa.flash_ipa_fused_ln_enabled():
+            return None
+        return _metal_ipa.metal_flash_ipa_fused_ln(
+            vals["q_scalar"],
+            vals["k_scalar"],
+            vals["v_scalar"],
+            vals["q_point"],
+            vals["k_point"],
+            vals["v_point"],
+            vals["pair_act"],
+            ln_vals[0],
+            ln_vals[1],
+            ln_vals[2],
+            ln_vals[3],
+            vals["pair_bias"],
+            vals["mask_2d"],
+            vals["point_weights"],
+            w_c=float(vals["w_c"]),
+            w_l=float(vals["w_l"]),
+        )
+    if not _metal_ipa.flash_ipa_enabled():
+        return None
+    return _metal_ipa.metal_flash_ipa(
+        vals["q_scalar"],
+        vals["k_scalar"],
+        vals["v_scalar"],
+        vals["q_point"],
+        vals["k_point"],
+        vals["v_point"],
+        vals["pair_act"],
+        vals["pair_bias"],
+        vals["mask_2d"],
+        vals["point_weights"],
+        w_c=float(vals["w_c"]),
+        w_l=float(vals["w_l"]),
+    )
 
 
 def _install_hint(
@@ -643,22 +1103,48 @@ def _install_hint(
     if (plugin_loaded or plugin_on_disk) and not has_abi_v1:
         return (
             "Installed 'metaljax' from public PyPI does not include Ariax's "
-            "'metaljax_fbc_kernels_abi'. Baseline JAX still runs on Metal; native "
-            "Ariax JAX kernels require an FBC-enabled 'metaljax' wheel. PyTorch users "
-            "can opt into standalone native Metal MPS via AFM_MPS_EXPERIMENTAL=1."
+            "'metaljax_fbc_kernels_abi'. Generic JAX still runs on Metal; native "
+            "Ariax Metal 4 kernels require the 'cytokineking/metaljax' "
+            "(0.11.9+fbc8/fbc9) wheel. PyTorch MPS acceleration is enabled by "
+            "default on Apple Silicon (opt out with AFM_MPS=0)."
         )
     return None
 
 
 class MetalAf2Backend:
-    """Multi-backend adapter wrapping Ariax Formers' Apple Silicon Metal kernels (M1–M8)."""
+    """Multi-backend adapter wrapping Ariax Formers' Apple Silicon Metal kernels (M1–M11)."""
 
     name: str = "metal"
     backend_name: str = "metal"
-    supports_coarse_trunk: bool = False
     supports_fine_ops: bool = True
-    supports_af3_ops: bool = False
     supported_precisions: tuple[str, ...] = ("exact",)
+
+    @property
+    def supports_af3_ops(self) -> bool:
+        """True when Apple Silicon Metal AF3 external FFI is supported (zero eager JAX import)."""
+        from . import _metal_af3
+
+        return _metal_af3.is_af3_metal_supported()
+
+    def _probe_caps_v1(self) -> int:
+        caps_v1, _, _, _ = _probe_caps_pair(probe_device=False)
+        return int(caps_v1)
+
+    def _supports_coarse_for_caps(self, caps: int | None = None) -> bool:
+        if _is_coarse_disabled():
+            return False
+        eff_caps = self._probe_caps_v1() if caps is None else int(caps)
+        t0_env_ok = policy.get_metal_env(policy.ENV_TRUNK_T0, default="").strip().lower() not in _FALSE_VALUES
+        grad_env_ok = policy.get_metal_env(policy.ENV_TRUNK_GRAD, default="").strip().lower() not in _FALSE_VALUES
+        return bool(
+            (policy.caps_has_native_trunk(eff_caps) and t0_env_ok)
+            or (policy.caps_has_evo_trunk_grad(eff_caps) and grad_env_ok)
+        )
+
+    @property
+    def supports_coarse_trunk(self) -> bool:
+        """True when active metaljax plugin advertises native Evoformer trunk caps (0x4000/0x8000)."""
+        return self._supports_coarse_for_caps(None)
 
     def configure_before_jax(self) -> None:
         """Configure Metal platform selection, memory governor, and command-buffer cadence."""
@@ -747,6 +1233,7 @@ class MetalAf2Backend:
         ident = mem_policy.metal_plugin_identity()
         caps_v1, caps_v2, has_abi_v1, has_abi_v2 = _probe_caps_pair(probe_device=probe_device)
         decoded = _decode_caps(caps_v1, caps_v2)
+        tier_summary = jax_metal_tier_summary(caps_v1, caps_v2)
 
         plugin_loaded = bool(ident.get("loaded"))
         plugin_dylib = ident.get("dylib_path")
@@ -786,6 +1273,8 @@ class MetalAf2Backend:
                 parts.append(f"metaljax {ver}")
             if caps_v1:
                 parts.append(f"caps {hex(caps_v1)}")
+            if caps_v2 and caps_v2 != caps_v1:
+                parts.append(f"caps_v2 {hex(caps_v2)}")
             details = ", ".join(parts)
         else:
             details = reason
@@ -802,13 +1291,18 @@ class MetalAf2Backend:
         lc_env_enabled = lc_raw.strip().lower() not in _FALSE_VALUES
         lc_cache_dir = os.environ.get("JAX_COMPILATION_CACHE_DIR", "").strip() or None
 
+        supports_coarse = self._supports_coarse_for_caps(caps_v1)
+        aux_enabled = self.is_aux_enabled(caps=caps_v1)
+        sm_enabled = self.is_sm_enabled(caps=caps_v1)
         capabilities: dict[str, Any] = dict(decoded)
         capabilities.update({
-            "supports_coarse_trunk": self.supports_coarse_trunk,
+            "supports_coarse_trunk": supports_coarse,
             "supports_fine_ops": self.supports_fine_ops,
             "supports_af3_ops": self.supports_af3_ops,
             "has_fbc_kernels_abi": has_abi_v1,
             "has_abi_v2": has_abi_v2,
+            "is_aux_enabled": aux_enabled,
+            "is_sm_enabled": sm_enabled,
         })
 
         return {
@@ -840,6 +1334,8 @@ class MetalAf2Backend:
             "has_fbc_kernels_abi": has_abi_v1,
             "has_abi_v2": has_abi_v2,
             "decoded_caps": decoded,
+            "jax_metal_tier": tier_summary,
+            "cap_notes": tier_summary["unavailable_notes"],
             "lowercache": {
                 "cap_supported": decoded["lowercache_m7"],
                 "env_enabled": lc_env_enabled,
@@ -850,7 +1346,7 @@ class MetalAf2Backend:
             "precision_supported": prec_ok,
             "afm_backend_env": afm_backend or None,
             "disabled": disabled,
-            "supports_coarse_trunk": self.supports_coarse_trunk,
+            "supports_coarse_trunk": supports_coarse,
             "supports_fine_ops": self.supports_fine_ops,
             "supports_af3_ops": self.supports_af3_ops,
             "active_kernels": policy.active_metal_kernels(),
@@ -880,16 +1376,46 @@ class MetalAf2Backend:
         prec_ok, _ = policy.is_metal_precision_supported()
         return prec_ok
 
-    def is_aux_enabled(self) -> bool:
-        return False
+    def is_aux_enabled(self, *, caps: int | None = None) -> bool:
+        """True when active metaljax plugin advertises TemplatePairStack (0x40000000)."""
+        if _is_coarse_disabled():
+            return False
+        raw_tmpl = policy.get_metal_env(ENV_NATIVE_TMPL_STACK, default="").strip().lower()
+        if raw_tmpl in _FALSE_VALUES:
+            return False
+        eff_caps = self._probe_caps_v1() if caps is None else int(caps)
+        return bool(eff_caps & CAP_M7_TEMPLATE_STACK)
 
-    def is_sm_enabled(self) -> bool:
-        return False
+    def is_sm_enabled(self, *, caps: int | None = None) -> bool:
+        """Strictly gated on CAP_M7_STRUCT_MODULE (0x20000000; False stub on fbc8/fbc9)."""
+        if _is_coarse_disabled():
+            return False
+        eff_caps = self._probe_caps_v1() if caps is None else int(caps)
+        return bool(eff_caps & CAP_M7_STRUCT_MODULE)
 
     def arch_id(self) -> int:
         return 0
 
+    def clear_slab_cache(self) -> None:
+        """Clear cached packed Metal ``(bf16_slab, f32_slab)`` weight slabs."""
+        _WEIGHT_SLAB_CACHE.clear()
+
+    def issue_extra_mask_proven_empty(self) -> _MetalExtraMaskProvenEmpty:
+        """Issue a private proof token after host-side empty ExtraMSA mask validation."""
+        return _MetalExtraMaskProvenEmpty()
+
     def is_extra_mask_proven_empty(self, extra_msa_mask: Any, *, proven_empty: bool = False) -> bool:
+        if proven_empty:
+            return True
+        if (
+            isinstance(extra_msa_mask, _MetalExtraMaskProvenEmpty)
+            and getattr(extra_msa_mask, "_verified_token", None) is _METAL_EXTRA_EMPTY_SENTINEL
+        ):
+            return True
+        if type(extra_msa_mask).__name__ == "_BoolProof" and hasattr(extra_msa_mask, "value"):
+            return bool(extra_msa_mask.value)
+        if isinstance(extra_msa_mask, bool):
+            return extra_msa_mask
         from . import _metal_trunk
 
         return _metal_trunk.is_extra_mask_proven_empty(extra_msa_mask, proven_empty=proven_empty)
@@ -934,7 +1460,9 @@ class MetalAf2Backend:
         start_block: int = 0,
         prefix: str | None = None,
         as_jax: bool = True,
-    ) -> Any:
+    ) -> Any | None:
+        if not isinstance(model_parameters, Mapping) or _tree_has_tracer(model_parameters, ad_only=False):
+            return None
         from . import _metal_trunk
 
         eff_prefix = _metal_trunk.DEFAULT_EVO_PREFIX if prefix is None else prefix
@@ -943,14 +1471,26 @@ class MetalAf2Backend:
             if num_blocks is None
             else int(num_blocks)
         )
-        kwargs: dict[str, Any] = {
-            "num_blocks": int(eff_blocks),
-            "start_block": int(start_block),
-            "as_jax": bool(as_jax),
-        }
-        if prefix is not None:
-            kwargs["prefix"] = prefix
-        return _metal_trunk.pack_evoformer_weights(model_parameters, **kwargs)
+        meta_key = (
+            "evo",
+            int(eff_blocks),
+            int(start_block),
+            str(eff_prefix),
+            bool(as_jax),
+            str(self.device_id()),
+        )
+
+        def _build() -> Any:
+            kwargs: dict[str, Any] = {
+                "num_blocks": int(eff_blocks),
+                "start_block": int(start_block),
+                "as_jax": bool(as_jax),
+            }
+            if prefix is not None:
+                kwargs["prefix"] = prefix
+            return _metal_trunk.pack_evoformer_weights(model_parameters, **kwargs)
+
+        return _WEIGHT_SLAB_CACHE.get_or_build(model_parameters, meta_key=meta_key, builder=_build)
 
     def pack_extra_slab(
         self,
@@ -960,7 +1500,9 @@ class MetalAf2Backend:
         start_block: int = 0,
         prefix: str | None = None,
         as_jax: bool = True,
-    ) -> Any:
+    ) -> Any | None:
+        if not isinstance(model_parameters, Mapping) or _tree_has_tracer(model_parameters, ad_only=False):
+            return None
         from . import _metal_trunk
 
         eff_prefix = _metal_trunk.DEFAULT_EXTRA_MSA_PREFIX if prefix is None else prefix
@@ -969,14 +1511,26 @@ class MetalAf2Backend:
             if num_blocks is None
             else int(num_blocks)
         )
-        kwargs: dict[str, Any] = {
-            "num_blocks": int(eff_blocks),
-            "start_block": int(start_block),
-            "as_jax": bool(as_jax),
-        }
-        if prefix is not None:
-            kwargs["prefix"] = prefix
-        return _metal_trunk.pack_extra_msa_weights(model_parameters, **kwargs)
+        meta_key = (
+            "extra",
+            int(eff_blocks),
+            int(start_block),
+            str(eff_prefix),
+            bool(as_jax),
+            str(self.device_id()),
+        )
+
+        def _build() -> Any:
+            kwargs: dict[str, Any] = {
+                "num_blocks": int(eff_blocks),
+                "start_block": int(start_block),
+                "as_jax": bool(as_jax),
+            }
+            if prefix is not None:
+                kwargs["prefix"] = prefix
+            return _metal_trunk.pack_extra_msa_weights(model_parameters, **kwargs)
+
+        return _WEIGHT_SLAB_CACHE.get_or_build(model_parameters, meta_key=meta_key, builder=_build)
 
     def pack_tmpl_slab(
         self,
@@ -989,6 +1543,8 @@ class MetalAf2Backend:
     ) -> Any | None:
         if model_family != "multimer":
             return None
+        if not isinstance(model_parameters, Mapping) or _tree_has_tracer(model_parameters, ad_only=False):
+            return None
         from . import _metal_template_stack, _metal_trunk
 
         eff_blocks = (
@@ -1000,12 +1556,24 @@ class MetalAf2Backend:
             if num_blocks is None
             else int(num_blocks)
         )
-        return _metal_template_stack.pack_template_stack_weights(
-            model_parameters,
-            num_blocks=int(eff_blocks),
-            include_output_ln=bool(include_output_ln),
-            as_jax=bool(as_jax),
+        meta_key = (
+            "tmpl",
+            int(eff_blocks),
+            str(model_family),
+            bool(include_output_ln),
+            bool(as_jax),
+            str(self.device_id()),
         )
+
+        def _build() -> Any:
+            return _metal_template_stack.pack_template_stack_weights(
+                model_parameters,
+                num_blocks=int(eff_blocks),
+                include_output_ln=bool(include_output_ln),
+                as_jax=bool(as_jax),
+            )
+
+        return _WEIGHT_SLAB_CACHE.get_or_build(model_parameters, meta_key=meta_key, builder=_build)
 
     def pack_sm_slab(
         self,
@@ -1034,6 +1602,10 @@ class MetalAf2Backend:
         require_grad: bool = False,
         dtype: Any = None,
         c_dim: int | None = None,
+        c_m: int | None = None,
+        c_z: int | None = None,
+        weights_traced: bool = False,
+        params_frozen: bool = True,
         **kwargs: Any,
     ) -> bool:
         """Evaluate fail-open eligibility for one of the 4 low-level Metal stages."""
@@ -1051,7 +1623,9 @@ class MetalAf2Backend:
         st = stage.strip().lower()
         dtype_str = str(dtype).lower() if dtype is not None else ""
         if st in ("evo_trunk", "evoformer", "extra_msa"):
-            if policy.resolve_metal_precision() == "fp32":
+            if _is_coarse_disabled():
+                return False
+            if weights_traced or not params_frozen:
                 return False
             if dtype_str and "bfloat16" not in dtype_str and "bf16" not in dtype_str:
                 return False
@@ -1060,6 +1634,13 @@ class MetalAf2Backend:
             if st == "extra_msa" and not pair_only:
                 return False
             is_pair_only = bool(pair_only) or st == "extra_msa"
+            max_blocks = _MAX_EXTRA_BLOCKS if is_pair_only else _MAX_EVO_BLOCKS
+            if num_blocks is not None and not (1 <= int(num_blocks) <= max_blocks):
+                return False
+            if not is_pair_only and c_m is not None and int(c_m) != _metal_trunk.C_M:
+                return False
+            if c_z is not None and int(c_z) != _metal_trunk.C_Z:
+                return False
             # Legacy T0 (0x4000) ONLY supports opm_first=True, non-pair-only, static bool dropout.
             needs_ext_abi = (
                 bool(require_grad)
@@ -1071,13 +1652,15 @@ class MetalAf2Backend:
                 return _metal_trunk.trunk_grad_enabled(caps=caps)
             return _metal_trunk.trunk_t0_enabled(caps=caps) or _metal_trunk.trunk_grad_enabled(caps=caps)
         if st in ("template_stack", "template"):
-            if model_family != "multimer":
+            if _is_coarse_disabled():
                 return False
-            if policy.resolve_metal_precision() == "fp32":
+            if weights_traced or not params_frozen:
+                return False
+            if model_family != "multimer":
                 return False
             if dtype_str and "bfloat16" not in dtype_str and "bf16" not in dtype_str:
                 return False
-            if num_blocks is not None and int(num_blocks) != 2:
+            if num_blocks is not None and int(num_blocks) != _MAX_TMPL_BLOCKS:
                 return False
             if c_dim is not None and int(c_dim) != 64:
                 return False
@@ -1112,8 +1695,14 @@ class MetalAf2Backend:
         dropout_rate_pair: float = 0.25,
         eps: float = 1e-5,
         consume_once: bool = True,
+        weights_proven_frozen: bool = False,
     ) -> tuple[Any, Any] | None:
         """Execute native Metal Evoformer trunk (M3-0 T0 or M3-5 grad), or return None."""
+        slab_pair = (bf16_weight_slab, f32_weight_slab)
+        # Reject only direct AD tracers here; non-AD DynamicJaxprTracer slabs are guarded
+        # by _guard_frozen_weight_slab inside metal_evo_trunk_grad so staged
+        # jax.grad(jax.jit(f))(weights) still raises without breaking jit(value_and_grad).
+        weights_traced = _tree_has_tracer(slab_pair, ad_only=True)
         if not self.is_eligible(
             "evo_trunk",
             caps=caps,
@@ -1123,6 +1712,7 @@ class MetalAf2Backend:
             use_dropout=use_dropout,
             require_grad=require_grad,
             dtype=getattr(msa_act, "dtype", None),
+            weights_traced=weights_traced,
         ):
             return None
         from . import _metal_trunk
@@ -1148,6 +1738,7 @@ class MetalAf2Backend:
                 dropout_rate_msa=dropout_rate_msa,
                 dropout_rate_pair=dropout_rate_pair,
                 eps=eps,
+                weights_proven_frozen=bool(weights_proven_frozen),
             )
         from . import _accel_metal
 
@@ -1210,8 +1801,11 @@ class MetalAf2Backend:
         dropout_rate_pair: float = 0.25,
         eps: float = 1e-5,
         consume_once: bool = True,
+        weights_proven_frozen: bool = False,
     ) -> tuple[Any, Any] | None:
         """Execute native Metal ExtraMSA pair-only stack, or return None if ineligible."""
+        slab_pair = (bf16_weight_slab, f32_weight_slab)
+        weights_traced = _tree_has_tracer(slab_pair, ad_only=True)
         if not self.is_eligible(
             "extra_msa",
             caps=caps,
@@ -1221,6 +1815,7 @@ class MetalAf2Backend:
             use_dropout=use_dropout,
             require_grad=require_grad,
             dtype=getattr(pair_act, "dtype", None),
+            weights_traced=weights_traced,
         ):
             return None
         from . import _metal_trunk
@@ -1247,6 +1842,7 @@ class MetalAf2Backend:
             dropout_rate_pair=dropout_rate_pair,
             eps=eps,
             consume_once=consume_once,
+            weights_proven_frozen=bool(weights_proven_frozen),
         )
 
     def template_stack(
@@ -1265,8 +1861,11 @@ class MetalAf2Backend:
         consume_once: bool = True,
         model_family: str = "multimer",
         caps: int | None = None,
+        weights_proven_frozen: bool = False,
     ) -> Any | None:
         """Execute fused M7-3b C_z=64 Multimer TemplatePairStack, or return None."""
+        slab_pair = (bf16_slab, f32_slab)
+        weights_traced = _tree_has_tracer(slab_pair, ad_only=True)
         c_dim = int(pair_act.shape[-1]) if hasattr(pair_act, "shape") and pair_act.shape else None
         if not self.is_eligible(
             "template_stack",
@@ -1275,6 +1874,7 @@ class MetalAf2Backend:
             model_family=model_family,
             dtype=getattr(pair_act, "dtype", None),
             c_dim=c_dim,
+            weights_traced=weights_traced,
         ):
             return None
         from . import _metal_template_stack
@@ -1291,7 +1891,381 @@ class MetalAf2Backend:
             eps=eps,
             apply_output_ln=bool(apply_output_ln),
             consume_once=bool(consume_once),
+            weights_proven_frozen=bool(weights_proven_frozen),
         )
+
+    # ------------------------------------------------------------------
+    # _af2_common.py coarse trunk/extra/template/SM adapters
+    # ------------------------------------------------------------------
+
+    def try_run_native_evoformer_stack(
+        self,
+        msa_in: Any,
+        pair_in: Any,
+        seq_mask: Any,
+        msa_mask: Any,
+        *,
+        evoformer_config: Any,
+        global_config: Any,
+        num_blocks: int,
+        safe_subkey: Any,
+        use_dropout: Any,
+        skip_all_dropout: bool,
+        prepacked_slab: Any = None,
+        prepacked_keep_msa: Any = None,
+        prepacked_keep_pair: Any = None,
+        prepacked_msa_kr: Any = None,
+        prepacked_pair_kr: Any = None,
+        model_family: str | None = None,
+        allow_deep_msa_t0: bool = False,
+        caps: int | None = None,
+        weights_proven_frozen: bool = False,
+    ) -> tuple[Any, Any] | None:
+        """Eligibility-guarded ``_af2_common`` adapter for Metal Evoformer trunk (T0 / VJP)."""
+        del prepacked_keep_msa, prepacked_keep_pair, prepacked_msa_kr, prepacked_pair_kr, allow_deep_msa_t0
+        if _is_coarse_disabled():
+            return None
+        if _cfg_bool(global_config, "use_cueq", False):
+            return None
+        force_bf16 = policy.get_metal_env("AFM_FORCE_BF16", default="0") == "1"
+        if not (_cfg_bool(global_config, "bfloat16", False) or force_bf16):
+            return None
+        if not _is_frozen_weight_slab(prepacked_slab, allow_non_ad_tracer=True):
+            return None
+        bf16_slab, f32_slab = prepacked_slab
+        from . import _metal_trunk
+
+        cfg_ok, _reason, opm_first = _check_metal_evo_config(
+            evoformer_config, num_blocks=num_blocks, pair_only=False, model_family=model_family
+        )
+        if not cfg_ok:
+            return None
+        shape_ok, _sreason = _metal_trunk.validate_evo_trunk_shapes(
+            msa_in,
+            pair_in,
+            pair_only=False,
+            num_blocks=num_blocks,
+            bf16_slab=bf16_slab,
+            f32_slab=f32_slab,
+            max_s=_MAX_NATIVE_S,
+            max_blocks=_MAX_EVO_BLOCKS,
+        )
+        if not shape_ok:
+            return None
+        if seq_mask is None or msa_mask is None:
+            return None
+
+        eff_caps = self._probe_caps_v1() if caps is None else int(caps)
+        use_drop_arg = False if skip_all_dropout else use_dropout
+        has_grad = _metal_trunk.trunk_grad_enabled(caps=eff_caps)
+        has_t0 = _metal_trunk.trunk_t0_enabled(caps=eff_caps)
+        if not has_grad:
+            # Legacy T0 (0x4000) cannot handle AD on inputs, opm_first=False, or dynamic dropout.
+            if not has_t0 or not opm_first or not _is_static_bool(use_drop_arg):
+                return None
+            if _tree_has_tracer((msa_in, pair_in), ad_only=True):
+                return None
+
+        if not skip_all_dropout and safe_subkey is None:
+            return None
+        if not self.is_eligible(
+            "evo_trunk",
+            caps=eff_caps,
+            num_blocks=num_blocks,
+            pair_only=False,
+            opm_first=opm_first,
+            use_dropout=use_drop_arg,
+            require_grad=has_grad,
+            dtype=getattr(msa_in, "dtype", None),
+            c_m=int(msa_in.shape[-1]),
+            c_z=int(pair_in.shape[-1]),
+        ):
+            return None
+
+        import jax.numpy as jnp  # noqa: PLC0415
+
+        sm = jnp.asarray(seq_mask)
+        if sm.dtype == jnp.bool_ or sm.dtype == jnp.uint8:
+            sm = sm.astype(jnp.float32)
+        pair_mask = sm[:, None] * sm[None, :]
+        raw_root = None
+        if not skip_all_dropout:
+            raw_root = safe_subkey.get() if callable(getattr(safe_subkey, "get", None)) else safe_subkey
+            if raw_root is None:
+                return None
+        rng_keys, _carry = _metal_trunk.pack_evoformer_rng_keys(
+            raw_root, num_blocks=int(num_blocks), use_dropout=use_drop_arg
+        )
+        return self.evo_trunk(
+            msa_in,
+            pair_in,
+            msa_mask,
+            pair_mask,
+            bf16_slab,
+            f32_slab,
+            rng_keys,
+            use_drop_arg,
+            num_blocks=int(num_blocks),
+            opm_first=opm_first,
+            require_grad=has_grad,
+            caps=eff_caps,
+            pair_only=False,
+            dropout_rate_msa=_RATE_MSA_ROW,
+            dropout_rate_pair=_RATE_PAIR,
+            weights_proven_frozen=bool(weights_proven_frozen),
+        )
+
+    def try_run_native_extra_msa_stack(
+        self,
+        pair_in: Any,
+        seq_mask: Any,
+        extra_msa_mask: Any,
+        *,
+        evoformer_config: Any,
+        global_config: Any,
+        num_blocks: int,
+        safe_subkey: Any,
+        use_dropout: Any,
+        skip_all_dropout: bool,
+        prepacked_slab: Any = None,
+        extra_mask_proven_empty: bool = False,
+        prepacked_keep_extra_pair: Any = None,
+        prepacked_pair_kr: Any = None,
+        model_family: str | None = None,
+        caps: int | None = None,
+        weights_proven_frozen: bool = False,
+    ) -> tuple[Any, Any] | None:
+        """Eligibility-guarded ``_af2_common`` adapter for Metal ExtraMSA pair-only stack."""
+        del prepacked_keep_extra_pair, prepacked_pair_kr
+        if _is_coarse_disabled():
+            return None
+        if _cfg_bool(global_config, "use_cueq", False):
+            return None
+        force_bf16 = policy.get_metal_env("AFM_FORCE_BF16", default="0") == "1"
+        if not (_cfg_bool(global_config, "bfloat16", False) or force_bf16):
+            return None
+        if not _is_frozen_weight_slab(prepacked_slab, allow_non_ad_tracer=True):
+            return None
+        bf16_slab, f32_slab = prepacked_slab
+        from . import _metal_trunk
+
+        if not _metal_trunk.is_extra_mask_proven_empty(extra_msa_mask, proven_empty=bool(extra_mask_proven_empty)):
+            return None
+        cfg_ok, _reason, opm_first = _check_metal_evo_config(
+            evoformer_config, num_blocks=num_blocks, pair_only=True, model_family=model_family
+        )
+        if not cfg_ok:
+            return None
+        shape_ok, _sreason = _metal_trunk.validate_evo_trunk_shapes(
+            None,
+            pair_in,
+            pair_only=True,
+            num_blocks=num_blocks,
+            bf16_slab=bf16_slab,
+            f32_slab=f32_slab,
+            max_blocks=_MAX_EXTRA_BLOCKS,
+        )
+        if not shape_ok or seq_mask is None:
+            return None
+
+        eff_caps = self._probe_caps_v1() if caps is None else int(caps)
+        if not _metal_trunk.trunk_grad_enabled(caps=eff_caps):
+            return None
+        use_drop_arg = False if skip_all_dropout else use_dropout
+        if not skip_all_dropout and safe_subkey is None:
+            return None
+        if not self.is_eligible(
+            "extra_msa",
+            caps=eff_caps,
+            num_blocks=num_blocks,
+            pair_only=True,
+            opm_first=opm_first,
+            use_dropout=use_drop_arg,
+            require_grad=True,
+            dtype=getattr(pair_in, "dtype", None),
+            c_z=int(pair_in.shape[-1]),
+        ):
+            return None
+
+        import jax.numpy as jnp  # noqa: PLC0415
+
+        l_dim = int(pair_in.shape[0])
+        sm = jnp.asarray(seq_mask)
+        if sm.dtype == jnp.bool_ or sm.dtype == jnp.uint8:
+            sm = sm.astype(jnp.float32)
+        pair_mask = sm[:, None] * sm[None, :]
+        msa_dummy = jnp.zeros((1, l_dim, _metal_trunk.C_M), dtype=pair_in.dtype)
+        msa_mask_dummy = jnp.zeros((1, l_dim), dtype=pair_mask.dtype)
+        raw_root = None
+        if not skip_all_dropout:
+            raw_root = safe_subkey.get() if callable(getattr(safe_subkey, "get", None)) else safe_subkey
+            if raw_root is None:
+                return None
+        rng_keys, carry_u32 = _metal_trunk.pack_evoformer_rng_keys(
+            raw_root, num_blocks=int(num_blocks), use_dropout=use_drop_arg
+        )
+        res = self.extra_msa(
+            msa_dummy,
+            pair_in,
+            msa_mask_dummy,
+            pair_mask,
+            bf16_slab,
+            f32_slab,
+            rng_keys,
+            use_drop_arg,
+            num_blocks=int(num_blocks),
+            opm_first=opm_first,
+            require_grad=True,
+            pair_only=True,
+            proven_empty=True,
+            caps=eff_caps,
+            dropout_rate_msa=_RATE_MSA_ROW,
+            dropout_rate_pair=_RATE_PAIR,
+            weights_proven_frozen=bool(weights_proven_frozen),
+        )
+        if res is None:
+            return None
+        _m_out, z_out = res
+        carry_out = None
+        if not skip_all_dropout and safe_subkey is not None:
+            from ariax_formers.jax import prng_compat  # noqa: PLC0415
+
+            carry_out = prng_compat.wrap_like_safekey(safe_subkey, carry_u32)
+        return z_out, carry_out
+
+    def try_run_native_template_stack(
+        self,
+        acts_in: Any,
+        seq_mask: Any,
+        padding_mask_2d: Any,
+        *,
+        template_config: Any,
+        global_config: Any,
+        safe_key: Any,
+        use_dropout: Any,
+        skip_all_dropout: bool,
+        prepacked_slab: Any = None,
+        prepacked_keep_tmpl: Any = None,
+        prepacked_pair_kr: Any = None,
+        ta_first: bool | None = None,
+        has_tail: bool | None = None,
+        caps: int | None = None,
+        weights_proven_frozen: bool = False,
+    ) -> Any | None:
+        """Eligibility-guarded ``_af2_common`` adapter for M7-3b Multimer TemplatePairStack."""
+        del seq_mask, prepacked_keep_tmpl, prepacked_pair_kr
+        # M7-3b TemplatePairStack is Multimer-only (ta_first=False, has_tail=True).
+        if ta_first is True or has_tail is False:
+            return None
+        if _is_coarse_disabled():
+            return None
+        if _cfg_bool(global_config, "use_cueq", False):
+            return None
+        force_bf16 = policy.get_metal_env("AFM_FORCE_BF16", default="0") == "1"
+        if not (_cfg_bool(global_config, "bfloat16", False) or force_bf16):
+            return None
+        if not _is_frozen_weight_slab(prepacked_slab, allow_non_ad_tracer=True):
+            return None
+        bf16_slab, f32_slab = prepacked_slab
+        from . import _metal_template_stack
+
+        eff_caps = self._probe_caps_v1() if caps is None else int(caps)
+        if not self.is_aux_enabled(caps=eff_caps):
+            return None
+        tps_cfg = _cfg_get(template_config, "template_pair_stack", None) or template_config
+        num_blocks = int(_cfg_get(tps_cfg, "num_block", 0))
+        shape_ok, _sreason = _metal_template_stack.validate_template_stack_shapes(
+            acts_in,
+            padding_mask_2d,
+            num_blocks=num_blocks,
+            bf16_slab=bf16_slab,
+            f32_slab=f32_slab,
+            apply_output_ln=True,
+        )
+        if not shape_ok or padding_mask_2d is None:
+            return None
+        if int(getattr(acts_in, "ndim", len(acts_in.shape))) != 4:
+            return None
+        act0 = acts_in[0] if hasattr(acts_in, "__getitem__") else acts_in
+        try:
+            cfg_ok, dr = _metal_template_stack.can_use_native_template_stack(
+                tps_cfg, global_config, act0, caps=eff_caps
+            )
+        except Exception:
+            return None
+        if not cfg_ok:
+            return None
+        if not skip_all_dropout and safe_key is None:
+            return None
+        use_drop_arg = False if skip_all_dropout else use_dropout
+
+        import jax  # noqa: PLC0415
+        import jax.numpy as jnp  # noqa: PLC0415
+
+        nt = int(acts_in.shape[0])
+        if skip_all_dropout:
+            rng_zeros = jnp.zeros((num_blocks, _metal_template_stack.RNG_SPLIT_COUNT, 2), dtype=jnp.uint32)
+            return jax.vmap(
+                lambda act_i: self.template_stack(
+                    act_i,
+                    padding_mask_2d,
+                    bf16_slab,
+                    f32_slab,
+                    rng_zeros,
+                    False,
+                    num_blocks=num_blocks,
+                    dropout_rate=dr,
+                    apply_output_ln=True,
+                    model_family="multimer",
+                    caps=eff_caps,
+                    weights_proven_frozen=bool(weights_proven_frozen),
+                )
+            )(acts_in)
+
+        raw_root = safe_key.get() if callable(getattr(safe_key, "get", None)) else safe_key
+        if raw_root is None:
+            return None
+        # Match jax/prng_pack.py:286-306 (TemplateEmbedding + SingleTemplateEmbedding multimer split):
+        # outer 2-way split -> nt-way split across templates -> per-template 2-way split -> block table.
+        _, unsafe_root = jax.random.split(raw_root, 2)
+        per_tmpl_keys = jax.random.split(unsafe_root, nt)
+
+        def _single_tmpl_rng(t_key: Any) -> Any:
+            _, stack_root = jax.random.split(t_key, 2)
+            tbl, _ = _metal_template_stack.pack_template_rng_keys(
+                stack_root, num_blocks=num_blocks, use_dropout=use_drop_arg
+            )
+            return tbl
+
+        rng_table = jax.vmap(_single_tmpl_rng)(per_tmpl_keys)
+        return jax.vmap(
+            lambda act_i, rk_i: self.template_stack(
+                act_i,
+                padding_mask_2d,
+                bf16_slab,
+                f32_slab,
+                rk_i,
+                use_drop_arg,
+                num_blocks=num_blocks,
+                dropout_rate=dr,
+                apply_output_ln=True,
+                model_family="multimer",
+                caps=eff_caps,
+                weights_proven_frozen=bool(weights_proven_frozen),
+            )
+        )(acts_in, rng_table)
+
+    def try_run_native_structure_module(
+        self,
+        *args: Any,
+        caps: int | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Full fused StructureModule loop (bit 0x20000000) is an unavailable stub on fbc8/fbc9."""
+        del args, kwargs
+        if not self.is_sm_enabled(caps=caps):
+            return None
+        return None
 
     def structure_module(
         self,
@@ -1324,26 +2298,53 @@ class MetalAf2Backend:
             and pair_ln_scale is not None
             and pair_ln_offset is not None
         )
-        if want_fused_ln and _metal_ipa.flash_ipa_fused_ln_enabled(caps=caps):
-            return _metal_ipa.metal_flash_ipa_fused_ln(
-                q_scalar,
-                k_scalar,
-                v_scalar,
-                q_point,
-                k_point,
-                v_point,
-                pair_act,
-                pair_ln_mean,
-                pair_ln_rstd,
-                pair_ln_scale,
-                pair_ln_offset,
-                pair_bias,
-                mask_2d,
-                point_weights,
-                w_c=w_c,
-                w_l=w_l,
+        has_any_ln = (
+            pair_ln_mean is not None
+            or pair_ln_rstd is not None
+            or pair_ln_scale is not None
+            or pair_ln_offset is not None
+        )
+        if has_any_ln and not want_fused_ln and not allow_reference_fallback:
+            return None
+        if want_fused_ln:
+            if _metal_ipa.flash_ipa_fused_ln_enabled(caps=caps):
+                ok, _reason = _metal_ipa.validate_preprojected_flash_ipa_inputs(
+                    q_scalar, k_scalar, v_scalar, q_point, k_point, v_point,
+                    pair_act, pair_bias, mask_2d, point_weights,
+                    w_c=w_c, w_l=w_l, fused_ln=True,
+                    pair_ln_mean=pair_ln_mean, pair_ln_rstd=pair_ln_rstd,
+                    pair_ln_scale=pair_ln_scale, pair_ln_offset=pair_ln_offset,
+                )
+                if not ok:
+                    return None
+                return _metal_ipa.metal_flash_ipa_fused_ln(
+                    q_scalar,
+                    k_scalar,
+                    v_scalar,
+                    q_point,
+                    k_point,
+                    v_point,
+                    pair_act,
+                    pair_ln_mean,
+                    pair_ln_rstd,
+                    pair_ln_scale,
+                    pair_ln_offset,
+                    pair_bias,
+                    mask_2d,
+                    point_weights,
+                    w_c=w_c,
+                    w_l=w_l,
+                )
+            if not allow_reference_fallback:
+                return None
+        elif not has_any_ln and _metal_ipa.flash_ipa_enabled(caps=caps):
+            ok, _reason = _metal_ipa.validate_preprojected_flash_ipa_inputs(
+                q_scalar, k_scalar, v_scalar, q_point, k_point, v_point,
+                pair_act, pair_bias, mask_2d, point_weights,
+                w_c=w_c, w_l=w_l, fused_ln=False,
             )
-        if _metal_ipa.flash_ipa_enabled(caps=caps):
+            if not ok:
+                return None
             return _metal_ipa.metal_flash_ipa(
                 q_scalar,
                 k_scalar,
@@ -1413,17 +2414,14 @@ class MetalAf2Backend:
         }
 
     def get_af3_ops(self) -> dict[str, Callable[..., Any]]:
-        """Return AF3-JAX class-level Metal adapters once implemented (currently ``{}``).
+        """Return AF3-JAX class-level Metal external FFI adapters, or ``{}`` when unsupported.
 
-        Metal does not yet execute AlphaFold 3 classes (``PairformerStack``,
-        ``PairformerIteration``, ``MsaModule``, ``DiffusionTransformer``) natively.
-        Returning an empty dict keeps ``ariax-formers doctor`` truthful (graceful
-        fail-open fallback). Future implementations should return a mapping of
-        class names (and optional ``"dispatch"`` key) to callables matching
-        ``fn(cname, inst, *args, **kwargs) -> Any | None`` and set
-        ``supports_af3_ops = True``.
+        Lazily checks ``metaljax_register_external_ffi`` via Mach-O inspection
+        without importing ``jax`` or ``torch`` or initializing Metal.
         """
-        return {}
+        from . import _metal_af3
+
+        return _metal_af3.get_metal_af3_ops()
 
 
 def get_metal_af2_backend() -> MetalAf2Backend:

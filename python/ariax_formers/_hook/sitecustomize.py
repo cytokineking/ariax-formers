@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Zero-patch ``sitecustomize.py`` & ``.pth`` lazy import hook for ``ariax-formers``.
 
 Design invariants:
@@ -32,21 +32,21 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 # for default Layer-2 neural-network module plugins ONLY.
 # Keeping this table static guarantees zero plugin/numpy/jax/torch imports in .pth startup.
 _STATIC_TRIGGER_NAMES: dict[str, tuple[str, ...]] = {
-    "ImmuneBuilder.util": ("ipa_models",),
+    "ImmuneBuilder.models": ("ipa_models",),
     "LigandMPNN.model_utils": ("mpnn",),
+    "alphafold.model.model": ("alphafold2",),
     "alphafold.model.modules": ("colabfold", "alphafold2"),
     "alphafold.model.modules_multimer": ("colabfold", "alphafold2"),
     "alphafold3.model.network.diffusion_transformer": ("alphafold3",),
     "alphafold3.model.network.evoformer": ("alphafold3",),
     "alphafold3.model.network.modules": ("alphafold3",),
-    "antifold.models.attention": ("sparse_models",),
+    "bindcraft.af.alphafold.model.model": ("bindcraft2",),
+    "bindcraft.af.alphafold.model.modules": ("bindcraft2",),
     "bindcraft.af.alphafold.model.modules_multimer": ("bindcraft2",),
-    "bioemu.denoiser": ("ipa_models",),
-    "bioemu2.model.bioemu2": ("bioemu2",),
-    "bioemu2.model.denoiser": ("bioemu2",),
-    "bioemu2.model.dual_stream": ("bioemu2",),
-    "bioemu2.model.msa": ("bioemu2",),
-    "bioemu2.model.pairmixer": ("bioemu2",),
+    "bioemu.structure_module": ("ipa_models",),
+    "bioemu2.biomoa.modules.diffusion": ("bioemu2",),
+    "bioemu2.biomoa.modules.pairmixer": ("bioemu2",),
+    "bioemu2.biomoa.modules.transformer": ("bioemu2",),
     "boltz.model.layers.pairformer": ("boltz2",),
     "boltz.model.loss.diffusionv2": ("boltz2",),
     "boltz.model.modules.affinity": ("boltz2",),
@@ -64,13 +64,17 @@ _STATIC_TRIGGER_NAMES: dict[str, tuple[str, ...]] = {
     "boltzgen.model.loss.diffusion": ("boltzgen",),
     "boltzgen.model.modules.encoders": ("boltzgen",),
     "boltzgen.model.modules.transformers": ("boltzgen",),
-    "chai_lab.model.chai1": ("chai1_eager",),
-    "chai_lab.models.diffusion": ("chai1_eager",),
-    "chai_lab.models.esm": ("chai1_eager",),
-    "chai_lab.models.trunk": ("chai1_eager",),
+    "boltzgen.model.modules.trunk": ("boltzgen",),
+    "chai_lab.chai1": ("chai1_eager",),
+    "colabdesign.af.alphafold.model.model": ("colabdesign",),
     "colabdesign.af.alphafold.model.modules": ("colabdesign",),
     "colabdesign.af.alphafold.model.modules_multimer": ("colabdesign",),
+    "colabdesign.af.model": ("colabdesign",),
     "colabfold.alphafold.models": ("colabfold",),
+    "custom_design.colabdesign.af.model": ("colabdesign",),
+    "disco.model.modules.diffusion": ("protenix",),
+    "disco.model.modules.pairformer": ("protenix",),
+    "disco.model.modules.transformer": ("protenix",),
     "esm.layers.transformer_stack": ("esmc",),
     "esm.model.esm2": ("esmc",),
     "esm.models.esm3": ("esmc",),
@@ -78,60 +82,57 @@ _STATIC_TRIGGER_NAMES: dict[str, tuple[str, ...]] = {
     "esm.models.esmfold2": ("esmfold2",),
     "esm.models.esmfold2.layers": ("esmfold2",),
     "esmfold2.model.trunk": ("esmfold2",),
-    "frame2seq.models.ipa": ("ipa_models",),
+    "frame2seq.openfold.model.structure_module": ("ipa_models",),
     "genie.model.modules.invariant_point_attention": ("ipa_models",),
-    "igfold.model.components.invariant_point_attention": ("ipa_models",),
-    "mol1.model.pairformer": ("mol1",),
-    "mol1.model.trunk": ("mol1",),
-    "molence.model.mol1": ("mol1",),
-    "openfold.model.structure_module": ("ipa_models",),
-    "openfold3.core.model.heads.diffusion_transformer": ("openfold3",),
-    "openfold3.core.model.latent.msa": ("openfold3",),
-    "openfold3.core.model.latent.msa_module": ("openfold3",),
-    "openfold3.core.model.latent.pairformer": ("openfold3",),
-    "openfold3.core.model.layers.diffusion_transformer": ("openfold3",),
-    "openfold3.core.model.layers.msa": ("openfold3",),
-    "openfold3.core.model.layers.pairformer": ("openfold3",),
-    "openfold3.core.model.structure.diffusion_transformer": ("openfold3",),
+    "genie3.generation.model.module.invariant_point_attention": ("ipa_models",),
+    "igfold.model.components.IPABlock": ("ipa_models",),
+    "mber.models.alphafold.model.model": ("alphafold2",),
+    "mber.models.alphafold.model.modules": ("alphafold2",),
+    "mber.models.alphafold.model.modules_multimer": ("alphafold2",),
+    "mol.model.modules.pairformer": ("mol1",),
+    "mol.model.mol": ("mol1",),
+    "opendde.metrics.rmsd": ("opendde",),
     "opendde.model.modules.diffusion": ("opendde",),
     "opendde.model.modules.pairformer": ("opendde",),
     "opendde.model.modules.transformer": ("opendde",),
     "opendde.model.opendde": ("opendde",),
     "opendde.model.utils": ("opendde",),
+    "openfold.model.structure_module": ("ipa_models",),
+    "openfold3.core.model.latent.msa_module": ("openfold3",),
+    "openfold3.core.model.latent.pairformer": ("openfold3",),
+    "openfold3.core.model.layers.diffusion_transformer": ("openfold3",),
+    "openfold3.core.model.layers.msa": ("openfold3",),
     "promera.model.transformers": ("promera2",),
-    "promera.models.attention": ("sparse_models",),
-    "promera2.model.atom_attention": ("promera2",),
-    "promera2.model.pairformer": ("promera2",),
-    "promera2.model.promera2": ("promera2",),
+    "promera.model.trunk": ("promera2",),
+    "promera2.model.model": ("promera2",),
     "promera2.model.transformers": ("promera2",),
-    "proteina.models.attention": ("sparse_models",),
-    "proteina.models.proteina": ("rfd4_proteina",),
-    "proteina.models.transformer": ("rfd4_proteina",),
-    "proteina_complexa.models.transformer": ("rfd4_proteina",),
+    "promera2.model.trunk": ("promera2",),
+    "protein_mpnn.protein_mpnn_utils": ("mpnn",),
     "protein_mpnn_utils": ("mpnn",),
+    "proteinfoundation.nn.local_latents_transformer": ("rfd4_proteina",),
+    "proteinfoundation.nn.local_latents_transformer_v2": ("rfd4_proteina",),
+    "proteinfoundation.nn.protein_transformer": ("rfd4_proteina",),
+    "protenix.metrics.rmsd": ("protenix",),
     "protenix.model.modules.diffusion": ("protenix",),
-    "protenix.model.modules.msa": ("protenix",),
     "protenix.model.modules.pairformer": ("protenix",),
     "protenix.model.modules.transformer": ("protenix",),
     "protenix.model.utils": ("protenix",),
+    "protpardelle.integrations.protein_mpnn": ("mpnn",),
+    "pxdbench.tools.protmpnn.protein_mpnn_utils": ("mpnn",),
     "rf3.model.RF3": ("rf3_rfd3",),
+    "rf3.model.RF3_structure": ("rf3_rfd3",),
     "rf3.model.layers.af3_diffusion_transformer": ("rf3_rfd3",),
-    "rf3.model.layers.diffusion_module": ("rf3_rfd3",),
     "rf3.model.layers.pairformer_layers": ("rf3_rfd3",),
-    "rf3.model.rf3": ("rf3_rfd3",),
-    "rf3.models.attention": ("sparse_models",),
+    "rfantibody.proteinmpnn.model.protein_mpnn_utils": ("mpnn",),
     "rfd3.model.RFD3": ("rf3_rfd3",),
-    "rfd3.model.layers.af3_diffusion_transformer": ("rf3_rfd3",),
-    "rfd3.model.layers.diffusion_module": ("rf3_rfd3",),
+    "rfd3.model.RFD3_diffusion_module": ("rf3_rfd3",),
+    "rfd3.model.layers.blocks": ("rf3_rfd3",),
     "rfd3.model.layers.pairformer_layers": ("rf3_rfd3",),
-    "rfd3.model.rfd3": ("rf3_rfd3",),
-    "rfd3.models.attention": ("sparse_models",),
-    "rfd3na.model.rfd3na": ("rf3_rfd3",),
-    "rfd4.model.dit": ("rfd4_proteina",),
-    "rfd4.model.trunk": ("rfd4_proteina",),
+    "rfd3na.model.RFD3": ("rf3_rfd3",),
+    "rfd3na.model.RFD3_diffusion_module": ("rf3_rfd3",),
+    "rfd3na.model.layers.blocks": ("rf3_rfd3",),
+    "rfd3na.model.layers.pairformer_layers": ("rf3_rfd3",),
     "rfproteina.nn.local_latents_transformer": ("rfd4_proteina",),
-    "rfdiffusion.Attention_module": ("ipa_models",),
-    "rfdiffusion.SE3_network": ("ipa_models",),
     "transformers.models.esm.modeling_esm": ("esmc",),
     "transformers.models.esm.modeling_esmfold": ("hf_esmfold", "esmfold2"),
     "transformers.models.esmc.modeling_esmc": ("esmc",),
@@ -144,19 +145,42 @@ _KNOWN_BUILTINS = frozenset(
     name for names in _STATIC_TRIGGER_NAMES.values() for name in names
 )
 
+_EXPLICIT_API_HOST_PACKAGES: dict[str, tuple[str, ...]] = {
+    "colabdesign": ("functions",),
+    "custom_design": ("functions",),
+}
+
 
 def _is_env_truthy(var: str) -> bool:
     return os.environ.get(var, "").strip().lower() in _TRUTHY
 
 
 def _package_uses_explicit_api(fullname: str) -> bool:
-    """Return True if *fullname*'s loaded root package declares ``__ariax_formers_explicit_api__``."""
+    """Return True if *fullname* or a loaded host package declares explicit Tier-1 ownership."""
     root_name = fullname.split(".", 1)[0]
     root = sys.modules.get(root_name)
     if root is not None and bool(getattr(root, "__ariax_formers_explicit_api__", False)):
         return True
     mod = sys.modules.get(fullname)
-    return mod is not None and bool(getattr(mod, "__ariax_formers_explicit_api__", False))
+    if mod is not None and bool(getattr(mod, "__ariax_formers_explicit_api__", False)):
+        return True
+    for host_name in _EXPLICIT_API_HOST_PACKAGES.get(root_name, ()):
+        host = sys.modules.get(host_name)
+        if host is not None and bool(getattr(host, "__ariax_formers_explicit_api__", False)):
+            return True
+    for loaded in tuple(sys.modules.values()):
+        if loaded is None:
+            continue
+        targets = getattr(loaded, "__ariax_formers_explicit_api_targets__", None)
+        if not targets:
+            continue
+        if isinstance(targets, str):
+            if targets in (root_name, fullname, "*"):
+                return True
+        elif isinstance(targets, (tuple, list, set, frozenset)):
+            if root_name in targets or fullname in targets or "*" in targets:
+                return True
+    return False
 
 
 def _metaljax_spec_present() -> bool:
@@ -193,32 +217,67 @@ def _maybe_configure_metal_before_jax(*, strict: bool = False, allow_auto: bool 
             raise
 
 
-def _check_precision_for_backend(
+# Exact/FP32 aliases accepted by metal/_metal_dispatch_policy.py and tpu/_env.py.
+_BACKEND_PRECISION_ALIASES = frozenset({"bf16", "bfloat16", "fp32", "float32", "f32", "strict"})
+
+
+def _normalize_precision_for_hook(afm_backends: Any, raw_precision: str) -> str:
+    """Validate ``AFM_PRECISION`` while preserving backend-recognized exact/fp32 aliases."""
+    norm = str(raw_precision or "").strip().lower()
+    if norm in _BACKEND_PRECISION_ALIASES:
+        return "exact"
+    return afm_backends.validate_precision_name(raw_precision, strict=True)
+
+
+def _is_standalone_mps_auto(
     afm_backends: Any,
     req_backend: str,
-    *,
-    strict: bool,
-) -> tuple[bool, str | None]:
-    """Validate ``AFM_PRECISION`` for explicit and ``auto``-resolved non-CUDA backends."""
-    eff_precision = afm_backends.configured_precision()
-    target_obj: Any = None
-    resolved_name: str | None = None
-    if req_backend in ("metal", "tpu"):
-        sel = afm_backends.select_af2_backend(requested=req_backend, cuda_fallback=None)
-        target_obj = sel if sel is not None else req_backend
-        resolved_name = afm_backends.backend_name(sel) if sel is not None else req_backend
-    elif req_backend == "auto":
-        sel = afm_backends.select_af2_backend(requested="auto", cuda_fallback=None)
-        if sel is None:
-            return True, "cpu"
-        target_obj = sel
-        resolved_name = afm_backends.backend_name(sel)
-    else:
-        return True, req_backend
-    ok_prec, _ = afm_backends.validate_backend_precision(
-        target_obj, eff_precision, strict=strict
-    )
-    return ok_prec, resolved_name
+    resolved_name: str,
+    plugin_name: str,
+) -> bool:
+    """Return True for standalone macOS arm64 MPS auto-mode without importing torch."""
+    if req_backend != "auto" or resolved_name != "cpu":
+        return False
+    if plugin_name not in afm_backends.MPS_CAPABLE_PLUGINS:
+        return False
+    if sys.platform != "darwin":
+        return False
+    import platform
+
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        return False
+    from ariax_formers.core import env as afm_env
+
+    return bool(afm_env.mps_enabled())
+
+
+def _resolve_backend_target(
+    afm_backends: Any,
+    req_backend: str,
+) -> tuple[Any, str]:
+    """Resolve ``(target_obj, resolved_name)`` once for eligibility and precision checks."""
+    if req_backend == "cuda":
+        return "cuda", "cuda"
+    sel = afm_backends.select_af2_backend(requested=req_backend, cuda_fallback=None)
+    if sel is not None:
+        return sel, afm_backends.backend_name(sel)
+    if req_backend == "auto":
+        return None, "cpu"
+    if req_backend == "metal":
+        # A missing metaljax runtime must not give JAX plugins the MPS fast mode.
+        try:
+            from ariax_formers.metal import MetalAf2Backend
+
+            return MetalAf2Backend, "metal"
+        except ImportError:
+            import types
+
+            return types.SimpleNamespace(
+                name="metal",
+                backend_name="metal",
+                supported_precisions=("exact",),
+            ), "metal"
+    return req_backend, req_backend
 
 
 def _chain_other_sitecustomize() -> None:
@@ -429,13 +488,27 @@ class _AriaxAutoPatchFinder:
         self._wrapped_sys_exit: Any | None = None
         self._orig_excepthook: Any | None = None
         self._wrapped_excepthook: Any | None = None
+        self._orig_atexit_register: Any | None = None
+        self._wrapped_atexit_register: Any | None = None
+        self._orig_atexit_unregister: Any | None = None
+        self._wrapped_atexit_unregister: Any | None = None
+        self._atexit_wrappers: list[tuple[Any, Any]] = []
+        self._atexit_wrapper_code: Any | None = None
+        self._in_atexit: int = 0
+        self._monitor_tool_id: int | None = None
+        self._pending_sysexit: BaseException | None = None
+        self._sys_exit_nonzero: bool = False
         self._exit_failed: bool = False
         if self._strict and self._explicit_targets:
             self._register_strict_atexit()
 
     def _register_strict_atexit(self) -> None:
-        orig_exit = sys.exit
+        import threading
+
+        main_thread = threading.main_thread()
         orig_excepthook = sys.excepthook
+        orig_register = atexit.register
+        orig_unregister = atexit.unregister
 
         def _is_nonzero_exit(code: Any) -> bool:
             if code is None:
@@ -446,29 +519,116 @@ class _AriaxAutoPatchFinder:
                 return code != 0
             return True
 
-        def _tracked_exit(code: Any = None) -> Any:
-            if _is_nonzero_exit(code):
-                self._exit_failed = True
-            return orig_exit(code)
+        def _tracked_atexit_register(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+            if self._removed:
+                return orig_register(func, *args, **kwargs)
+
+            def _wrapped_atexit_cb() -> Any:
+                is_main = (not self._removed) and (threading.current_thread() is main_thread)
+                if is_main:
+                    self._in_atexit += 1
+                try:
+                    return func(*args, **kwargs)
+                finally:
+                    if is_main:
+                        self._in_atexit -= 1
+
+            self._atexit_wrapper_code = _wrapped_atexit_cb.__code__
+            self._atexit_wrappers.append((func, _wrapped_atexit_cb))
+            orig_register(_wrapped_atexit_cb)
+            return func
+
+        def _tracked_atexit_unregister(func: Any) -> None:
+            kept: list[tuple[Any, Any]] = []
+            matched: list[Any] = []
+            for orig_fn, wrapped_fn in self._atexit_wrappers:
+                try:
+                    same = orig_fn == func
+                except Exception:
+                    same = orig_fn is func
+                if same:
+                    matched.append(wrapped_fn)
+                else:
+                    kept.append((orig_fn, wrapped_fn))
+            self._atexit_wrappers = kept
+            for wrapped_fn in matched:
+                orig_unregister(wrapped_fn)
+            orig_unregister(func)
+
+        self._orig_atexit_register = orig_register
+        self._wrapped_atexit_register = _tracked_atexit_register
+        self._orig_atexit_unregister = orig_unregister
+        self._wrapped_atexit_unregister = _tracked_atexit_unregister
+        atexit.register = _tracked_atexit_register  # type: ignore[assignment]
+        atexit.unregister = _tracked_atexit_unregister  # type: ignore[assignment]
 
         def _tracked_excepthook(exc_type: Any, exc_value: Any, tb: Any) -> Any:
-            if exc_type is not SystemExit:
-                self._exit_failed = True
-            elif _is_nonzero_exit(getattr(exc_value, "code", None)):
-                self._exit_failed = True
+            if self._in_atexit == 0 and threading.current_thread() is main_thread:
+                if exc_type is not SystemExit:
+                    self._exit_failed = True
+                elif _is_nonzero_exit(getattr(exc_value, "code", None)):
+                    self._exit_failed = True
             return orig_excepthook(exc_type, exc_value, tb)
 
-        self._orig_sys_exit = orig_exit
-        self._wrapped_sys_exit = _tracked_exit
-        sys.exit = _tracked_exit
         self._orig_excepthook = orig_excepthook
         self._wrapped_excepthook = _tracked_excepthook
         sys.excepthook = _tracked_excepthook
 
+        monitoring = getattr(sys, "monitoring", None)
+        if monitoring is not None:
+            events = monitoring.events
+            for tool_id in (4, 3, 2):
+                try:
+                    monitoring.use_tool_id(tool_id, "ariax_formers_strict_exit")
+                except ValueError:
+                    continue
+                self._monitor_tool_id = tool_id
+
+                def _on_sysexit(code: Any, _offset: Any, exc: Any) -> None:
+                    if (
+                        self._in_atexit == 0
+                        and code is not self._atexit_wrapper_code
+                        and threading.current_thread() is main_thread
+                        and isinstance(exc, SystemExit)
+                    ):
+                        self._pending_sysexit = exc if _is_nonzero_exit(exc.code) else None
+
+                def _on_handled(code: Any, _offset: Any, exc: Any) -> None:
+                    if (
+                        self._in_atexit == 0
+                        and code is not self._atexit_wrapper_code
+                        and threading.current_thread() is main_thread
+                        and isinstance(exc, SystemExit)
+                        and self._pending_sysexit is exc
+                    ):
+                        self._pending_sysexit = None
+
+                monitoring.register_callback(tool_id, events.RAISE, _on_sysexit)
+                monitoring.register_callback(tool_id, events.RERAISE, _on_sysexit)
+                monitoring.register_callback(tool_id, events.PY_UNWIND, _on_sysexit)
+                monitoring.register_callback(tool_id, events.EXCEPTION_HANDLED, _on_handled)
+                monitoring.set_events(
+                    tool_id,
+                    events.RAISE | events.RERAISE | events.PY_UNWIND | events.EXCEPTION_HANDLED,
+                )
+                break
+
+        if self._monitor_tool_id is None:
+            orig_exit = sys.exit
+
+            def _tracked_exit(code: Any = None) -> Any:
+                if self._in_atexit == 0 and threading.current_thread() is main_thread:
+                    self._sys_exit_nonzero = _is_nonzero_exit(code)
+                return orig_exit(code)
+
+            self._orig_sys_exit = orig_exit
+            self._wrapped_sys_exit = _tracked_exit
+            sys.exit = _tracked_exit
+
         def _verify_activated_on_exit() -> None:
             if self._removed or _is_env_truthy("AFM_DISABLE"):
                 return
-            if self._exit_failed:
+            if self._exit_failed or self._sys_exit_nonzero or self._pending_sysexit is not None:
                 return
             assert self._explicit_targets is not None
             with self._get_lock():
@@ -491,10 +651,43 @@ class _AriaxAutoPatchFinder:
             os._exit(2)
 
         self._atexit_cb = _verify_activated_on_exit
-        atexit.register(_verify_activated_on_exit)
+        orig_register(_verify_activated_on_exit)
 
     def _unregister_atexit(self) -> None:
         self._removed = True
+        tool_id = self._monitor_tool_id
+        self._monitor_tool_id = None
+        if tool_id is not None:
+            monitoring = getattr(sys, "monitoring", None)
+            if monitoring is not None:
+                try:
+                    events = monitoring.events
+                    monitoring.set_events(tool_id, 0)
+                    for ev in (events.RAISE, events.RERAISE, events.PY_UNWIND, events.EXCEPTION_HANDLED):
+                        monitoring.register_callback(tool_id, ev, None)
+                    monitoring.free_tool_id(tool_id)
+                except Exception:
+                    pass
+        self._pending_sysexit = None
+        self._sys_exit_nonzero = False
+        self._in_atexit = 0
+        self._atexit_wrapper_code = None
+        self._atexit_wrappers.clear()
+        if (
+            self._wrapped_atexit_register is not None
+            and atexit.register is self._wrapped_atexit_register
+        ):
+            atexit.register = self._orig_atexit_register  # type: ignore[assignment]
+        if (
+            self._wrapped_atexit_unregister is not None
+            and atexit.unregister is self._wrapped_atexit_unregister
+        ):
+            atexit.unregister = self._orig_atexit_unregister  # type: ignore[assignment]
+        orig_unreg = self._orig_atexit_unregister or atexit.unregister
+        self._orig_atexit_register = None
+        self._wrapped_atexit_register = None
+        self._orig_atexit_unregister = None
+        self._wrapped_atexit_unregister = None
         if self._wrapped_sys_exit is not None and sys.exit is self._wrapped_sys_exit:
             sys.exit = self._orig_sys_exit
         self._orig_sys_exit = None
@@ -507,7 +700,7 @@ class _AriaxAutoPatchFinder:
         if cb is not None:
             self._atexit_cb = None
             try:
-                atexit.unregister(cb)
+                orig_unreg(cb)
             except Exception:
                 pass
 
@@ -515,6 +708,11 @@ class _AriaxAutoPatchFinder:
         """Return plugins attempted or activated lazily by this finder in order."""
         with self._get_lock():
             return list(self._session_order)
+
+    def mark_applied(self, name: str) -> None:
+        """Record an already-imported target patched eagerly by ``activate()``."""
+        with self._get_lock():
+            self._applied.add(name)
 
     def _get_lock(self) -> Any:
         if self._lock is None:
@@ -554,15 +752,24 @@ class _AriaxAutoPatchFinder:
         eff_strict = bool(self._strict or _is_env_truthy("AFM_AUTO_PATCH_STRICT"))
         from ariax_formers.core import backends as afm_backends
 
+        try:
+            precision = _normalize_precision_for_hook(
+                afm_backends, os.environ.get("AFM_PRECISION", "")
+            )
+        except ValueError:
+            if eff_strict:
+                raise
+            return
         req_backend = afm_backends.configured_backend()
         if req_backend in ("auto", "metal") and any(
             name not in afm_backends.CUDA_ONLY_PLUGINS for name, _ in candidates
         ):
             _maybe_configure_metal_before_jax(strict=eff_strict, allow_auto=True)
-        ok_prec, resolved_name = _check_precision_for_backend(
-            afm_backends, req_backend, strict=eff_strict
-        )
-        lock = self._get_lock()
+        from ariax_formers.core import env as afm_env
+
+        target_obj, resolved_name = _resolve_backend_target(afm_backends, req_backend)
+        # Validate the entire trigger before applying any patches in strict mode.
+        eligible = []
         for name, plugin_obj in candidates:
             ok_elig, _ = afm_backends.is_plugin_eligible_for_backend(
                 name,
@@ -571,8 +778,23 @@ class _AriaxAutoPatchFinder:
             )
             if not ok_elig:
                 continue
-            if not ok_prec:
-                continue
+            # PyTorch MPS supports fast even when the JAX adapter is exact-only.
+            is_mps = (
+                (
+                    resolved_name == "metal"
+                    and name in afm_backends.MPS_CAPABLE_PLUGINS
+                    and not afm_env.mps_explicitly_disabled()
+                )
+                or _is_standalone_mps_auto(afm_backends, req_backend, resolved_name, name)
+            )
+            ok_prec, _ = afm_backends.validate_backend_precision(
+                "metal" if is_mps else target_obj, precision, strict=eff_strict
+            )
+            if ok_prec:
+                eligible.append((name, plugin_obj))
+
+        lock = self._get_lock()
+        for name, plugin_obj in eligible:
             trigger_key = (fullname, name)
             with lock:
                 if trigger_key in self._applied_triggers:
@@ -724,7 +946,7 @@ def install_lazy_hooks(
         ):
             return None
         # Upgrade a broad default-auto finder (e.g. from .pth activate) when an explicit
-        # aria-accel --targets/--strict invocation asks for narrower/stricter behavior.
+        # ariax-accel --targets/--strict invocation asks for narrower/stricter behavior.
         if ex_explicit is None and not ex_strict and (explicit_targets is not None or eff_strict):
             unreg = getattr(existing, "_unregister_atexit", None)
             if callable(unreg):

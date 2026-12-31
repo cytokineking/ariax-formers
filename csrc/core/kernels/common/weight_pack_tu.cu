@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 AND MIT
 // Contiguous 256B-aligned JAX-owned Tc2WeightSlab packer for all 9 Evoformer sublayers.
 // Zero vendor header includes -> zero duplicate symbols & compiles cleanly on sm_80..sm_120a.
 
@@ -52,7 +52,7 @@ __device__ __forceinline__ int wp_f1_channel(int s) {
 }
 
 // ---------------------------------------------------------------------------
-// SM80/86/89/120A TriMul pack (matches foldjet_trimul_ffi.cu exactly + incoming half-swap)
+// SM80/86/89/120A TriMul pack (TriMulSm80Layout + incoming half-swap)
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) pack_trimul_sm80_kernel(
     const bf* __restrict__ wp, const bf* __restrict__ bp,
@@ -148,7 +148,7 @@ __global__ void __launch_bounds__(256) pack_trimul_sm80_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// SM80/86/89/120A TriAttn pack (matches foldjet_triattn_ffi.cu + f1 + b1 exactly)
+// SM80/86/89/120A TriAttn pack (TriAttnSm80Layout + f1 + b1)
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) pack_triattn_sm80_kernel(
     const bf* __restrict__ wq, const bf* __restrict__ wk,
@@ -285,7 +285,7 @@ __global__ void __launch_bounds__(256) pack_triattn_b1_sm80_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// SM90A TriMul & TriAttn pack (matches foldjet_{trimul,triattn}_sm90_ffi.cu exactly)
+// SM90A TriMul & TriAttn pack (TriMulSm90Layout / TriAttnSm90Layout)
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) pack_trimul_sm90_kernel(
     const bf* __restrict__ wp, const bf* __restrict__ bp,

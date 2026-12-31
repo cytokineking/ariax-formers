@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU regression tests for Release-Polish Lane 2 (REL-CLI)."""
 from __future__ import annotations
 
@@ -99,17 +99,17 @@ def test_safe_cache_status_and_clear_ignore_unrelated_files(
     kc = st["kernel_cache"]
     assert "my_other_app" not in kc["subdirs"]
     assert kc["subdirs"]["obj"]["files"] == 1
-    assert kc["subdirs"]["cuda_trunk"]["files"] == 3
+    assert kc["subdirs"]["cuda_trunk"]["files"] == 2
     assert kc["subdirs"]["metal_mps"]["files"] == 2
-    assert kc["total_files"] == 6
+    assert kc["total_files"] == 5
 
     assert cli.main(["cache", "clear", "--slab-dir", str(slab_dir), "--json"]) == 0
     cl = json.loads(capsys.readouterr().out)
-    assert cl["kernel_cache"]["removed_files"] == 6
+    assert cl["kernel_cache"]["removed_files"] == 5
 
-    # Owned artifacts removed; unrelated files untouched everywhere.
+    # Owned artifacts removed; lockfiles and unrelated files untouched everywhere.
     assert not owned_core.exists()
-    assert not owned_core_lock.exists()
+    assert owned_core_lock.is_file()
     assert not owned_tc2.exists()
     assert not owned_obj.exists()
     assert not owned_metal.exists()
@@ -141,7 +141,7 @@ def test_cli_help_json_flag_order_and_permission_error(
         "ariax-formers prebuild",
         "AFM_DISABLE=1",
         "AFM_NO_BANNER=1",
-        "LicenseRef-AriaxBio-SAL-1.1",
+        "LicenseRef-AriaxBio-SAL-1.2",
         "AGENTS.md",
     ):
         assert token in help_main
@@ -156,7 +156,7 @@ def test_cli_help_json_flag_order_and_permission_error(
         "ariax-accel colabfold_batch",
         "AFM_DISABLE=1",
         "AFM_NO_BANNER=1",
-        "LicenseRef-AriaxBio-SAL-1.1",
+        "LicenseRef-AriaxBio-SAL-1.2",
         "AGENTS.md",
     ):
         assert token in help_accel
@@ -165,7 +165,7 @@ def test_cli_help_json_flag_order_and_permission_error(
     assert cli.main(["--json"]) == 0
     st_json = json.loads(capsys.readouterr().out)
     assert "backend" in st_json and "plugins" in st_json
-    assert st_json["license"] == "LicenseRef-AriaxBio-SAL-1.1"
+    assert st_json["license"] == "LicenseRef-AriaxBio-SAL-1.2"
     assert st_json["agent_policy"] == "AGENTS.md"
 
     # --json <subcmd> runs the requested subcommand (not _cmd_status!).
@@ -189,10 +189,10 @@ def test_cli_help_json_flag_order_and_permission_error(
     assert "plugins" in st2_json
 
     # PermissionError in activate/deactivate yields clean actionable stderr message.
-    def _raise_perm(self, *_args, **_kwargs):
+    def _raise_perm(*_args, **_kwargs):
         raise PermissionError("read-only filesystem")
 
-    monkeypatch.setattr(Path, "write_text", _raise_perm)
+    monkeypatch.setattr(cli.tempfile, "mkstemp", _raise_perm)
     assert cli.main(["activate", "--site-packages", str(sp)]) == 1
     err_act = capsys.readouterr().err
     assert "read-only" in err_act and "ariax-accel" in err_act
@@ -206,6 +206,113 @@ def test_cli_help_json_flag_order_and_permission_error(
     assert "read-only" in err_deact and "ariax-accel" in err_deact
 
 
+def test_activate_deactivate_ownership_atomic_and_mutual_exclusion(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    import shlex
+
+    # --user and --site-packages are mutually exclusive on both activate and deactivate.
+    sp_spaces = tmp_path / "site packages dir"
+    for cmd in ("activate", "deactivate"):
+        with pytest.raises(SystemExit) as exc:
+            cli.main([cmd, "--user", "--site-packages", str(sp_spaces)])
+        assert exc.value.code == 2
+    capsys.readouterr()
+
+    # Foreign .pth file MUST NOT be overwritten by activate or removed by deactivate.
+    sp_spaces.mkdir()
+    pth = sp_spaces / cli.AUTOLOAD_PTH_NAME
+    foreign_content = "import sys; sys.stderr.write('custom user pth\\n')\n"
+    pth.write_text(foreign_content, encoding="utf-8")
+    assert cli.main(["activate", "--site-packages", str(sp_spaces)]) == 1
+    assert "unmanaged" in capsys.readouterr().err
+    assert pth.read_text(encoding="utf-8") == foreign_content
+    assert cli.main(["deactivate", "--site-packages", str(sp_spaces)]) == 1
+    assert "unmanaged" in capsys.readouterr().err
+    assert pth.read_text(encoding="utf-8") == foreign_content
+
+    # Symlinked .pth MUST NOT be overwritten or removed.
+    target = tmp_path / "real_target.pth"
+    target.write_text(cli.AUTOLOAD_PTH_CONTENT, encoding="utf-8")
+    pth.unlink()
+    pth.symlink_to(target)
+    assert cli.main(["activate", "--site-packages", str(sp_spaces)]) == 1
+    assert "unmanaged" in capsys.readouterr().err
+    assert pth.is_symlink()
+    assert cli.main(["deactivate", "--site-packages", str(sp_spaces)]) == 1
+    assert "unmanaged" in capsys.readouterr().err
+    assert pth.is_symlink() and target.is_file()
+    pth.unlink()
+
+    # Clean atomic activate quotes paths with spaces and leaves no .tmp artifacts.
+    assert cli.main(["--json", "activate", "--site-packages", str(sp_spaces)]) == 0
+    act = json.loads(capsys.readouterr().out)
+    assert act["deactivate_command"] == (
+        f"ariax-formers deactivate --site-packages {shlex.quote(str(sp_spaces.resolve()))}"
+    )
+    assert [p.name for p in sp_spaces.iterdir()] == [cli.AUTOLOAD_PTH_NAME]
+    assert cli.main(["--json", "deactivate", "--site-packages", str(sp_spaces)]) == 0
+    deact = json.loads(capsys.readouterr().out)
+    assert deact["removed"] is True
+    assert not pth.exists()
+
+
+def test_audit_w1_pth_template_validation_and_permissions(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    pth = sp / cli.AUTOLOAD_PTH_NAME
+
+    # (a) Managed header + extra path entry MUST be rejected by ownership, activate, and deactivate.
+    with_extra_path = cli.AUTOLOAD_PTH_CONTENT + "/opt/team/lib\n"
+    pth.write_text(with_extra_path, encoding="utf-8")
+    assert cli._is_managed_autoload_pth(pth) is False
+    assert cli._inspect_pth_hook(pth) == (False, False, "hook_unexpected_entry")
+    assert cli.main(["activate", "--site-packages", str(sp)]) == 1
+    assert "unmanaged" in capsys.readouterr().err
+    assert pth.read_text(encoding="utf-8") == with_extra_path
+    assert cli.main(["deactivate", "--site-packages", str(sp)]) == 1
+    assert "unmanaged" in capsys.readouterr().err
+    assert pth.read_text(encoding="utf-8") == with_extra_path
+
+    # (b) Unrelated team.install_lazy_hooks(...) call MUST be rejected with or without header.
+    unrelated_hook = 'import team; team.install_lazy_hooks("ariax_formers._hook.sitecustomize")\n'
+    for candidate in (
+        unrelated_hook,
+        "\n".join(cli._AUTOLOAD_PTH_HEADER_LINES) + "\n" + unrelated_hook,
+    ):
+        pth.write_text(candidate, encoding="utf-8")
+        assert cli._is_managed_autoload_pth(pth) is False
+        assert cli._inspect_pth_hook(pth)[0] is False
+        assert cli.main(["activate", "--site-packages", str(sp)]) == 1
+        assert "unmanaged" in capsys.readouterr().err
+        assert cli.main(["deactivate", "--site-packages", str(sp)]) == 1
+        assert "unmanaged" in capsys.readouterr().err
+        assert pth.read_text(encoding="utf-8") == candidate
+
+    # (c) Existing 0o600 managed .pth preserves 0o600 after re-activate; new file respects umask 0o077.
+    pth.unlink()
+    old_umask = os.umask(0o077)
+    try:
+        assert cli.main(["activate", "--site-packages", str(sp)]) == 0
+        capsys.readouterr()
+        assert (os.lstat(pth).st_mode & 0o777) == 0o600
+    finally:
+        os.umask(old_umask)
+
+    old_umask = os.umask(0o022)
+    try:
+        assert (os.lstat(pth).st_mode & 0o777) == 0o600
+        assert cli.main(["activate", "--site-packages", str(sp)]) == 0
+        capsys.readouterr()
+        assert (os.lstat(pth).st_mode & 0o777) == 0o600
+    finally:
+        os.umask(old_umask)
+
+
 def test_pth_pep420_safety_and_no_embedded_path_for_site_packages(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -217,7 +324,18 @@ def test_pth_pep420_safety_and_no_embedded_path_for_site_packages(
     fake_sp.mkdir()
     monkeypatch.setattr(cli, "_resolve_site_packages", lambda **_kw: pkg_parent)
     captured_writes: dict[Path, str] = {}
-    monkeypatch.setattr(Path, "write_text", lambda self, data, encoding="utf-8": captured_writes.setdefault(self, data) or len(data))
+    fake_tmp = fake_sp / ".ariax_formers_autoload.pth.fake.tmp"
+
+    def _fake_mkstemp(dir=None, prefix="", suffix=""):
+        return os.open(fake_tmp, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600), str(fake_tmp)
+
+    monkeypatch.setattr(cli.tempfile, "mkstemp", _fake_mkstemp)
+    monkeypatch.setattr(cli.os, "chmod", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        cli.os,
+        "replace",
+        lambda src, dst: captured_writes.setdefault(Path(dst), Path(src).read_text(encoding="utf-8")),
+    )
     monkeypatch.setattr(Path, "mkdir", lambda self, parents=False, exist_ok=False: None)
     assert cli.main(["activate"]) == 0
     capsys.readouterr()
@@ -590,17 +708,29 @@ def test_doctor_arch_gate_abi3_mps_recommendations_tpu_and_banner(
     assert not any("ariax-formers[jax]" in r for r in prob_cpu["recommendations"])
     assert not any("ariax-formers[jax-cuda]" in r for r in prob_cpu["recommendations"])
 
-    # macOS arm64 PyTorch MPS surfacing.
+    # macOS arm64 PyTorch MPS surfacing (default-ON, clean AFM_MPS=0 opt-out).
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(afm_backends.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(afm_backends, "_load_metal_backend", lambda: None)
+    monkeypatch.delenv("AFM_MPS", raising=False)
     monkeypatch.delenv("AFM_MPS_EXPERIMENTAL", raising=False)
+    monkeypatch.delenv("AFM_BACKEND", raising=False)
     fake_mps_torch = types.ModuleType("torch")
     fake_mps_torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: True))
     monkeypatch.setitem(sys.modules, "torch", fake_mps_torch)
     metal_entry = afm_backends._probe_metal_entry([])
+    assert metal_entry["available"] is True
     assert metal_entry["capabilities"].get("torch_mps_available") is True
-    assert "AFM_MPS_EXPERIMENTAL=1" in metal_entry["details"]
+    assert metal_entry["capabilities"].get("mps_enabled") is True
+    assert "PyTorch MPS ready" in metal_entry["details"]
+    assert "AFM_MPS_EXPERIMENTAL=1" not in metal_entry["details"]
+
+    monkeypatch.setenv("AFM_MPS", "0")
+    metal_entry_off = afm_backends._probe_metal_entry([])
+    assert metal_entry_off["available"] is False
+    assert metal_entry_off["capabilities"].get("mps_enabled") is False
+    assert "PyTorch MPS disabled" in metal_entry_off["details"]
+    monkeypatch.delenv("AFM_MPS", raising=False)
 
     # 6. Banner TTY gate + ASCII fallback for LANG=C.
     monkeypatch.delenv("AFM_DISABLE", raising=False)

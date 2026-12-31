@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Pure FP32-geometry CUDA kernels for AF2-Multimer StructureModule & Packed IPA.
 // - Zero raw cudaMalloc/cudaFree/cublasCreate; zero TC2_EXPORT symbols.

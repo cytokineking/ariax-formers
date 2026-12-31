@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Thin XLA FFI adapter for the native CUDA ProteinMPNN / SolubleMPNN /
 // LigandMPNN-decoder C-ABI engine (`afm_mpnn_*`, Option-1 Dual-DSO Split).

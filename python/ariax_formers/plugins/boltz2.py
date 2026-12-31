@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Zero-patch PyTorch plugin for **Boltz-2** (PairformerModule, PairformerNoSeqModule, MSAModule).
 
 Structural discovery inspects submodule layout and parameter shapes (NOT class
@@ -504,8 +504,9 @@ _BOLTZ2_PAIRFORMER_CONTRACT = CallContract(
     default_only_params={
         "use_deepspeed_evo_attention": one_of(False, None),
         "use_lma": one_of(False, None),
+        "use_flash_attn": one_of(False, None),
     },
-    max_positional=5,
+    max_positional=6,
 )
 
 _BOLTZ2_PAIRFORMER_NOSEQ_CONTRACT = CallContract(
@@ -526,8 +527,9 @@ _BOLTZ2_PAIRFORMER_NOSEQ_CONTRACT = CallContract(
     default_only_params={
         "use_deepspeed_evo_attention": one_of(False, None),
         "use_lma": one_of(False, None),
+        "use_flash_attn": one_of(False, None),
     },
-    max_positional=3,
+    max_positional=4,
 )
 
 _BOLTZ2_MSA_DICT_CONTRACT = CallContract(
@@ -548,8 +550,9 @@ _BOLTZ2_MSA_DICT_CONTRACT = CallContract(
     default_only_params={
         "use_deepspeed_evo_attention": one_of(False, None),
         "use_lma": one_of(False, None),
+        "use_flash_attn": one_of(False, None),
     },
-    max_positional=4,
+    max_positional=5,
 )
 
 _BOLTZ2_MSA_DIRECT_CONTRACT = CallContract(
@@ -568,6 +571,7 @@ _BOLTZ2_MSA_DIRECT_CONTRACT = CallContract(
     default_only_params={
         "use_deepspeed_evo_attention": one_of(False, None),
         "use_lma": one_of(False, None),
+        "use_flash_attn": one_of(False, None),
     },
     max_positional=4,
 )
@@ -592,10 +596,13 @@ _DIFF_TRANSFORMER_CONTRACT = CallContract(
         "to_keys": None,
         "multiplicity": lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 1,
         "model_cache": lambda v: v is None or isinstance(v, Mapping),
+        "conditioning_cache": None,
+        "pair_bias_cache": None,
         "n_queries": None,
         "n_keys": None,
         "n_query": None,
         "n_key": None,
+        "_mask_trans": one_of(True, None),
         "use_uniform_bias": one_of(False, None),
         "use_deepspeed_evo_attention": one_of(False, None),
         "use_lma": one_of(False, None),
@@ -632,6 +639,7 @@ _ATOM_TRANSFORMER_CONTRACT = CallContract(
     default_only_params={
         "multiplicity": lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 1,
         "model_cache": lambda v: v is None or isinstance(v, Mapping),
+        "conditioning_cache": None,
         "use_deepspeed_evo_attention": one_of(False, None),
         "use_lma": one_of(False, None),
     },
@@ -718,7 +726,26 @@ def _put_linear(dst: dict[str, torch.Tensor], key: str, lin: nn.Linear | None) -
         dst[f"{key}.b"] = lin.bias
 
 
-def _put_norm(dst: dict[str, Any], key: str, norm: Any | None) -> None:
+def _is_verified_layernorm(norm: Any) -> bool:
+    import torch.nn as nn
+
+    if not isinstance(norm, nn.LayerNorm):
+        return False
+    rms_cls = getattr(nn, "RMSNorm", None)
+    if rms_cls is not None and isinstance(norm, rms_cls):
+        return False
+    return "rmsnorm" not in type(norm).__name__.lower()
+
+
+def _put_norm(
+    dst: dict[str, Any],
+    key: str,
+    norm: Any | None,
+    *,
+    synthesize_unit_weight: bool = False,
+    fallback_dim: int = 0,
+    fallback_device: Any = None,
+) -> None:
     if norm is None:
         return
     torch = _require_torch()
@@ -726,6 +753,12 @@ def _put_norm(dst: dict[str, Any], key: str, norm: Any | None) -> None:
     b = getattr(norm, "bias", None)
     if isinstance(w, torch.Tensor):
         dst[f"{key}.w"] = w
+    elif synthesize_unit_weight and w is None and _is_verified_layernorm(norm):
+        ns = getattr(norm, "normalized_shape", None)
+        dim = int(ns[-1]) if (ns and int(ns[-1]) > 0) else int(fallback_dim)
+        if dim > 0:
+            dev = b.device if isinstance(b, torch.Tensor) else fallback_device
+            dst[f"{key}.w"] = torch.ones((dim,), dtype=torch.float32, device=dev)
     if isinstance(b, torch.Tensor):
         dst[f"{key}.b"] = b
 
@@ -1386,6 +1419,35 @@ def _is_pair_mask_supported_for_native(mask_class: str) -> bool:
     return mask_class in ("all_valid", "separable_padded", "separable_2d")
 
 
+def _is_combined_all_valid_mask_flags(mask_flags: int, mask_class: str) -> bool:
+    """Return True iff pair, seq, and MSA masks are ALL proven all-valid."""
+    from ariax_formers.torch.ops import OpFlag
+
+    if mask_class != "all_valid":
+        return False
+    bit_all_valid = int(getattr(OpFlag, "MASK_ALL_VALID", 1 << 17))
+    return bool(mask_flags & bit_all_valid)
+
+
+def _has_fully_masked_attention_row(pair_mask: Any, seq_mask: Any = None) -> bool:
+    """Return True if any attention key row is fully masked (or cannot be scanned)."""
+    if _is_tensor_stream_capturing(pair_mask) or (
+        seq_mask is not None and _is_tensor_stream_capturing(seq_mask)
+    ):
+        return True
+    try:
+        pm_b = _mask_tensor_to_binary_bool(pair_mask)
+        if pm_b is None or not bool(pm_b.any(dim=-1).all().item()):
+            return True
+        if seq_mask is not None:
+            sm_b = _mask_tensor_to_binary_bool(seq_mask)
+            if sm_b is None or not bool(sm_b.any(dim=-1).all().item()):
+                return True
+        return False
+    except Exception:
+        return True
+
+
 def _scan_single_mask_uncached(t: Any) -> str | None:
     if _is_tensor_stream_capturing(t):
         return None
@@ -1632,13 +1694,14 @@ def _supported_batch_and_masks(
         ):
             return False
     if msa_mask is not None:
-        n_msa = int(m.shape[-3]) if m is not None else int(msa_mask.shape[-2])
         if (
             msa_mask.ndim not in (2, 3)
             or (msa_mask.ndim == 3 and int(msa_mask.shape[0]) != 1)
-            or int(msa_mask.shape[-2]) != n_msa
             or int(msa_mask.shape[-1]) != seq_len
         ):
+            return False
+        n_msa = int(m.shape[-3]) if m is not None else int(msa_mask.shape[-2])
+        if int(msa_mask.shape[-2]) != n_msa:
             return False
     return True
 
@@ -3651,8 +3714,8 @@ def _try_kabsch_align_fwd(x_src: Any, x_tgt: Any, weights: Any) -> Any | None:
             return None
     else:
         if (
-            x_src.dtype not in (torch.float32, torch.float64)
-            or x_tgt.dtype != x_src.dtype
+            x_src.dtype != torch.float32
+            or x_tgt.dtype != torch.float32
             or not (weights.is_floating_point() or weights.dtype == torch.bool)
         ):
             return None
@@ -4681,12 +4744,42 @@ def _bind_supported_alignment_call(
     orig_fn: Any,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-) -> tuple[Any, Any, Any, Any] | None:
-    """Bind standard 3- or 4-arg ``weighted_rigid_align`` calls without dropping extra args."""
+) -> tuple[Any, Any, Any, Any, bool | None] | None:
+    """Bind standard 3- or 4-arg ``weighted_rigid_align`` calls without dropping extra args.
+
+    Returns ``(pred_coords, true_coords, weights, mask, stop_gradient)``,
+    distinguishing Protenix/OpenDDE's boolean ``stop_gradient`` parameter from
+    Boltz-2/BoltzGen/ESMFold2's tensor ``mask`` parameter.
+    """
+    from ariax_formers.core.contract import _get_signature
+
+    sig = _get_signature(orig_fn)
     if not kwargs and len(args) in (3, 4):
-        return args[0], args[1], args[2], (args[3] if len(args) == 4 else None)
+        if sig is not None:
+            params = list(sig.parameters.values())
+            if (
+                len(params) >= 4
+                and params[3].name == "stop_gradient"
+                and params[3].kind not in (
+                    inspect.Parameter.VAR_POSITIONAL,
+                    inspect.Parameter.VAR_KEYWORD,
+                )
+            ):
+                if len(params) > 4:
+                    return None
+                if len(args) == 4 and params[3].kind not in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                ):
+                    return None
+                sg = args[3] if len(args) == 4 else params[3].default
+                if not isinstance(sg, bool):
+                    return None
+                return args[0], args[1], args[2], None, sg
+        return args[0], args[1], args[2], (args[3] if len(args) == 4 else None), None
+    if sig is None:
+        return None
     try:
-        sig = inspect.signature(orig_fn)
         bound = sig.bind(*args, **kwargs)
     except (TypeError, ValueError):
         return None
@@ -4694,66 +4787,192 @@ def _bind_supported_alignment_call(
     if len(items) < 3 or len(items) > 4:
         return None
     # Verify no unexpected keyword names or variadic extras sneak in.
-    for idx, (param_name, _val) in enumerate(items):
+    for param_name, _val in items:
         param = sig.parameters.get(param_name)
         if param is not None and param.kind in (
             inspect.Parameter.VAR_POSITIONAL,
             inspect.Parameter.VAR_KEYWORD,
         ):
             return None
-        _ = idx
-    vals = [v for _, v in items]
-    return vals[0], vals[1], vals[2], (vals[3] if len(vals) == 4 else None)
+    params = list(sig.parameters.values())
+    if len(params) < 3:
+        return None
+    if any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params[:3]):
+        return None
+    if len(items) == 4 and (len(params) < 4 or items[3][0] != params[3].name):
+        return None
+    p0, p1, p2 = (bound.arguments[p.name] for p in params[:3])
+    p3 = params[3] if len(params) >= 4 else None
+    if (
+        p3 is not None
+        and p3.name == "stop_gradient"
+        and p3.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    ):
+        sg = bound.arguments.get("stop_gradient", p3.default)
+        if not isinstance(sg, bool):
+            return None
+        return p0, p1, p2, None, sg
+    mask = bound.arguments.get(p3.name, None) if (len(items) == 4 and p3 is not None) else None
+    return p0, p1, p2, mask, None
 
 
 def _wrap_weighted_rigid_align(orig_fn: Any, plugin_name: str) -> Any:
-    """Wrap upstream ``weighted_rigid_align`` to use sync-free ``kabsch_align_fwd`` when available."""
+    """Use native Horn alignment on MPS and Kabsch on CUDA or CPU when eligible."""
     @functools.wraps(orig_fn)
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
-        def _fallback() -> Any:
+        def _decline(reason: str) -> Any:
+            record_decline(plugin_name, "kabsch_align_fwd", reason)
             return orig_fn(*args, **kwargs)
 
         if not native_trunk_enabled():
-            return _fallback()
+            return _decline("disabled_by_env")
         bound = _bind_supported_alignment_call(orig_fn, args, kwargs)
         if bound is None:
-            return _fallback()
-        pred_coords, true_coords, weights, mask = bound
+            return _decline("unsupported_signature")
+        pred_coords, true_coords, weights, mask, stop_gradient = bound
         torch = _require_torch()
         if not all(isinstance(t, torch.Tensor) for t in (pred_coords, true_coords, weights)):
-            return _fallback()
+            return _decline("non_tensor_inputs")
         if mask is not None and not isinstance(mask, torch.Tensor):
-            return _fallback()
+            return _decline("non_tensor_mask")
         # Require ALL tensors (including optional mask) on the exact same device.
         if (
             pred_coords.device != true_coords.device
             or pred_coords.device != weights.device
             or (mask is not None and mask.device != pred_coords.device)
         ):
-            return _fallback()
-        if _autograd_active(torch) and any(
+            return _decline("device_mismatch")
+        # Restrict native alignment to FP32 so FP64/other-dtype callers never lose precision.
+        if (
+            pred_coords.dtype != torch.float32
+            or true_coords.dtype != torch.float32
+            or weights.dtype != torch.float32
+            or (mask is not None and mask.dtype not in (torch.float32, torch.bool))
+        ):
+            return _decline("unsupported_dtype")
+        # Protenix/OpenDDE stop_gradient=True executes under torch.no_grad() and detaches output;
+        # stop_gradient=False (and tensor-mask callers) decline when autograd records any input.
+        if stop_gradient is not True and _autograd_active(torch) and any(
             isinstance(t, torch.Tensor) and t.requires_grad
             for t in (pred_coords, true_coords, weights, mask)
         ):
-            return _fallback()
-        if mask is not None:
-            if tuple(mask.shape) != tuple(weights.shape) and mask.shape != pred_coords.shape[:-1]:
-                return _fallback()
-            if weights.is_cuda:
-                if weights.dtype != torch.float32 or mask.dtype != torch.float32:
-                    return _fallback()
-                eff_w = (weights * mask).contiguous()
+            return _decline("autograd_active")
+
+        is_mps = pred_coords.device.type == "mps"
+
+        def _run_native() -> tuple[Any | None, str]:
+            if mask is not None and (
+                tuple(mask.shape) != tuple(weights.shape) and mask.shape != pred_coords.shape[:-1]
+            ):
+                return None, "mask_shape_mismatch"
+            sq_2d = False
+            src_m = pred_coords
+            dst_m = true_coords
+            mps_dispatch_mod = None
+            if is_mps:
+                # Gate MPS routing opt-in, geometry, and native symbol availability BEFORE
+                # any eff_w materialization or GPU->CPU FP64 weight validation sync.
+                try:
+                    from ariax_formers.core import backends as afm_backends
+                    from ariax_formers.core import env as afm_env
+                    from ariax_formers.metal import _mps_dispatch
+
+                    sq_2d = pred_coords.ndim == 2
+                    src_m = pred_coords.unsqueeze(0) if sq_2d else pred_coords
+                    dst_m = true_coords.unsqueeze(0) if sq_2d else true_coords
+                    w_shape_base = (
+                        tuple(weights.shape)
+                        if mask is None
+                        else tuple(torch.broadcast_shapes(tuple(weights.shape), tuple(mask.shape)))
+                    )
+                    w_shape_m = (1, *w_shape_base) if len(w_shape_base) == 1 else w_shape_base
+                    if (
+                        src_m.ndim != 3 or src_m.shape[-1] != 3 or src_m.shape[1] == 0
+                        or not 1 <= src_m.shape[0] <= 65535
+                        or dst_m.shape != src_m.shape or w_shape_m != src_m.shape[:2]
+                    ):
+                        return None, "mps_horn_ineligible"
+                    afm_backend = afm_backends.configured_backend()
+                    mps_auto_build = not afm_env.mps_explicitly_disabled() and (
+                        afm_backend == "metal" or afm_env.mps_enabled()
+                    )
+                    if not afm_backends.is_mps_torch_routing_enabled(
+                        auto_build=mps_auto_build
+                    ):
+                        return None, "mps_horn_ineligible"
+                    # Avoid counting the dispatcher's reference fallback as a native hit.
+                    ext = _mps_dispatch._get_ext(require=False, auto_build=False)
+                    if not hasattr(ext, "horn_align_fwd"):
+                        return None, "mps_horn_ineligible"
+                    mps_dispatch_mod = _mps_dispatch
+                except Exception:
+                    return None, "mps_horn_ineligible"
+            if mask is not None:
+                if weights.is_cuda:
+                    if mask.dtype != torch.float32:
+                        return None, "unsupported_dtype"
+                    eff_w = (weights * mask).contiguous()
+                else:
+                    eff_w = weights.float() * mask.float()
+            elif weights.is_cuda:
+                eff_w = weights
             else:
-                eff_w = weights.float() * mask.float()
-        elif weights.is_cuda:
-            eff_w = weights
+                eff_w = weights.float()
+            # OpenDDE clamps weighted_n_atoms.clamp(min=1e-10) and only returns pred_coords
+            # unchanged at sum(w) == 0. Protenix divides by sum(w) with no clamp or zero-weight
+            # guard (so sum(w) == 0 gives NaN and 0 < sum(w) <= 1e-12 is not identity).
+            # Guard both incompatible ranges before dispatch, declining during CUDA graph capture.
+            if plugin_name in ("opendde", "protenix"):
+                if eff_w.is_cuda and _is_stream_capturing_device(eff_w.device):
+                    return None, "small_weight_check_during_capture"
+                # MPS lacks FP64. Check a detached CPU copy and keep eff_w on device for Horn.
+                check_w = eff_w.detach().cpu() if is_mps else eff_w.detach()
+                w64 = check_w.to(dtype=torch.float64)
+                w_sum = w64.sum(dim=-1)
+                if plugin_name == "opendde":
+                    small_bad = ((w_sum > 0.0) & (w_sum <= 1e-6)).any()
+                else:
+                    small_bad = (w_sum <= 1e-6).any()
+                if eff_w.is_cuda or is_mps:
+                    invalid_bad = (~torch.isfinite(w64)).any() | (w64 < 0.0).any()
+                    code = int(
+                        (small_bad.to(dtype=torch.int32) + 2 * invalid_bad.to(dtype=torch.int32)).item()
+                    )
+                    if code & 1:
+                        return None, "small_weight_range"
+                    if code & 2:
+                        return None, "unsupported_weight_values"
+                elif bool(small_bad.item()):
+                    return None, "small_weight_range"
+            if is_mps:
+                try:
+                    assert mps_dispatch_mod is not None
+                    w_m = eff_w.unsqueeze(0) if eff_w.ndim == 1 else eff_w
+                    al_m, _, _ = mps_dispatch_mod.horn_align_fwd(src_m, dst_m, weights=w_m)
+                    if al_m is not None:
+                        return (al_m.squeeze(0) if sq_2d else al_m), "ok"
+                except Exception:
+                    pass
+                return None, "mps_horn_ineligible"
+            res = _try_kabsch_align_fwd(pred_coords, true_coords, eff_w)
+            if res is None:
+                return None, "kabsch_ineligible"
+            return res, "ok"
+
+        if stop_gradient is True:
+            with torch.no_grad():
+                aligned, decline_reason = _run_native()
+            if aligned is not None:
+                aligned = aligned.detach()
         else:
-            eff_w = weights.float()
-        aligned = _try_kabsch_align_fwd(pred_coords, true_coords, eff_w)
+            aligned, decline_reason = _run_native()
         if aligned is not None:
-            record_dispatch(plugin_name, "kabsch_align_fwd", "cuda" if aligned.is_cuda else "cpu")
+            if is_mps:
+                record_dispatch(plugin_name, "horn_align_fwd", "mps")
+            else:
+                record_dispatch(plugin_name, "kabsch_align_fwd", "cuda" if aligned.is_cuda else "cpu")
             return aligned
-        return _fallback()
+        return _decline(decline_reason)
 
     return _wrapped
 
@@ -4801,8 +5020,9 @@ def _patch_weighted_rigid_align_symbols(
 _DIFF_LAYER_ATTRS = ("layers", "blocks")
 _DIFF_ATTN_ATTRS = ("attention", "attention_pair_bias", "pair_bias_attn", "self_attn", "attn")
 _DIFF_TRANS_ATTRS = ("transition", "transition_s", "conditioned_transition", "conditioned_transition_block", "ff")
-_DIFF_ADALN_ATTRS = ("adaln", "a_ada_ln", "c_ada_ln", "condition_norm", "norm_a", "ada_ln", "layernorm_a")
-_DIFF_OG_ATTRS = ("og", "proj_og", "linear_og", "output_gate", "linear_g_out", "g_out", "output_projection", "output_projection_linear", "linear_a_last", "linear_s")
+_DIFF_ADALN_ATTRS = ("adaln", "a_ada_ln", "c_ada_ln", "condition_norm", "norm_a", "ada_ln", "layernorm_a", "layer_norm_a", "layer_norm")
+_DIFF_OG_ATTRS = ("og", "proj_og", "linear_og", "output_gate", "linear_g_out", "g_out", "output_projection", "output_projection_linear", "linear_a_last", "linear_s", "linear_ada_out")
+_DIFF_TRANS_OG_ATTRS = _DIFF_OG_ATTRS + ("linear_g",)
 _DIFF_LN_S_ATTRS = ("ln_s", "norm_s", "layer_norm_s", "layernorm_s", "s_norm", "norm")
 _DIFF_GAMMA_ATTRS = ("gamma", "proj_gamma", "linear_s", "s_scale", "linear_scale")
 _DIFF_BETA_ATTRS = ("beta", "proj_beta", "linear_s_nobias", "s_bias", "linear_no_bias_s", "linear_nobias_s", "linear_bias")
@@ -4896,12 +5116,32 @@ class AtomTransformerSpec:
     attn_mask_bias: float = -1e9
 
 
+def _get_adaln_sub(mod: Any, names: tuple[str, ...] = _DIFF_ADALN_ATTRS) -> Any | None:
+    """Return an AdaLN-like submodule (must own a conditioning norm child) so plain LayerNorms never shadow it."""
+    import torch.nn as nn
+
+    for n in names:
+        sub = getattr(mod, n, None)
+        if isinstance(sub, nn.Module) and _get_norm(sub, _DIFF_LN_S_ATTRS) is not None:
+            return sub
+    return None
+
+
+def _resolve_diff_adaln_gamma_beta(ad: Any) -> tuple[Any | None, Any | None]:
+    """Resolve ``(gamma, beta)`` without colliding OpenFold3's ``(linear_g, linear_s)`` with Protenix/OpenDDE's ``linear_s``."""
+    lin_g = _get_linear(ad, ("linear_g",))
+    lin_s = _get_linear(ad, ("linear_s",))
+    if lin_g is not None and lin_s is not None:
+        return lin_g, lin_s
+    return _get_linear(ad, _DIFF_GAMMA_ATTRS), _get_linear(ad, _DIFF_BETA_ATTRS)
+
+
 def _resolve_diff_adaln_and_og(blk: Any, attn: Any) -> tuple[Any | None, Any | None, bool]:
     """Return ``(adaln, og_linear, is_layer_owned)`` supporting Boltz-2 layer-owned layouts."""
-    a_adaln = _get_sub(attn, _DIFF_ADALN_ATTRS)
+    a_adaln = _get_adaln_sub(attn, _DIFF_ADALN_ATTRS)
     layer_owned = False
     if a_adaln is None:
-        a_adaln = _get_sub(blk, _DIFF_ADALN_ATTRS)
+        a_adaln = _get_adaln_sub(blk, _DIFF_ADALN_ATTRS)
         layer_owned = a_adaln is not None
     a_og = _get_og_linear(attn)
     if a_og is None:
@@ -4925,13 +5165,14 @@ def _validate_adaln_site(
     ):
         return False, 0
     ln_s = _get_norm(ad, _DIFF_LN_S_ATTRS)
-    gamma = _get_linear(ad, _DIFF_GAMMA_ATTRS)
-    beta = _get_linear(ad, _DIFF_BETA_ATTRS)
+    gamma, beta = _resolve_diff_adaln_gamma_beta(ad)
     if ln_s is None or gamma is None or beta is None or og is None:
         return False, 0
     if _is_nonzero_bias(getattr(ln_s, "bias", None)) or beta.bias is not None:
         return False, 0
     ln_s_w = getattr(ln_s, "weight", None)
+    if ln_s_w is None and not _is_verified_layernorm(ln_s):
+        return False, 0
     ln_s_ns = getattr(ln_s, "normalized_shape", None)
     ln_s_dim = (
         int(ln_s_w.numel())
@@ -5103,9 +5344,11 @@ def detect_diffusion_transformer_module(
                 return None
             if ln_z is not None and _is_nonzero_bias(getattr(ln_z, "bias", None)):
                 return None
+            if ln_z is not None and getattr(ln_z, "weight", None) is None and not _is_verified_layernorm(ln_z):
+                return None
         a_adaln, a_og, _ = _resolve_diff_adaln_and_og(blk, attn)
-        t_adaln = _get_sub(trans, _DIFF_ADALN_ATTRS)
-        t_og = _get_og_linear(trans)
+        t_adaln = _get_adaln_sub(trans, _DIFF_ADALN_ATTRS)
+        t_og = _get_og_linear(trans, _DIFF_TRANS_OG_ATTRS)
         if a_adaln is None or t_adaln is None or a_og is None or t_og is None:
             return None
         for ad, og in ((a_adaln, a_og), (t_adaln, t_og)):
@@ -5138,15 +5381,33 @@ def detect_diffusion_transformer_module(
     )
 
 
-def _extract_diff_adaln(dst: dict[str, Any], prefix: str, adaln: Any) -> None:
-    _put_norm(dst, f"{prefix}.ln_s", _get_norm(adaln, _DIFF_LN_S_ATTRS))
-    _put_linear(dst, f"{prefix}.gamma", _get_linear(adaln, _DIFF_GAMMA_ATTRS))
-    _put_linear(dst, f"{prefix}.beta", _get_linear(adaln, _DIFF_BETA_ATTRS))
+def _extract_diff_adaln(
+    dst: dict[str, Any],
+    prefix: str,
+    adaln: Any,
+    *,
+    synthesize_parameterless_ln: bool = False,
+) -> None:
+    gamma, beta = _resolve_diff_adaln_gamma_beta(adaln)
+    fb_dim = int(gamma.in_features) if gamma is not None else 0
+    fb_dev = gamma.weight.device if gamma is not None else None
+    _put_norm(
+        dst,
+        f"{prefix}.ln_s",
+        _get_norm(adaln, _DIFF_LN_S_ATTRS),
+        synthesize_unit_weight=synthesize_parameterless_ln,
+        fallback_dim=fb_dim,
+        fallback_device=fb_dev,
+    )
+    _put_linear(dst, f"{prefix}.gamma", gamma)
+    _put_linear(dst, f"{prefix}.beta", beta)
 
 
 def _extract_diff_transformer_tensors(
     mod: Any,
     spec: DiffusionTransformerSpec,
+    *,
+    synthesize_parameterless_ln: bool = False,
 ) -> dict[str, Any]:
     layers = _get_layers(mod)
     assert layers is not None
@@ -5159,7 +5420,14 @@ def _extract_diff_transformer_tensors(
         assert attn is not None and trans is not None
         if not spec.precomputed_bias:
             ln_z, z_lin = _get_apb_z_norm_and_linear(attn, _DIFF_Z_ATTRS)
-            _put_norm(out, f"{p}.apb.ln_z", ln_z if ln_z is not None else stack_ln_z)
+            _put_norm(
+                out,
+                f"{p}.apb.ln_z",
+                ln_z if ln_z is not None else stack_ln_z,
+                synthesize_unit_weight=synthesize_parameterless_ln,
+                fallback_dim=spec.c_z,
+                fallback_device=z_lin.weight.device if z_lin is not None else None,
+            )
             _put_linear(out, f"{p}.apb.z", z_lin)
         _put_linear(out, f"{p}.apb.q", _get_linear_with_sub(attn, _DIFF_Q_ATTRS, _DIFF_MHA_SUB_ATTRS))
         _put_linear(out, f"{p}.apb.k", _get_linear_with_sub(attn, _DIFF_K_ATTRS, _DIFF_MHA_SUB_ATTRS))
@@ -5173,7 +5441,12 @@ def _extract_diff_transformer_tensors(
         a_adaln, a_og, _ = _resolve_diff_adaln_and_og(blk, attn)
         assert a_adaln is not None and a_og is not None
         _put_linear(out, f"{p}.apb.og", a_og)
-        _extract_diff_adaln(out, f"{p}.apb.adaln", a_adaln)
+        _extract_diff_adaln(
+            out,
+            f"{p}.apb.adaln",
+            a_adaln,
+            synthesize_parameterless_ln=synthesize_parameterless_ln,
+        )
 
         if spec.is_double_gated:
             out[f"{p}.ct.swish.w"] = trans.swish_gate[0].weight
@@ -5181,10 +5454,15 @@ def _extract_diff_transformer_tensors(
             out[f"{p}.ct.ba.w"] = trans.b_to_a.weight
         else:
             _extract_transition(out, f"{p}.ct", trans)
-        _put_linear(out, f"{p}.ct.og", _get_og_linear(trans))
-        t_adaln = _get_sub(trans, _DIFF_ADALN_ATTRS)
+        _put_linear(out, f"{p}.ct.og", _get_og_linear(trans, _DIFF_TRANS_OG_ATTRS))
+        t_adaln = _get_adaln_sub(trans, _DIFF_ADALN_ATTRS)
         assert t_adaln is not None
-        _extract_diff_adaln(out, f"{p}.ct.adaln", t_adaln)
+        _extract_diff_adaln(
+            out,
+            f"{p}.ct.adaln",
+            t_adaln,
+            synthesize_parameterless_ln=synthesize_parameterless_ln,
+        )
         post_ln = _extract_post_lnorm(blk)
         if post_ln is not None:
             _put_norm(out, f"{p}.ct.post_ln", post_ln)
@@ -5269,11 +5547,20 @@ def _normalize_diff_precomputed_bias(
     if isinstance(z_bias_in, (list, tuple)):
         if len(z_bias_in) != spec.n_blocks or not all(isinstance(t, torch.Tensor) for t in z_bias_in):
             return None, 0, "per_block_bias_list_mismatch"
+        norm_items = [t[0] if (t.ndim == 4 and int(t.shape[0]) == 1) else t for t in z_bias_in]
+        ref_shape = tuple(int(d) for d in norm_items[0].shape)
+        ref_dtype = norm_items[0].dtype
+        ref_device = norm_items[0].device
+        if len(ref_shape) not in (3, 4) or any(
+            tuple(int(d) for d in t.shape) != ref_shape or t.dtype != ref_dtype or t.device != ref_device
+            for t in norm_items[1:]
+        ):
+            return None, 0, "mps_unsupported_bias_format"
         key_list = key_z_raw if isinstance(key_z_raw, (list, tuple)) and len(key_z_raw) == spec.n_blocks else z_bias_in
 
         def _build_list() -> Any:
             stacked = torch.stack(
-                [_cast_dt(t[0] if (t.ndim == 4 and int(t.shape[0]) == 1) else t) for t in z_bias_in],
+                [_cast_dt(t) for t in norm_items],
                 dim=0,
             ).contiguous()
             eb_c = _cast_dt(extra_attn_bias) if extra_attn_bias is not None else None
@@ -5660,6 +5947,26 @@ def patch_diffusion_transformer_module(
                         self_mod, orig_sm_shape_ref, sm_cls, oracle_all_same
                     )
 
+            # OpenFold3 DiffusionTransformer masks ConditionedTransition output when
+            # _mask_trans=True (openfold3/core/model/layers/diffusion_transformer.py:187-195,
+            # transition.py:337). Ariax's diff_transformer_fwd does not mask the transition
+            # residual, so decline whenever _mask_trans=True is active with a padded mask.
+            if not (sm_was_none or sm_cls == "all_valid"):
+                from ariax_formers.core.contract import _get_signature
+
+                bind_sig = _get_signature(bind_fn)
+                mask_trans_val = (
+                    kwargs["_mask_trans"]
+                    if "_mask_trans" in kwargs
+                    else (
+                        bind_sig.parameters["_mask_trans"].default
+                        if (bind_sig is not None and "_mask_trans" in bind_sig.parameters)
+                        else None
+                    )
+                )
+                if mask_trans_val is True:
+                    return _decline("masked_transition_unsupported")
+
             op_flags = int(OpFlag.SINGLE_APB | OpFlag.SINGLE_ADALN | OpFlag.TRANS_SWIGLU)
             if spec.is_double_gated:
                 op_flags |= int(OpFlag.BOLTZGEN_DOUBLE_GATE)
@@ -5675,9 +5982,20 @@ def patch_diffusion_transformer_module(
             eff_fusion = bool(kwargs.get("enable_efficient_fusion", False))
             if spec.precomputed_bias:
                 op_flags |= int(OpFlag.SINGLE_PRECOMPUTED_BIAS)
+                z_bias_src = orig_z_bias
+                if (
+                    a_in.device.type == "mps"
+                    and isinstance(orig_z_bias, torch.Tensor)
+                    and orig_z_bias.ndim == 3
+                ):
+                    z3_sh = tuple(int(d) for d in orig_z_bias.shape)
+                    if z3_sh == (spec.h_s, seq_len, seq_len):
+                        if z3_sh == (seq_len, seq_len, spec.n_blocks * spec.h_s):
+                            return _decline("mps_unsupported_bias_format")
+                        z_bias_src = orig_z_bias.unsqueeze(0).expand(spec.n_blocks, -1, -1, -1)
                 z_bias_norm, extra_bias_flags, bias_reason = _normalize_diff_precomputed_bias(
                     self_mod,
-                    orig_z_bias,
+                    z_bias_src,
                     spec,
                     seq_len,
                     extra_attn_bias=orig_extra_bias,
@@ -5774,6 +6092,135 @@ def patch_diffusion_transformer_module(
                     s_cond_arg = s_base.expand(b_samples, -1, -1).contiguous()
             elif tuple(int(d) for d in s_cond_in.shape[:-1]) != tuple(int(d) for d in a_in.shape[:-1]):
                 return _decline("s_cond_shape_mismatch")
+
+            if a_in.device.type == "mps":
+                if (
+                    self_mod.training
+                    or _autograd_active(torch)
+                    or (bool(torch.is_grad_enabled()) and (a_in.requires_grad or s_cond_arg.requires_grad))
+                ):
+                    return _decline("mps_training_or_grad_disabled")
+                if spec.is_double_gated or spec.has_qk_norm or spec.has_post_lnorm or orig_extra_bias is not None:
+                    return _decline("mps_diff_variant_unsupported")
+                if a_in.dtype != s_cond_arg.dtype or a_in.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                    return _decline("mps_dtype_mismatch")
+                mps_decline_reason: str | None = None
+                mps_out: Any = None
+                a_sq_m = a_in.ndim == 2
+                try:
+                    from ariax_formers.metal import _mps_dispatch
+
+                    a_m = a_in.unsqueeze(0) if a_sq_m else a_in
+                    s_m = s_cond_arg.unsqueeze(0) if s_cond_arg.ndim == 2 else s_cond_arg
+                    z_raw_m = None
+                    hbias_m = None
+                    if not spec.precomputed_bias:
+                        z_raw_m = _materialize_raw_z()
+                    elif not isinstance(z_bias_in, torch.Tensor):
+                        mps_decline_reason = "mps_unsupported_bias_format"
+                    else:
+                        hbias_m = z_bias_in
+                        h_sh = tuple(int(d) for d in hbias_m.shape)
+                        bsz_m = int(a_m.shape[0])
+                        if h_sh == (spec.h_s, seq_len, seq_len):
+                            hbias_m = hbias_m.unsqueeze(0).expand(
+                                spec.n_blocks, -1, -1, -1
+                            ).contiguous()
+                            h_sh = tuple(int(d) for d in hbias_m.shape)
+                        elif (
+                            isinstance(orig_z_bias, (list, tuple))
+                            and len(orig_z_bias) == spec.n_blocks
+                            and h_sh == (spec.n_blocks, bsz_m, spec.h_s, seq_len, seq_len)
+                            and all(
+                                isinstance(t, torch.Tensor)
+                                and t.ndim == 4
+                                and tuple(int(d) for d in t.shape) == (bsz_m, spec.h_s, seq_len, seq_len)
+                                for t in orig_z_bias
+                            )
+                        ):
+                            hbias_m = hbias_m.permute(1, 0, 2, 3, 4).contiguous()
+                            h_sh = tuple(int(d) for d in hbias_m.shape)
+                        if h_sh not in (
+                            (spec.n_blocks, spec.h_s, seq_len, seq_len),
+                            (bsz_m, spec.n_blocks, spec.h_s, seq_len, seq_len),
+                        ):
+                            mps_decline_reason = "mps_unsupported_bias_format"
+                        elif hbias_m.device != a_m.device or hbias_m.dtype != a_m.dtype:
+                            mps_decline_reason = "mps_unsupported_bias_format"
+                        else:
+                            hbias_m = hbias_m.contiguous()
+                    if mps_decline_reason is None:
+                        layers_m = _get_layers(self_mod)
+                        stack_ln_z_m = _get_norm(self_mod, _DIFF_LN_Z_ATTRS) if spec.has_stacked_ln_z else None
+                        for blk_m in (layers_m or ()):
+                            attn_m = _get_sub(blk_m, _DIFF_ATTN_ATTRS)
+                            trans_m = _get_sub(blk_m, _DIFF_TRANS_ATTRS)
+                            if attn_m is None or trans_m is None:
+                                mps_decline_reason = "mps_unsupported_norm"
+                                break
+                            if not spec.precomputed_bias:
+                                ln_z_m, _ = _get_apb_z_norm_and_linear(attn_m, _DIFF_Z_ATTRS)
+                                eff_ln_z_m = ln_z_m if ln_z_m is not None else stack_ln_z_m
+                                if (
+                                    eff_ln_z_m is not None
+                                    and getattr(eff_ln_z_m, "weight", None) is None
+                                    and not _is_verified_layernorm(eff_ln_z_m)
+                                ):
+                                    mps_decline_reason = "mps_unsupported_norm"
+                                    break
+                            a_ad_m, _a_og_m, _ = _resolve_diff_adaln_and_og(blk_m, attn_m)
+                            t_ad_m = _get_adaln_sub(trans_m, _DIFF_ADALN_ATTRS)
+                            for ad_m in (a_ad_m, t_ad_m):
+                                ln_s_m = _get_norm(ad_m, _DIFF_LN_S_ATTRS) if ad_m is not None else None
+                                if (
+                                    ln_s_m is not None
+                                    and getattr(ln_s_m, "weight", None) is None
+                                    and not _is_verified_layernorm(ln_s_m)
+                                ):
+                                    mps_decline_reason = "mps_unsupported_norm"
+                                    break
+                            if mps_decline_reason is not None:
+                                break
+                    if mps_decline_reason is None:
+                        sm_m = None if sm_was_none else seq_mask_in
+                        if isinstance(sm_m, torch.Tensor) and sm_m.dtype != torch.float32:
+                            sm_m = sm_m.to(dtype=torch.float32)
+                        mps_out = _mps_dispatch.dispatch_plugin_diff_transformer(
+                            self_mod,
+                            a_m,
+                            s_m,
+                            weights=_extract_diff_transformer_tensors(
+                                self_mod, spec, synthesize_parameterless_ln=True
+                            ),
+                            n_blocks=spec.n_blocks,
+                            n_heads=spec.h_s,
+                            head_dim=spec.d_s,
+                            z=z_raw_m,
+                            hoisted_bias=hbias_m,
+                            seq_mask=sm_m,
+                            is_double_gated=spec.is_double_gated,
+                            has_qk_norm=spec.has_qk_norm,
+                            has_post_lnorm=spec.has_post_lnorm,
+                            eps=spec.eps_norm,
+                        )
+                except Exception:
+                    mps_out = None
+                if mps_decline_reason is not None:
+                    return _decline(mps_decline_reason)
+                if mps_out is None:
+                    return _decline("mps_unsupported")
+                out_m = mps_out.squeeze(0) if a_sq_m else mps_out
+                out_m = _restore_tensor_dtype(out_m, orig_a_dtype)
+                out_m = maybe_verify_output(
+                    plugin_name,
+                    op_name,
+                    self_mod,
+                    lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
+                    out_m,
+                )
+                if not is_verify_declined(plugin_name, op_name, self_mod):
+                    record_dispatch(plugin_name, op_name, "mps")
+                return out_m
 
             eff_arch = _resolve_cuda_arch_for_device(a_in.device)
             if eff_arch is None:
@@ -6292,8 +6739,8 @@ def _extract_atom_transformer_tensors(mod: Any, spec: AtomTransformerSpec) -> di
             out[f"{p}.ct.ba.w"] = trans.b_to_a.weight
         else:
             _extract_transition(out, f"{p}.ct", trans)
-        _put_linear(out, f"{p}.ct.og", _get_og_linear(trans))
-        t_adaln = _get_sub(trans, _DIFF_ADALN_ATTRS)
+        _put_linear(out, f"{p}.ct.og", _get_og_linear(trans, _DIFF_TRANS_OG_ATTRS))
+        t_adaln = _get_adaln_sub(trans, _DIFF_ADALN_ATTRS)
         if t_adaln is not None:
             _extract_diff_adaln(out, f"{p}.ct.adaln", t_adaln)
         post_ln = _extract_post_lnorm(blk)
@@ -6784,6 +7231,72 @@ def patch_module(
                 )
                 if not dtype_ok:
                     return _decline(op_name, dt_reason)
+                if z_in.device.type == "mps":
+                    if (
+                        self_mod.training
+                        or _autograd_active(torch)
+                        or (bool(torch.is_grad_enabled()) and (z_in.requires_grad or s_in.requires_grad))
+                    ):
+                        return _decline(op_name, "mps_training_or_grad_disabled")
+                    layers_pf_m = _get_layers(self_mod)
+                    blk0_m = layers_pf_m[0] if layers_pf_m is not None else None
+                    is_fp32_seq_m = blk0_m is not None and _is_boltz_fp32_seq_pairformer(self_mod, blk0_m)
+                    if (
+                        (is_fp32_seq_m and z_in.dtype in (torch.bfloat16, torch.float16))
+                        or (s_in.dtype == torch.float32 and z_in.dtype in (torch.bfloat16, torch.float16))
+                        or (s_in.dtype != z_in.dtype)
+                    ):
+                        return _decline(op_name, "mps_fp32_seq_unsupported")
+                    _mps_mask_flags, mps_mask_class = _resolve_op_mask_flags_and_class(
+                        pair_mask=pair_mask,
+                        seq_mask=seq_mask,
+                        pair_mask_was_none=pm_was_none,
+                        seq_mask_was_none=sm_was_none,
+                        assume_all_valid_mask=assume_all_valid_mask,
+                        has_seq_mask=True,
+                        allow_uncached_inference_scan=True,
+                    )
+                    if not _is_pair_mask_supported_for_native(mps_mask_class):
+                        return _decline(op_name, f"mask:{mps_mask_class}")
+                    if mps_mask_class != "all_valid" and _has_fully_masked_attention_row(
+                        pair_mask, None if sm_was_none else seq_mask
+                    ):
+                        return _decline(op_name, "mask:fully_masked_row")
+                    try:
+                        from ariax_formers.metal import _mps_dispatch
+
+                        mps_res = _mps_dispatch.dispatch_plugin_pair_stack(
+                            "pairformer",
+                            self_mod,
+                            {"s": s_in, "z": z_in, "pair_mask": pair_mask, "seq_mask": seq_mask},
+                            weights=_extract_boltz2_tensors(self_mod, spec),
+                            n_blocks=spec.n_blocks,
+                            op_flags=slab_op_flags,
+                            h_tri=spec.h_tri,
+                            d_tri=spec.d_tri,
+                            h_s=spec.h_s,
+                            d_s=spec.d_s,
+                            eps=spec.eps_norm,
+                            norm_has_offset=spec.norm_has_offset,
+                            attn_mask_bias=-1e6,
+                        )
+                    except Exception:
+                        mps_res = None
+                    if mps_res is None:
+                        return _decline(op_name, "mps_unsupported")
+                    s_out_m, z_out_m = mps_res
+                    s_out_m = _restore_tensor_dtype(s_out_m, orig_s_dt)
+                    z_out_m = _restore_tensor_dtype(z_out_m, orig_z_dt)
+                    out_m = maybe_verify_output(
+                        "boltz2",
+                        op_name,
+                        self_mod,
+                        lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
+                        (s_out_m, z_out_m),
+                    )
+                    if not is_verify_declined("boltz2", op_name, self_mod):
+                        record_dispatch("boltz2", op_name, "mps")
+                    return out_m
                 eff_arch = _resolve_cuda_arch_for_device(z_in.device)
                 if eff_arch is None:
                     return _decline(op_name, "unsupported_cuda_arch")
@@ -7066,6 +7579,55 @@ def patch_module(
                 )
                 if not dtype_ok:
                     return _decline(op_name, dt_reason)
+                if z_in.device.type == "mps":
+                    if (
+                        self_mod.training
+                        or _autograd_active(torch)
+                        or (bool(torch.is_grad_enabled()) and z_in.requires_grad)
+                    ):
+                        return _decline(op_name, "mps_training_or_grad_disabled")
+                    _mps_mask_flags, mps_mask_class = _resolve_op_mask_flags_and_class(
+                        pair_mask=pair_mask,
+                        pair_mask_was_none=pm_was_none,
+                        assume_all_valid_mask=assume_all_valid_mask,
+                        allow_separable_padded=False,
+                        allow_uncached_inference_scan=True,
+                    )
+                    if not _is_pair_mask_supported_for_native(mps_mask_class):
+                        return _decline(op_name, f"mask:{mps_mask_class}")
+                    if mps_mask_class != "all_valid" and _has_fully_masked_attention_row(pair_mask):
+                        return _decline(op_name, "mask:fully_masked_row")
+                    try:
+                        from ariax_formers.metal import _mps_dispatch
+
+                        mps_res = _mps_dispatch.dispatch_plugin_pair_stack(
+                            "pair_only",
+                            self_mod,
+                            {"z": z_in, "pair_mask": pair_mask},
+                            weights=_extract_boltz2_tensors(self_mod, spec),
+                            n_blocks=spec.n_blocks,
+                            op_flags=slab_op_flags,
+                            h_tri=spec.h_tri,
+                            d_tri=spec.d_tri,
+                            eps=spec.eps_norm,
+                            norm_has_offset=spec.norm_has_offset,
+                            attn_mask_bias=-1e6,
+                        )
+                    except Exception:
+                        mps_res = None
+                    if mps_res is None:
+                        return _decline(op_name, "mps_unsupported")
+                    z_out_m = _restore_tensor_dtype(mps_res, orig_z_dt)
+                    out_m = maybe_verify_output(
+                        "boltz2",
+                        op_name,
+                        self_mod,
+                        lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
+                        z_out_m,
+                    )
+                    if not is_verify_declined("boltz2", op_name, self_mod):
+                        record_dispatch("boltz2", op_name, "mps")
+                    return out_m
                 eff_arch = _resolve_cuda_arch_for_device(z_in.device)
                 if eff_arch is None:
                     return _decline(op_name, "unsupported_cuda_arch")
@@ -7228,6 +7790,73 @@ def patch_module(
             )
             if not dtype_ok:
                 return _decline(op_name, dt_reason)
+            if z_in.device.type == "mps":
+                if (
+                    self_mod.training
+                    or _autograd_active(torch)
+                    or (bool(torch.is_grad_enabled()) and (z_in.requires_grad or m_in.requires_grad))
+                ):
+                    return _decline(op_name, "mps_training_or_grad_disabled")
+                if m_in.dtype != z_in.dtype or z_in.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                    return _decline(op_name, "mps_dtype_mismatch")
+                _mps_mask_flags, mps_mask_class = _resolve_op_mask_flags_and_class(
+                    pair_mask=pair_mask,
+                    msa_mask=msa_mask,
+                    pair_mask_was_none=pm_was_none,
+                    msa_mask_was_none=mm_was_none,
+                    assume_all_valid_mask=assume_all_valid_mask,
+                    has_msa_mask=True,
+                    allow_separable_padded=False,
+                    allow_uncached_inference_scan=True,
+                )
+                if not _is_combined_all_valid_mask_flags(_mps_mask_flags, mps_mask_class):
+                    return _decline(
+                        op_name,
+                        f"mask:{mps_mask_class if mps_mask_class != 'all_valid' else 'msa_not_all_valid'}",
+                    )
+                try:
+                    from ariax_formers.metal import _mps_dispatch
+
+                    is_swiglu_m = bool(slab_op_flags & int(getattr(OpFlag, "TRANS_SWIGLU", 0)))
+                    mps_res = _mps_dispatch.dispatch_plugin_msa_stack(
+                        self_mod,
+                        m_in,
+                        z_in,
+                        weights=_extract_boltz2_tensors(self_mod, spec),
+                        n_blocks=spec.n_blocks,
+                        h_pwa=spec.h_msa,
+                        d_pwa=spec.d_msa,
+                        h_tri=spec.h_tri,
+                        d_tri=spec.d_tri,
+                        msa_mask=None if mm_was_none else msa_mask,
+                        pair_mask=None if pm_was_none else pair_mask,
+                        opm_after_pwa=bool(slab_op_flags & int(getattr(OpFlag, "MSA_OPM_AFTER_PWA", 0))),
+                        skip_last_msa=bool(slab_op_flags & int(getattr(OpFlag, "MSA_SKIP_LAST_M_UPDATE", 0))),
+                        opm_bias_after_mean=bool(slab_op_flags & int(getattr(OpFlag, "OPM_BIAS_AFTER_MEAN", 0))),
+                        pair_is_relu=not is_swiglu_m,
+                        msa_is_relu=not is_swiglu_m,
+                        norm_has_offset=spec.norm_has_offset,
+                        eps=spec.eps_norm,
+                        opm_eps=1e-3,
+                    )
+                except Exception:
+                    mps_res = None
+                if mps_res is None:
+                    return _decline(op_name, "mps_unsupported")
+                m_out_m, z_out_m = mps_res
+                z_out_m = _restore_tensor_dtype(z_out_m, orig_z_dt)
+                m_out_m = _restore_tensor_dtype(m_out_m, orig_m_dt)
+                cand_out_m = z_out_m if dict_call else (z_out_m, m_out_m)
+                out_m = maybe_verify_output(
+                    "boltz2",
+                    op_name,
+                    self_mod,
+                    lambda: _invoke_orig_attr(orig_attr, orig_kind, self_mod, args, sanitize_verify_kwargs(kwargs)),
+                    cand_out_m,
+                )
+                if not is_verify_declined("boltz2", op_name, self_mod):
+                    record_dispatch("boltz2", op_name, "mps")
+                return out_m
             eff_arch = _resolve_cuda_arch_for_device(z_in.device)
             if eff_arch is None:
                 return _decline(op_name, "unsupported_cuda_arch")

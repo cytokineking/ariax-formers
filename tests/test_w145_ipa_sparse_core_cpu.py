@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification tests for Wave 14.5-B / Wave 15.3 IPA & Sparse-Edge core fixes."""
 from __future__ import annotations
 
@@ -479,6 +479,8 @@ def test_bwd_removes_broken_silent_fallthrough(monkeypatch: pytest.MonkeyPatch) 
 
 def test_real_openfold_point_projection_and_bf16_autocast(monkeypatch: pytest.MonkeyPatch) -> None:
     """Real 2-arg OpenFold PointProjection(s, r) matches stock F+B and casts geometry to FP32 under BF16 autocast."""
+    from ariax_formers.torch import ipa_ops
+
     monkeypatch.setattr(ipa_models, "native_trunk_enabled", lambda: True)
 
     class PointProjection(nn.Module):
@@ -565,14 +567,14 @@ def test_real_openfold_point_projection_and_bf16_autocast(monkeypatch: pytest.Mo
 
         # BF16 autocast must cast q_pts, k_pts, v_pts, rot, trans, hw to FP32 and align z/pair_bias to BF16.
         captured: dict[str, tuple[torch.dtype, ...]] = {}
-        orig_ipa = ipa_models.invariant_point_attention
+        orig_ipa = ipa_ops.invariant_point_attention
 
         def _spy_ipa(q_s, k_s, v_s, q_pts, k_pts, v_pts, rot_, trans_, hw_, **kw):
             captured["geom"] = (q_pts.dtype, k_pts.dtype, v_pts.dtype, rot_.dtype, trans_.dtype, hw_.dtype)
             captured["io"] = (q_s.dtype, k_s.dtype, v_s.dtype, kw["pair_bias"].dtype, kw["z"].dtype)
             return orig_ipa(q_s, k_s, v_s, q_pts, k_pts, v_pts, rot_, trans_, hw_, **kw)
 
-        monkeypatch.setattr(ipa_models, "invariant_point_attention", _spy_ipa)
+        monkeypatch.setattr(ipa_ops, "invariant_point_attention", _spy_ipa)
         with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
             out_ac = mod(s.detach(), z.detach(), (rot.to(torch.bfloat16), tr.to(torch.bfloat16)))
         assert torch.isfinite(out_ac).all()

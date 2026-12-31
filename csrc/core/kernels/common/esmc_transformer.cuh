@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Fused CUDA kernels & launchers for ESMC-300M / ESMC-600M / ESMC-6B / ESM2-3B
 // (and arbitrary d_model % 64 == 0, head_dim == 64):

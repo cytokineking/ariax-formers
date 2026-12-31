@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Native Apple Silicon Metal 3/4 compute shaders for ariax-formers.
 // Native Metal compute implementation: FP32 accumulation for BF16/FP16 ops, strict
@@ -93,6 +93,43 @@ inline float afm_tg_sum(threadgroup float* scratch, float val, uint tid, uint nt
     return out;
 }
 
+// Fast exact 32-bit unsigned division using FP32 reciprocal for n, d < 2^24
+// (eliminates 64-bit integer divisions and inner-loop integer division).
+inline uint lf_udiv_inv(uint n, uint d, float inv_d) {
+    if (n < 16777216u && d < 16777216u) {
+        uint q = uint(float(n) * inv_d);
+        while (q * d > n) --q;
+        while (n - q * d >= d) ++q;
+        return q;
+    }
+    return n / d;
+}
+
+inline uint lf_udiv(uint n, uint d) {
+    return lf_udiv_inv(n, d, 1.0f / float(d));
+}
+
+// Register-only interleaved RoPE for D=64 (zero threadgroup SRAM, zero barrier hazard).
+inline void afm_rope_interleaved_d64_reg(
+    thread float& v0,
+    thread float& v1,
+    uint pos,
+    uint lane,
+    threadgroup const float* inv_f_tg)
+{
+    float p0_other = simd_shuffle_xor(v0, 1u);
+    float p1_other = simd_shuffle_xor(v1, 1u);
+    float f0 = float(pos) * inv_f_tg[lane >> 1u];
+    float c0 = cos(f0);
+    float s0 = sin(f0);
+    float f1 = float(pos) * inv_f_tg[(lane >> 1u) + 16u];
+    float c1 = cos(f1);
+    float s1 = sin(f1);
+    bool is_odd = (lane & 1u) != 0u;
+    v0 = is_odd ? (p0_other * s0 + v0 * c0) : (v0 * c0 - p0_other * s0);
+    v1 = is_odd ? (p1_other * s1 + v1 * c1) : (v1 * c1 - p1_other * s1);
+}
+
 // ---------------------------------------------------------------------------
 // Op 1: Fused LayerNorm + SwiGLU PairTransition (simdgroup_matrix fast path)
 //   out[m, c] = (sum_h silu(x_norm[m] . wg[h]) * (x_norm[m] . wv[h]) * wd[c, h])
@@ -143,8 +180,9 @@ inline void pair_swiglu_simdgroup_impl(
     const bool has_ln = (p.flags & 1u) != 0u;
     const bool has_bias = (p.flags & 2u) != 0u;
     const bool has_res = (p.flags & 4u) != 0u;
+    const bool has_ln_beta = (p.flags & 8u) != 0u;
 
-    // Stage 1: Cooperative load + LayerNorm into tg_x[BM, C_PAD] (zero-padded).
+    // Stage 1: Cooperative load + two-pass LayerNorm into tg_x[BM, C_PAD] (zero-padded).
     // 128 threads, 32 rows => 4 threads per row, each thread handles up to 32 cols.
     {
         uint row = tid >> 2u;     // 0..31
@@ -152,29 +190,35 @@ inline void pair_swiglu_simdgroup_impl(
         uint m_idx = m_base + row;
         float vals[32];
         float sum = 0.0f;
-        float sum_sq = 0.0f;
         if (m_idx < p.M) {
             device const T* x_row = x + ulong(m_idx) * ulong(p.C);
             for (uint t = 0u; t < 32u; ++t) {
                 uint c = lane4 + (t << 2u);
                 float v = (c < p.C) ? float(x_row[c]) : 0.0f;
                 vals[t] = v;
-                if (c < p.C) {
-                    sum += v;
-                    sum_sq += v * v;
-                }
+                if (c < p.C) sum += v;
             }
         } else {
             for (uint t = 0u; t < 32u; ++t) vals[t] = 0.0f;
         }
-        // Reduce across 4 lanes using simd_shuffle_xor
+        // Pass 1: mean across 4 lanes using simd_shuffle_xor
         sum += simd_shuffle_xor(sum, 1u);
         sum += simd_shuffle_xor(sum, 2u);
+        float mean = has_ln ? (sum * p.inv_C) : 0.0f;
+        // Pass 2: centered variance across 4 lanes (eliminates catastrophic cancellation)
+        float sum_sq = 0.0f;
+        if (has_ln && m_idx < p.M) {
+            for (uint t = 0u; t < 32u; ++t) {
+                uint c = lane4 + (t << 2u);
+                if (c < p.C) {
+                    float dv = vals[t] - mean;
+                    sum_sq += dv * dv;
+                }
+            }
+        }
         sum_sq += simd_shuffle_xor(sum_sq, 1u);
         sum_sq += simd_shuffle_xor(sum_sq, 2u);
-        float mean = has_ln ? (sum * p.inv_C) : 0.0f;
-        float var = has_ln ? max(sum_sq * p.inv_C - mean * mean, 0.0f) : 1.0f;
-        float rstd = has_ln ? rsqrt(var + p.eps) : 1.0f;
+        float rstd = has_ln ? rsqrt(sum_sq * p.inv_C + p.eps) : 1.0f;
 
         threadgroup float* dst = tg_x + row * C_PAD;
         for (uint t = 0u; t < 32u; ++t) {
@@ -182,7 +226,7 @@ inline void pair_swiglu_simdgroup_impl(
             if (c < p.C && m_idx < p.M) {
                 float v = vals[t];
                 if (has_ln) {
-                    v = (v - mean) * rstd * ln_gamma[c] + ln_beta[c];
+                    v = (v - mean) * rstd * ln_gamma[c] + (has_ln_beta ? ln_beta[c] : 0.0f);
                 }
                 dst[c] = v;
             } else {
@@ -195,6 +239,7 @@ inline void pair_swiglu_simdgroup_impl(
     // Stage 2: Accumulate output tiles in registers (each simdgroup owns 8 rows x C_PAD cols).
     const uint r0 = sg_id * 8u;
     simdgroup_float8x8 out_acc[C_TILES];
+    _Pragma("clang loop unroll(full)")
     for (uint cb = 0u; cb < C_TILES; ++cb) {
         out_acc[cb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
@@ -202,6 +247,7 @@ inline void pair_swiglu_simdgroup_impl(
     for (uint h0 = 0u; h0 < p.H; h0 += BH) {
         simdgroup_float8x8 g_acc[4];
         simdgroup_float8x8 v_acc[4];
+        _Pragma("clang loop unroll(full)")
         for (uint hb = 0u; hb < 4u; ++hb) {
             g_acc[hb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             v_acc[hb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -211,8 +257,8 @@ inline void pair_swiglu_simdgroup_impl(
         for (uint k0 = 0u; k0 < p.C; k0 += BK) {
             // Load transposed w_gate[h0..h0+BH, k0..k0+BK] -> tg_w[BK, BH]
             for (uint idx = tid; idx < BK * BH; idx += 128u) {
-                uint kk = idx / BH;
-                uint hh = idx % BH;
+                uint kk = idx >> 5u;
+                uint hh = idx & 31u;
                 uint gk = k0 + kk;
                 uint gh = h0 + hh;
                 tg_w[idx] = (gk < p.C && gh < p.H)
@@ -224,6 +270,7 @@ inline void pair_swiglu_simdgroup_impl(
             for (uint kk = 0u; kk < kk_lim; ++kk) {
                 simdgroup_float8x8 a;
                 simdgroup_load(a, tg_x + r0 * C_PAD + k0 + kk * 8u, C_PAD);
+                _Pragma("clang loop unroll(full)")
                 for (uint hb = 0u; hb < 4u; ++hb) {
                     simdgroup_float8x8 b;
                     simdgroup_load(b, tg_w + (kk * 8u) * BH + hb * 8u, BH);
@@ -234,8 +281,8 @@ inline void pair_swiglu_simdgroup_impl(
 
             // Load transposed w_value[h0..h0+BH, k0..k0+BK] -> tg_w[BK, BH]
             for (uint idx = tid; idx < BK * BH; idx += 128u) {
-                uint kk = idx / BH;
-                uint hh = idx % BH;
+                uint kk = idx >> 5u;
+                uint hh = idx & 31u;
                 uint gk = k0 + kk;
                 uint gh = h0 + hh;
                 tg_w[idx] = (gk < p.C && gh < p.H)
@@ -246,6 +293,7 @@ inline void pair_swiglu_simdgroup_impl(
             for (uint kk = 0u; kk < kk_lim; ++kk) {
                 simdgroup_float8x8 a;
                 simdgroup_load(a, tg_x + r0 * C_PAD + k0 + kk * 8u, C_PAD);
+                _Pragma("clang loop unroll(full)")
                 for (uint hb = 0u; hb < 4u; ++hb) {
                     simdgroup_float8x8 b;
                     simdgroup_load(b, tg_w + (kk * 8u) * BH + hb * 8u, BH);
@@ -256,6 +304,7 @@ inline void pair_swiglu_simdgroup_impl(
         }
 
         // Fused SwiGLU strictly in registers — zero DRAM traffic!
+        _Pragma("clang loop unroll(full)")
         for (uint hb = 0u; hb < 4u; ++hb) {
             thread auto& ge = g_acc[hb].thread_elements();
             thread auto& ve = v_acc[hb].thread_elements();
@@ -270,7 +319,7 @@ inline void pair_swiglu_simdgroup_impl(
         if (h0 + BH > p.H) {
             uint h_valid = p.H - h0;
             for (uint idx = tid; idx < BM * BH; idx += 128u) {
-                uint hh = idx % BH;
+                uint hh = idx & 31u;
                 if (hh >= h_valid) tg_h[idx] = 0.0f;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -280,8 +329,8 @@ inline void pair_swiglu_simdgroup_impl(
         // Load w_down transposed in chunks of BC=32 columns -> tg_w[BH, 32]
         for (uint c0 = 0u; c0 < p.C; c0 += 32u) {
             for (uint idx = tid; idx < BH * 32u; idx += 128u) {
-                uint hh = idx / 32u;
-                uint cc = idx % 32u;
+                uint hh = idx >> 5u;
+                uint cc = idx & 31u;
                 uint gh = h0 + hh;
                 uint gc = c0 + cc;
                 tg_w[idx] = (gh < p.H && gc < p.C)
@@ -291,16 +340,32 @@ inline void pair_swiglu_simdgroup_impl(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             uint c_tiles_chunk = min(4u, c_blocks - (c0 >> 3u));
             uint h_tiles_chunk = min(4u, ((p.H - h0) + 7u) >> 3u);
-            for (uint hb = 0u; hb < h_tiles_chunk; ++hb) {
-                simdgroup_float8x8 a;
-                simdgroup_load(a, tg_h + r0 * BH + hb * 8u, BH);
-                for (uint cb = 0u; cb < c_tiles_chunk; ++cb) {
-                    simdgroup_float8x8 b;
-                    simdgroup_load(b, tg_w + (hb * 8u) * 32u + cb * 8u, 32u);
-                    uint out_cb = (c0 >> 3u) + cb;
-                    simdgroup_multiply_accumulate(out_acc[out_cb], a, b, out_acc[out_cb]);
-                }
+            #define AFM_SG_DOWN_CHUNK(BASE_CB)                                            \
+                do {                                                                      \
+                    _Pragma("clang loop unroll(full)")                                    \
+                    for (uint hb = 0u; hb < 4u; ++hb) {                                   \
+                        if (hb < h_tiles_chunk) {                                         \
+                            simdgroup_float8x8 a;                                         \
+                            simdgroup_load(a, tg_h + r0 * BH + hb * 8u, BH);              \
+                            _Pragma("clang loop unroll(full)")                            \
+                            for (uint cb = 0u; cb < 4u; ++cb) {                           \
+                                if (cb < c_tiles_chunk) {                                 \
+                                    simdgroup_float8x8 b;                                 \
+                                    simdgroup_load(b, tg_w + (hb * 8u) * 32u + cb * 8u, 32u); \
+                                    simdgroup_multiply_accumulate(                        \
+                                        out_acc[(BASE_CB) + cb], a, b, out_acc[(BASE_CB) + cb]); \
+                                }                                                         \
+                            }                                                             \
+                        }                                                                 \
+                    }                                                                     \
+                } while (0)
+            switch (c0 >> 5u) {
+                case 0u: AFM_SG_DOWN_CHUNK(0u);  break;
+                case 1u: AFM_SG_DOWN_CHUNK(4u);  break;
+                case 2u: AFM_SG_DOWN_CHUNK(8u);  break;
+                default: AFM_SG_DOWN_CHUNK(12u); break;
             }
+            #undef AFM_SG_DOWN_CHUNK
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -308,14 +373,26 @@ inline void pair_swiglu_simdgroup_impl(
     // Stage 3: Store out_acc through tg_h buffer (reusing 32x32 slice) with bias + residual.
     for (uint c0 = 0u; c0 < p.C; c0 += 32u) {
         uint c_tiles_chunk = min(4u, c_blocks - (c0 >> 3u));
-        for (uint cb = 0u; cb < c_tiles_chunk; ++cb) {
-            uint out_cb = (c0 >> 3u) + cb;
-            simdgroup_store(out_acc[out_cb], tg_h + r0 * 32u + cb * 8u, 32u);
+        #define AFM_SG_STORE_CHUNK(BASE_CB)                                               \
+            do {                                                                          \
+                _Pragma("clang loop unroll(full)")                                        \
+                for (uint cb = 0u; cb < 4u; ++cb) {                                       \
+                    if (cb < c_tiles_chunk) {                                             \
+                        simdgroup_store(out_acc[(BASE_CB) + cb], tg_h + r0 * 32u + cb * 8u, 32u); \
+                    }                                                                     \
+                }                                                                         \
+            } while (0)
+        switch (c0 >> 5u) {
+            case 0u: AFM_SG_STORE_CHUNK(0u);  break;
+            case 1u: AFM_SG_STORE_CHUNK(4u);  break;
+            case 2u: AFM_SG_STORE_CHUNK(8u);  break;
+            default: AFM_SG_STORE_CHUNK(12u); break;
         }
+        #undef AFM_SG_STORE_CHUNK
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint idx = tid; idx < BM * 32u; idx += 128u) {
-            uint rr = idx / 32u;
-            uint cc = idx % 32u;
+            uint rr = idx >> 5u;
+            uint cc = idx & 31u;
             uint m_idx = m_base + rr;
             uint gc = c0 + cc;
             if (m_idx < p.M && gc < p.C) {
@@ -354,24 +431,27 @@ inline void pair_swiglu_generic_impl(
     const bool has_ln = (p.flags & 1u) != 0u;
     const bool has_bias = (p.flags & 2u) != 0u;
     const bool has_res = (p.flags & 4u) != 0u;
+    const bool has_ln_beta = (p.flags & 8u) != 0u;
 
     device const T* x_row = x + ulong(m_idx) * ulong(p.C);
     float sum = 0.0f;
-    float sum_sq = 0.0f;
     for (uint c = tid; c < p.C; c += nthreads) {
         float v = float(x_row[c]);
         tg_row[c] = v;
         sum += v;
-        sum_sq += v * v;
     }
     if (has_ln) {
         float tot_sum = afm_tg_sum<float>(tg_red, sum, tid, nthreads);
-        float tot_sq = afm_tg_sum<float>(tg_red, sum_sq, tid, nthreads);
         float mean = tot_sum * p.inv_C;
-        float var = max(tot_sq * p.inv_C - mean * mean, 0.0f);
-        float rstd = rsqrt(var + p.eps);
+        float sum_sq = 0.0f;
         for (uint c = tid; c < p.C; c += nthreads) {
-            tg_row[c] = (tg_row[c] - mean) * rstd * ln_gamma[c] + ln_beta[c];
+            float dv = tg_row[c] - mean;
+            sum_sq += dv * dv;
+        }
+        float tot_sq = afm_tg_sum<float>(tg_red, sum_sq, tid, nthreads);
+        float rstd = rsqrt(tot_sq * p.inv_C + p.eps);
+        for (uint c = tid; c < p.C; c += nthreads) {
+            tg_row[c] = (tg_row[c] - mean) * rstd * ln_gamma[c] + (has_ln_beta ? ln_beta[c] : 0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
@@ -462,8 +542,9 @@ inline void pair_swiglu_fast_impl(
     const bool has_ln = (p.flags & 1u) != 0u;
     const bool has_bias = (p.flags & 2u) != 0u;
     const bool has_res = (p.flags & 4u) != 0u;
+    const bool has_ln_beta = (p.flags & 8u) != 0u;
 
-    // Stage 1: Load + optional FP32 LayerNorm into tg_x[BM, C] stored in native T.
+    // Stage 1: Load + optional two-pass FP32 LayerNorm into tg_x[BM, C] stored in native T.
     // 4 lanes per row (NTHREADS / BM == 4).
     {
         uint row = tid >> 2u;
@@ -471,27 +552,32 @@ inline void pair_swiglu_fast_impl(
         uint m_idx = m_base + row;
         float vals[32];
         float sum = 0.0f;
-        float sum_sq = 0.0f;
         if (m_idx < p.M) {
             device const T* x_row = x + ulong(m_idx) * ulong(p.C);
             for (uint d = lane4, t = 0u; d < p.C; d += 4u, ++t) {
                 float v = float(x_row[d]);
                 vals[t] = v;
                 sum += v;
-                sum_sq += v * v;
             }
         }
         sum += simd_shuffle_xor(sum, 1u);
         sum += simd_shuffle_xor(sum, 2u);
+        float mean = has_ln ? (sum * p.inv_C) : 0.0f;
+        float sum_sq = 0.0f;
+        if (has_ln && m_idx < p.M) {
+            for (uint d = lane4, t = 0u; d < p.C; d += 4u, ++t) {
+                float dv = vals[t] - mean;
+                sum_sq += dv * dv;
+            }
+        }
         sum_sq += simd_shuffle_xor(sum_sq, 1u);
         sum_sq += simd_shuffle_xor(sum_sq, 2u);
-        float mean = has_ln ? (sum * p.inv_C) : 0.0f;
-        float rstd = has_ln ? rsqrt(max(sum_sq * p.inv_C - mean * mean, 0.0f) + p.eps) : 1.0f;
+        float rstd = has_ln ? rsqrt(sum_sq * p.inv_C + p.eps) : 1.0f;
         threadgroup T* dst = tg_x + row * p.C;
         if (m_idx < p.M) {
             for (uint d = lane4, t = 0u; d < p.C; d += 4u, ++t) {
                 float v = vals[t];
-                if (has_ln) v = (v - mean) * rstd * ln_gamma[d] + ln_beta[d];
+                if (has_ln) v = (v - mean) * rstd * ln_gamma[d] + (has_ln_beta ? ln_beta[d] : 0.0f);
                 dst[d] = T(v);
             }
         } else {
@@ -504,13 +590,15 @@ inline void pair_swiglu_fast_impl(
     // and transpose=false hardware simdgroup_load!).
     const uint r0 = sg_id * 8u;
     simdgroup_matrix<float, 8, 8> out_acc[C_TILES];
-    for (uint cb = 0u; cb < c_tiles_act; ++cb) {
+    _Pragma("clang loop unroll(full)")
+    for (uint cb = 0u; cb < C_TILES; ++cb) {
         out_acc[cb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
     for (uint h0 = 0u; h0 < p.H; h0 += TILE) {
         simdgroup_matrix<float, 8, 8> g_acc[4];
         simdgroup_matrix<float, 8, 8> v_acc[4];
+        _Pragma("clang loop unroll(full)")
         for (uint j = 0u; j < 4u; ++j) {
             g_acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             v_acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -526,9 +614,11 @@ inline void pair_swiglu_fast_impl(
                 tg_wv[dst] = w_value[src];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
             for (uint kt = 0u; kt < 4u; ++kt) {
                 simdgroup_matrix<T, 8, 8> a;
                 simdgroup_load(a, tg_x + r0 * p.C + k0 + kt * 8u, p.C);
+                _Pragma("clang loop unroll(full)")
                 for (uint j = 0u; j < 4u; ++j) {
                     simdgroup_matrix<T, 8, 8> bg, bv;
                     simdgroup_load(bg, tg_wg + (kt * 8u) * TILE + j * 8u, TILE);
@@ -542,6 +632,7 @@ inline void pair_swiglu_fast_impl(
 
         // Fused SwiGLU in registers -> cast to native T matrix!
         simdgroup_matrix<T, 8, 8> h_mat[4];
+        _Pragma("clang loop unroll(full)")
         for (uint j = 0u; j < 4u; ++j) {
             thread auto& ge = g_acc[j].thread_elements();
             thread auto& ve = v_acc[j].thread_elements();
@@ -558,14 +649,26 @@ inline void pair_swiglu_fast_impl(
                 tg_wg[(hh << 5u) + cc] = w_down[ulong(c0 + cc) * ulong(p.H) + (h0 + hh)];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint cb_base = c0 >> 3u;
-            for (uint j = 0u; j < 4u; ++j) {
-                for (uint ct = 0u; ct < 4u; ++ct) {
-                    simdgroup_matrix<T, 8, 8> wd_t;
-                    simdgroup_load(wd_t, tg_wg + (j * 8u) * TILE + ct * 8u, TILE);
-                    simdgroup_multiply_accumulate(out_acc[cb_base + ct], h_mat[j], wd_t, out_acc[cb_base + ct]);
-                }
+            #define AFM_FAST_DOWN_CHUNK(BASE_CB)                                          \
+                do {                                                                      \
+                    _Pragma("clang loop unroll(full)")                                    \
+                    for (uint j = 0u; j < 4u; ++j) {                                      \
+                        _Pragma("clang loop unroll(full)")                                \
+                        for (uint ct = 0u; ct < 4u; ++ct) {                               \
+                            simdgroup_matrix<T, 8, 8> wd_t;                               \
+                            simdgroup_load(wd_t, tg_wg + (j * 8u) * TILE + ct * 8u, TILE); \
+                            simdgroup_multiply_accumulate(                                \
+                                out_acc[(BASE_CB) + ct], h_mat[j], wd_t, out_acc[(BASE_CB) + ct]); \
+                        }                                                                 \
+                    }                                                                     \
+                } while (0)
+            switch (c0 >> 5u) {
+                case 0u: AFM_FAST_DOWN_CHUNK(0u);  break;
+                case 1u: AFM_FAST_DOWN_CHUNK(4u);  break;
+                case 2u: AFM_FAST_DOWN_CHUNK(8u);  break;
+                default: AFM_FAST_DOWN_CHUNK(12u); break;
             }
+            #undef AFM_FAST_DOWN_CHUNK
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -573,23 +676,26 @@ inline void pair_swiglu_fast_impl(
     // Stage 3: Write outputs (per-simdgroup 8x8 staging in tg_out, zero cross-sg barrier!)
     threadgroup float* sg_buf = tg_out + sg_id * 64u;
     uint lane = tid & 31u;
-    for (uint cb = 0u; cb < c_tiles_act; ++cb) {
-        simdgroup_store(out_acc[cb], sg_buf, 8u);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint idx = lane; idx < 64u; idx += 32u) {
-            uint rr = idx >> 3u;
-            uint cc = idx & 7u;
-            uint m_idx = m_base + r0 + rr;
-            uint gc = cb * 8u + cc;
-            if (m_idx < p.M) {
-                float val = sg_buf[idx];
-                if (has_bias) val += b_down[gc];
-                ulong oidx = ulong(m_idx) * ulong(p.C) + gc;
-                if (has_res) val += float(residual[oidx]);
-                out[oidx] = T(val);
+    _Pragma("clang loop unroll(full)")
+    for (uint cb = 0u; cb < C_TILES; ++cb) {
+        if (cb < c_tiles_act) {
+            simdgroup_store(out_acc[cb], sg_buf, 8u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = lane; idx < 64u; idx += 32u) {
+                uint rr = idx >> 3u;
+                uint cc = idx & 7u;
+                uint m_idx = m_base + r0 + rr;
+                uint gc = cb * 8u + cc;
+                if (m_idx < p.M) {
+                    float val = sg_buf[idx];
+                    if (has_bias) val += b_down[gc];
+                    ulong oidx = ulong(m_idx) * ulong(p.C) + gc;
+                    if (has_res) val += float(residual[oidx]);
+                    out[oidx] = T(val);
+                }
             }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -716,10 +822,10 @@ inline void triattn_fwd_impl(
 
     const uint q_base = tgid.x * BQ;
     const uint blh = tgid.y;
-    const uint h = blh % p.H;
-    const uint bl = blh / p.H;
-    const uint fixed_rc = bl % p.L;
-    const uint b = bl / p.L;
+    const uint bl = lf_udiv(blh, p.H);
+    const uint h = blh - bl * p.H;
+    const uint b = lf_udiv(bl, p.L);
+    const uint fixed_rc = bl - b * p.L;
 
     const uint sg_id = tid >> 5u; // 0..7
     const uint lane = tid & 31u;  // 0..31
@@ -727,6 +833,7 @@ inline void triattn_fwd_impl(
     const bool q_valid = q_idx < p.L;
 
     const uint D = p.D;
+    const float inv_D = 1.0f / float(D);
     const uint ld = D + 1u; // bank-conflict-free stride!
     const uint L = p.L;
     const uint H = p.H;
@@ -756,16 +863,29 @@ inline void triattn_fwd_impl(
     for (uint k0 = 0u; k0 < L; k0 += BK) {
         uint k_lim = min(BK, L - k0);
         // Cooperatively load K and V tile [k_lim, D] into padded FP32 SRAM.
+        // Zero masked key entries before arithmetic so masked NaNs never yield 0 * NaN.
         uint total_elems = k_lim * D;
         for (uint idx = tid; idx < total_elems; idx += 256u) {
-            uint kl = idx / D;
-            uint d = idx % D;
+            uint kl = lf_udiv_inv(idx, D, inv_D);
+            uint d = idx - kl * D;
             uint kj = k0 + kl;
-            ulong off = is_ending
-                ? (b_qkv_base + ulong(kj) * row_stride + ulong(fixed_rc) * hd_stride + ulong(h) * D + d)
-                : (b_qkv_base + ulong(fixed_rc) * row_stride + ulong(kj) * hd_stride + ulong(h) * D + d);
-            k_tg[kl * ld + d] = float(k[off]);
-            v_tg[kl * ld + d] = float(v[off]);
+            bool k_active = true;
+            if (has_mask) {
+                ulong m_off = is_ending
+                    ? (b_mask_base + ulong(kj) * ulong(L) + fixed_rc)
+                    : (b_mask_base + ulong(fixed_rc) * ulong(L) + kj);
+                k_active = mask[m_off] != 0.0f;
+            }
+            if (k_active) {
+                ulong off = is_ending
+                    ? (b_qkv_base + ulong(kj) * row_stride + ulong(fixed_rc) * hd_stride + ulong(h) * D + d)
+                    : (b_qkv_base + ulong(fixed_rc) * row_stride + ulong(kj) * hd_stride + ulong(h) * D + d);
+                k_tg[kl * ld + d] = float(k[off]);
+                v_tg[kl * ld + d] = float(v[off]);
+            } else {
+                k_tg[kl * ld + d] = 0.0f;
+                v_tg[kl * ld + d] = 0.0f;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -810,7 +930,8 @@ inline void triattn_fwd_impl(
                 if (lane < D) {
                     float a0 = acc0 * alpha;
                     for (uint kl = 0u; kl < k_lim; ++kl) {
-                        a0 += sg_p[kl] * v_tg[kl * ld + lane];
+                        float w = sg_p[kl];
+                        if (w != 0.0f) a0 += w * v_tg[kl * ld + lane];
                     }
                     acc0 = a0;
                 }
@@ -818,7 +939,8 @@ inline void triattn_fwd_impl(
                     float a1 = acc1 * alpha;
                     uint d1 = lane + 32u;
                     for (uint kl = 0u; kl < k_lim; ++kl) {
-                        a1 += sg_p[kl] * v_tg[kl * ld + d1];
+                        float w = sg_p[kl];
+                        if (w != 0.0f) a1 += w * v_tg[kl * ld + d1];
                     }
                     acc1 = a1;
                 }
@@ -834,14 +956,20 @@ inline void triattn_fwd_impl(
             ? (b_qkv_base + ulong(q_idx) * row_stride + ulong(fixed_rc) * hd_stride + ulong(h) * D)
             : (b_qkv_base + ulong(fixed_rc) * row_stride + ulong(q_idx) * hd_stride + ulong(h) * D);
         if (lane < D) {
-            float val = acc0 * inv_l;
-            if (has_gate) val *= afm_sigmoid(float(gate[off_base + lane]));
+            float val = 0.0f;
+            if (l_i > 0.0f) {
+                val = acc0 * inv_l;
+                if (has_gate) val *= afm_sigmoid(float(gate[off_base + lane]));
+            }
             out[off_base + lane] = T(val);
         }
         if (lane + 32u < D) {
             uint d1 = lane + 32u;
-            float val = acc1 * inv_l;
-            if (has_gate) val *= afm_sigmoid(float(gate[off_base + d1]));
+            float val = 0.0f;
+            if (l_i > 0.0f) {
+                val = acc1 * inv_l;
+                if (has_gate) val *= afm_sigmoid(float(gate[off_base + d1]));
+            }
             out[off_base + d1] = T(val);
         }
         if (write_lse && lane == 0u) {
@@ -907,7 +1035,17 @@ inline void trimul_in_preproj_impl(
 {
     ulong total = ulong(p.M) * ulong(p.Cm);
     if (ulong(gid) >= total) return;
-    float mval = ((p.flags & 2u) != 0u) ? mask[ulong(gid) / ulong(p.Cm)] : 1.0f;
+    float mval = 1.0f;
+    if ((p.flags & 2u) != 0u) {
+        uint row = lf_udiv_inv(gid, p.Cm, p.inv_Cm);
+        mval = mask[row];
+        // Guard masked entries BEFORE reading/multiplying to avoid 0.0f * NaN.
+        if (mval == 0.0f) {
+            out_a[gid] = T(0.0f);
+            out_b[gid] = T(0.0f);
+            return;
+        }
+    }
     float av = float(a_proj[gid]) * afm_sigmoid(float(ga_proj[gid])) * mval;
     float bv = float(b_proj[gid]) * afm_sigmoid(float(gb_proj[gid])) * mval;
     out_a[gid] = T(av);
@@ -944,19 +1082,33 @@ inline void trimul_in_fused_impl(
     const bool has_bias = (p.flags & 4u) != 0u;
     const bool write_xn = (p.flags & 16u) != 0u;
 
+    const float mval = has_mask ? mask[m_idx] : 1.0f;
+    // Fast masked exit: avoid reading z or multiplying masked values by 0.0f.
+    if (mval == 0.0f && !write_xn) {
+        ulong o_base = ulong(m_idx) * ulong(p.Cm);
+        for (uint j = tid; j < p.Cm; j += nthreads) {
+            out_a[o_base + j] = T(0.0f);
+            out_b[o_base + j] = T(0.0f);
+        }
+        return;
+    }
+
     device const T* z_row = z + ulong(m_idx) * ulong(p.C);
     float sum = 0.0f;
-    float sum_sq = 0.0f;
     for (uint c = tid; c < p.C; c += nthreads) {
         float v = float(z_row[c]);
         tg_xn[c] = v;
         sum += v;
-        sum_sq += v * v;
     }
     float tot_sum = afm_tg_sum<float>(tg_red, sum, tid, nthreads);
-    float tot_sq = afm_tg_sum<float>(tg_red, sum_sq, tid, nthreads);
     float mean = tot_sum * p.inv_C;
-    float rstd = rsqrt(max(tot_sq * p.inv_C - mean * mean, 0.0f) + p.eps);
+    float sum_sq = 0.0f;
+    for (uint c = tid; c < p.C; c += nthreads) {
+        float dv = tg_xn[c] - mean;
+        sum_sq += dv * dv;
+    }
+    float tot_sq = afm_tg_sum<float>(tg_red, sum_sq, tid, nthreads);
+    float rstd = rsqrt(tot_sq * p.inv_C + p.eps);
     for (uint c = tid; c < p.C; c += nthreads) {
         float xn = (tg_xn[c] - mean) * rstd * ln_gamma[c] + ln_beta[c];
         tg_xn[c] = xn;
@@ -964,7 +1116,14 @@ inline void trimul_in_fused_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float mval = has_mask ? mask[m_idx] : 1.0f;
+    if (mval == 0.0f) {
+        ulong o_base = ulong(m_idx) * ulong(p.Cm);
+        for (uint j = tid; j < p.Cm; j += nthreads) {
+            out_a[o_base + j] = T(0.0f);
+            out_b[o_base + j] = T(0.0f);
+        }
+        return;
+    }
     for (uint j = tid; j < p.Cm; j += nthreads) {
         ulong w_off = ulong(j) * ulong(p.C);
         float sa = has_bias ? b_a[j] : 0.0f;
@@ -1003,16 +1162,18 @@ inline void trimul_out_preproj_impl(
     const bool has_res = (p.flags & 8u) != 0u;
     device const T* row = c_in + ulong(m_idx) * ulong(p.Cm);
     float sum = 0.0f;
-    float sum_sq = 0.0f;
     for (uint j = tid; j < p.Cm; j += nthreads) {
-        float v = float(row[j]);
-        sum += v;
-        sum_sq += v * v;
+        sum += float(row[j]);
     }
     float tot_sum = afm_tg_sum<float>(tg_red, sum, tid, nthreads);
-    float tot_sq = afm_tg_sum<float>(tg_red, sum_sq, tid, nthreads);
     float mean = tot_sum * p.inv_Cm;
-    float rstd = rsqrt(max(tot_sq * p.inv_Cm - mean * mean, 0.0f) + p.eps);
+    float sum_sq = 0.0f;
+    for (uint j = tid; j < p.Cm; j += nthreads) {
+        float dv = float(row[j]) - mean;
+        sum_sq += dv * dv;
+    }
+    float tot_sq = afm_tg_sum<float>(tg_red, sum_sq, tid, nthreads);
+    float rstd = rsqrt(tot_sq * p.inv_Cm + p.eps);
     for (uint j = tid; j < p.Cm; j += nthreads) {
         ulong oidx = ulong(m_idx) * ulong(p.Cm) + j;
         float xn = (float(row[j]) - mean) * rstd * ln_gamma[j] + ln_beta[j];
@@ -1046,17 +1207,20 @@ inline void trimul_out_fused_impl(
 
     device const T* row = c_in + ulong(m_idx) * ulong(p.Cm);
     float sum = 0.0f;
-    float sum_sq = 0.0f;
     for (uint j = tid; j < p.Cm; j += nthreads) {
         float v = float(row[j]);
         tg_cn[j] = v;
         sum += v;
-        sum_sq += v * v;
     }
     float tot_sum = afm_tg_sum<float>(tg_red, sum, tid, nthreads);
-    float tot_sq = afm_tg_sum<float>(tg_red, sum_sq, tid, nthreads);
     float mean = tot_sum * p.inv_Cm;
-    float rstd = rsqrt(max(tot_sq * p.inv_Cm - mean * mean, 0.0f) + p.eps);
+    float sum_sq = 0.0f;
+    for (uint j = tid; j < p.Cm; j += nthreads) {
+        float dv = tg_cn[j] - mean;
+        sum_sq += dv * dv;
+    }
+    float tot_sq = afm_tg_sum<float>(tg_red, sum_sq, tid, nthreads);
+    float rstd = rsqrt(tot_sq * p.inv_Cm + p.eps);
     for (uint j = tid; j < p.Cm; j += nthreads) {
         tg_cn[j] = (tg_cn[j] - mean) * rstd * ln_gamma[j] + ln_beta[j];
     }
@@ -1168,7 +1332,7 @@ struct EsmcAttnParams {
     float scale;
     float inv_log_base; // -log(rope_base) * 2 / D
     float eps;
-    uint pad0;
+    uint extra_flags; // bit 0: has_q_beta, bit 1: has_k_beta
 };
 
 template <typename T>
@@ -1187,24 +1351,29 @@ inline void esmc_full_ln_stats_impl(
     uint width = p.H * p.D;
     float inv_w = 1.0f / float(width);
     ulong base = ulong(bl) * ulong(width);
-    float sq = 0.0f, sq2 = 0.0f, sk = 0.0f, sk2 = 0.0f;
+    float sq = 0.0f, sk = 0.0f;
     for (uint idx = tid; idx < width; idx += 128u) {
-        float qv = float(q[base + idx]);
-        float kv = float(k[base + idx]);
-        sq += qv;  sq2 += qv * qv;
-        sk += kv;  sk2 += kv * kv;
+        sq += float(q[base + idx]);
+        sk += float(k[base + idx]);
     }
     float tq = afm_tg_sum<float>(tg_red, sq, tid, 128u);
-    float tq2 = afm_tg_sum<float>(tg_red, sq2, tid, 128u);
     float tk = afm_tg_sum<float>(tg_red, sk, tid, 128u);
+    float mq = tq * inv_w;
+    float mk = tk * inv_w;
+    float sq2 = 0.0f, sk2 = 0.0f;
+    for (uint idx = tid; idx < width; idx += 128u) {
+        float dq = float(q[base + idx]) - mq;
+        float dk = float(k[base + idx]) - mk;
+        sq2 += dq * dq;
+        sk2 += dk * dk;
+    }
+    float tq2 = afm_tg_sum<float>(tg_red, sq2, tid, 128u);
     float tk2 = afm_tg_sum<float>(tg_red, sk2, tid, 128u);
     if (tid == 0u) {
-        float mq = tq * inv_w;
-        float mk = tk * inv_w;
         q_stats[ulong(bl) * 2u + 0u] = mq;
-        q_stats[ulong(bl) * 2u + 1u] = rsqrt(max(tq2 * inv_w - mq * mq, 0.0f) + p.eps);
+        q_stats[ulong(bl) * 2u + 1u] = rsqrt(tq2 * inv_w + p.eps);
         k_stats[ulong(bl) * 2u + 0u] = mk;
-        k_stats[ulong(bl) * 2u + 1u] = rsqrt(max(tk2 * inv_w - mk * mk, 0.0f) + p.eps);
+        k_stats[ulong(bl) * 2u + 1u] = rsqrt(tk2 * inv_w + p.eps);
     }
 }
 
@@ -1241,6 +1410,8 @@ inline void esmc_attn_fwd_impl(
     const uint has_kmask   = (p.flags & 8u) != 0u;
     const uint has_seqid   = (p.flags & 16u) != 0u;
     const uint write_lse   = (p.flags & 32u) != 0u;
+    const bool has_q_beta  = (p.extra_flags & 1u) != 0u;
+    const bool has_k_beta  = (p.extra_flags & 2u) != 0u;
 
     const uint D = p.D;
     const uint ld = D + 1u; // bank-conflict-free stride!
@@ -1251,8 +1422,8 @@ inline void esmc_attn_fwd_impl(
     const uint hd_stride = H * D;
     const uint q_base = tgid.x * BQ;
     const uint bh = tgid.y;
-    const uint b = bh / H;
-    const uint h = bh % H;
+    const uint b = lf_udiv(bh, H);
+    const uint h = bh - b * H;
     const float scale_log2e = p.scale * kLog2e;
     const ulong b_base = ulong(b) * ulong(L) * ulong(hd_stride);
     const ulong b_mask_base = ulong(b) * ulong(L);
@@ -1276,30 +1447,43 @@ inline void esmc_attn_fwd_impl(
     if (q_valid) {
         ulong q_off = b_base + ulong(qi) * ulong(hd_stride) + ulong(h) * D;
         if (p.norm_kind == 1u || p.norm_kind == 3u) {
-            float s = 0.0f, s2 = 0.0f;
-            for (uint d = lane; d < D; d += 32u) {
-                float val = float(q[q_off + d]);
-                q_row[d] = val;
-                s += val;
-                s2 += val * val;
-            }
-            s = simd_sum(s);
-            s2 = simd_sum(s2);
             float inv_d = 1.0f / float(D);
-            float qm = (p.norm_kind == 3u) ? (s * inv_d) : 0.0f;
-            float qv = (p.norm_kind == 3u) ? max(s2 * inv_d - qm * qm, 0.0f) : (s2 * inv_d);
-            float qrstd = rsqrt(qv + p.eps);
+            float qm = 0.0f;
+            float s2 = 0.0f;
+            if (p.norm_kind == 3u) {
+                float s = 0.0f;
+                for (uint d = lane; d < D; d += 32u) {
+                    float val = float(q[q_off + d]);
+                    q_row[d] = val;
+                    s += val;
+                }
+                qm = simd_sum(s) * inv_d;
+                for (uint d = lane; d < D; d += 32u) {
+                    float dv = q_row[d] - qm;
+                    s2 += dv * dv;
+                }
+            } else {
+                for (uint d = lane; d < D; d += 32u) {
+                    float val = float(q[q_off + d]);
+                    q_row[d] = val;
+                    s2 += val * val;
+                }
+            }
+            float qrstd = rsqrt(simd_sum(s2) * inv_d + p.eps);
             for (uint d = lane; d < D; d += 32u) {
                 float nv = (q_row[d] - qm) * qrstd * q_gamma[d];
-                if (p.norm_kind == 3u && q_beta != nullptr) nv += q_beta[d];
+                if (p.norm_kind == 3u && has_q_beta) nv += q_beta[d];
                 q_row[d] = nv;
             }
         } else if (p.norm_kind == 2u) {
             ulong bl = ulong(b) * ulong(L) + qi;
             float qm = q_stats[bl * 2u + 0u];
             float qrstd = q_stats[bl * 2u + 1u];
+            uint hd0 = h * D;
             for (uint d = lane; d < D; d += 32u) {
-                q_row[d] = (float(q[q_off + d]) - qm) * qrstd * q_gamma[h * D + d];
+                float nv = (float(q[q_off + d]) - qm) * qrstd * q_gamma[hd0 + d];
+                if (has_q_beta) nv += q_beta[hd0 + d];
+                q_row[d] = nv;
             }
         } else {
             for (uint d = lane; d < D; d += 32u) q_row[d] = float(q[q_off + d]);
@@ -1335,32 +1519,55 @@ inline void esmc_attn_fwd_impl(
             ulong k_off = b_base + ulong(kj) * ulong(hd_stride) + ulong(h) * D;
             threadgroup float* kp = k_tg + kr * ld;
             threadgroup float* vp = v_tg + kr * ld;
-            if (p.norm_kind == 1u || p.norm_kind == 3u) {
-                float s = 0.0f, s2 = 0.0f;
+            bool k_val_ok = (!has_kmask || key_mask_u8[b_mask_base + kj] != 0u) &&
+                            (!has_seqid || seq_id_i32[b_mask_base + kj] >= 0);
+            if (!k_val_ok) {
                 for (uint d = lane; d < D; d += 32u) {
-                    float val = float(k[k_off + d]);
-                    kp[d] = val;
-                    s += val;
-                    s2 += val * val;
-                    vp[d] = float(v[k_off + d]);
+                    kp[d] = 0.0f;
+                    vp[d] = 0.0f;
                 }
-                s = simd_sum(s);
-                s2 = simd_sum(s2);
+                continue;
+            }
+            if (p.norm_kind == 1u || p.norm_kind == 3u) {
                 float inv_d = 1.0f / float(D);
-                float km = (p.norm_kind == 3u) ? (s * inv_d) : 0.0f;
-                float kv = (p.norm_kind == 3u) ? max(s2 * inv_d - km * km, 0.0f) : (s2 * inv_d);
-                float krstd = rsqrt(kv + p.eps);
+                float km = 0.0f;
+                float s2 = 0.0f;
+                if (p.norm_kind == 3u) {
+                    float s = 0.0f;
+                    for (uint d = lane; d < D; d += 32u) {
+                        float val = float(k[k_off + d]);
+                        kp[d] = val;
+                        s += val;
+                        vp[d] = float(v[k_off + d]);
+                    }
+                    km = simd_sum(s) * inv_d;
+                    for (uint d = lane; d < D; d += 32u) {
+                        float dv = kp[d] - km;
+                        s2 += dv * dv;
+                    }
+                } else {
+                    for (uint d = lane; d < D; d += 32u) {
+                        float val = float(k[k_off + d]);
+                        kp[d] = val;
+                        s2 += val * val;
+                        vp[d] = float(v[k_off + d]);
+                    }
+                }
+                float krstd = rsqrt(simd_sum(s2) * inv_d + p.eps);
                 for (uint d = lane; d < D; d += 32u) {
                     float nv = (kp[d] - km) * krstd * k_gamma[d];
-                    if (p.norm_kind == 3u && k_beta != nullptr) nv += k_beta[d];
+                    if (p.norm_kind == 3u && has_k_beta) nv += k_beta[d];
                     kp[d] = nv;
                 }
             } else if (p.norm_kind == 2u) {
                 ulong bl = ulong(b) * ulong(L) + kj;
                 float km = k_stats[bl * 2u + 0u];
                 float krstd = k_stats[bl * 2u + 1u];
+                uint hd0 = h * D;
                 for (uint d = lane; d < D; d += 32u) {
-                    kp[d] = (float(k[k_off + d]) - km) * krstd * k_gamma[h * D + d];
+                    float nv = (float(k[k_off + d]) - km) * krstd * k_gamma[hd0 + d];
+                    if (has_k_beta) nv += k_beta[hd0 + d];
+                    kp[d] = nv;
                     vp[d] = float(v[k_off + d]);
                 }
             } else {
@@ -1421,7 +1628,8 @@ inline void esmc_attn_fwd_impl(
                     if (d < D) {
                         float av = acc[t] * alpha;
                         for (uint kl = 0u; kl < k_lim; ++kl) {
-                            av += sg_p[kl] * v_tg[kl * ld + d];
+                            float w = sg_p[kl];
+                            if (w != 0.0f) av += w * v_tg[kl * ld + d];
                         }
                         acc[t] = av;
                     }
@@ -1513,7 +1721,6 @@ inline void esmc_attn_sg64_impl(
     threadgroup T* v_tg,          // [32 * 64] = 4 KB
     threadgroup float* s_tg,      // [4 * 8 * 32] = 4 KB
     threadgroup T* p_tg,          // [4 * 8 * 32] = 2 KB
-    threadgroup float* o_tg,      // [4 * 8 * 64] = 8 KB
     threadgroup float* inv_f_tg)  // [32] = 128 B
 {
     constexpr float kLog2e = 1.4426950408889634f;
@@ -1528,14 +1735,16 @@ inline void esmc_attn_sg64_impl(
     const uint has_kmask  = (p.flags & 8u) != 0u;
     const uint has_seqid  = (p.flags & 16u) != 0u;
     const uint write_lse  = (p.flags & 32u) != 0u;
+    const bool has_q_beta = (p.extra_flags & 1u) != 0u;
+    const bool has_k_beta = (p.extra_flags & 2u) != 0u;
 
     const uint H = p.H;
     const uint L = p.L;
     const uint hd_stride = H * D;
     const uint q_base = tgid.x * BQ;
     const uint bh = tgid.y;
-    const uint b = bh / H;
-    const uint h = bh % H;
+    const uint b = lf_udiv(bh, H);
+    const uint h = bh - b * H;
     const float scale_log2e = p.scale * kLog2e;
     const ulong b_base = ulong(b) * ulong(L) * ulong(hd_stride);
     const ulong b_mask_base = ulong(b) * ulong(L);
@@ -1559,14 +1768,18 @@ inline void esmc_attn_sg64_impl(
             float v0 = float(q[q_off + lane]);
             float v1 = float(q[q_off + lane + 32u]);
             if (p.norm_kind == 1u || p.norm_kind == 3u) {
-                float s = simd_sum(v0 + v1);
-                float s2 = simd_sum(v0 * v0 + v1 * v1);
-                float qm = (p.norm_kind == 3u) ? (s * (1.0f / 64.0f)) : 0.0f;
-                float qv = (p.norm_kind == 3u) ? max(s2 * (1.0f / 64.0f) - qm * qm, 0.0f) : (s2 * (1.0f / 64.0f));
-                float qrstd = rsqrt(qv + p.eps);
-                v0 = (v0 - qm) * qrstd * q_gamma[lane];
-                v1 = (v1 - qm) * qrstd * q_gamma[lane + 32u];
-                if (p.norm_kind == 3u && q_beta != nullptr) {
+                float qm = 0.0f;
+                float d0 = v0;
+                float d1 = v1;
+                if (p.norm_kind == 3u) {
+                    qm = simd_sum(v0 + v1) * (1.0f / 64.0f);
+                    d0 = v0 - qm;
+                    d1 = v1 - qm;
+                }
+                float qrstd = rsqrt(simd_sum(d0 * d0 + d1 * d1) * (1.0f / 64.0f) + p.eps);
+                v0 = d0 * qrstd * q_gamma[lane];
+                v1 = d1 * qrstd * q_gamma[lane + 32u];
+                if (p.norm_kind == 3u && has_q_beta) {
                     v0 += q_beta[lane];
                     v1 += q_beta[lane + 32u];
                 }
@@ -1574,8 +1787,13 @@ inline void esmc_attn_sg64_impl(
                 ulong bl = ulong(b) * ulong(L) + qi;
                 float qm = q_stats[bl * 2u + 0u];
                 float qrstd = q_stats[bl * 2u + 1u];
-                v0 = (v0 - qm) * qrstd * q_gamma[h * D + lane];
-                v1 = (v1 - qm) * qrstd * q_gamma[h * D + lane + 32u];
+                uint hd0 = h * D + lane;
+                v0 = (v0 - qm) * qrstd * q_gamma[hd0];
+                v1 = (v1 - qm) * qrstd * q_gamma[hd0 + 32u];
+                if (has_q_beta) {
+                    v0 += q_beta[hd0];
+                    v1 += q_beta[hd0 + 32u];
+                }
             }
             if (do_rope) {
                 if (!rope_inter) {
@@ -1587,21 +1805,7 @@ inline void esmc_attn_sg64_impl(
                     v0 = r0;
                     v1 = r1;
                 } else {
-                    // Use s_tg as scratch for interleaved RoPE
-                    s_tg[qr_sg * 8u + lane] = v0;
-                    s_tg[qr_sg * 8u + lane + 32u] = v1;
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
-                    uint p0 = lane >> 1u;
-                    float f0 = float(qi) * inv_f_tg[p0];
-                    float x0 = s_tg[qr_sg * 8u + (p0 << 1u)];
-                    float x1 = s_tg[qr_sg * 8u + (p0 << 1u) + 1u];
-                    v0 = ((lane & 1u) == 0u) ? (x0 * cos(f0) - x1 * sin(f0)) : (x0 * sin(f0) + x1 * cos(f0));
-                    uint d1 = lane + 32u;
-                    uint p1 = d1 >> 1u;
-                    float f1 = float(qi) * inv_f_tg[p1];
-                    float y0 = s_tg[qr_sg * 8u + (p1 << 1u)];
-                    float y1 = s_tg[qr_sg * 8u + (p1 << 1u) + 1u];
-                    v1 = ((d1 & 1u) == 0u) ? (y0 * cos(f1) - y1 * sin(f1)) : (y0 * sin(f1) + y1 * cos(f1));
+                    afm_rope_interleaved_d64_reg(v0, v1, qi, lane, inv_f_tg);
                 }
             }
             q_dst[lane] = T(v0);
@@ -1612,15 +1816,13 @@ inline void esmc_attn_sg64_impl(
         }
     }
 
-    // Zero per-sg output staging o_tg[sg_id * 512]
-    threadgroup float* sg_o = o_tg + sg_id * 512u;
     threadgroup float* sg_s = s_tg + sg_id * 256u;
     threadgroup T* sg_p = p_tg + sg_id * 256u;
-    for (uint i = lane; i < 512u; i += 32u) sg_o[i] = 0.0f;
 
     float m_row[8];
     float l_row[8];
     int q_sids[8];
+    _Pragma("clang loop unroll(full)")
     for (uint r = 0u; r < 8u; ++r) {
         m_row[r] = -INFINITY;
         l_row[r] = 0.0f;
@@ -1629,10 +1831,14 @@ inline void esmc_attn_sg64_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Preload Q[8, 64] tiles into registers (8 simdgroup_matrix<T, 8, 8>)
+    // Preload Q[8, 64] tiles into registers (8 simdgroup_matrix<T, 8, 8>).
+    // Keep o_mat[8] register-resident across K-tiles (eliminates 8 KiB sg_o SRAM thrash!).
     simdgroup_matrix<T, 8, 8> q_mat[8];
+    simdgroup_matrix<float, 8, 8> o_mat[8];
+    _Pragma("clang loop unroll(full)")
     for (uint d8 = 0u; d8 < 8u; ++d8) {
         simdgroup_load(q_mat[d8], q_tg + qr_sg * D + d8 * 8u, D);
+        o_mat[d8] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
     const uint k_end = is_causal ? min(L, q_base + BQ) : L;
@@ -1644,19 +1850,26 @@ inline void esmc_attn_sg64_impl(
             uint kj = k0 + kl;
             threadgroup T* k_dst = k_tg + kl * D;
             threadgroup T* v_dst = v_tg + kl * D;
-            if (kl < k_lim) {
+            bool k_val_ok = (kl < k_lim) &&
+                            (!has_kmask || key_mask_u8[b_mask_base + kj] != 0u) &&
+                            (!has_seqid || seq_id_i32[b_mask_base + kj] >= 0);
+            if (k_val_ok) {
                 ulong k_off = b_base + ulong(kj) * ulong(hd_stride) + ulong(h) * D;
                 float v0 = float(k[k_off + lane]);
                 float v1 = float(k[k_off + lane + 32u]);
                 if (p.norm_kind == 1u || p.norm_kind == 3u) {
-                    float s = simd_sum(v0 + v1);
-                    float s2 = simd_sum(v0 * v0 + v1 * v1);
-                    float km = (p.norm_kind == 3u) ? (s * (1.0f / 64.0f)) : 0.0f;
-                    float kv = (p.norm_kind == 3u) ? max(s2 * (1.0f / 64.0f) - km * km, 0.0f) : (s2 * (1.0f / 64.0f));
-                    float krstd = rsqrt(kv + p.eps);
-                    v0 = (v0 - km) * krstd * k_gamma[lane];
-                    v1 = (v1 - km) * krstd * k_gamma[lane + 32u];
-                    if (p.norm_kind == 3u && k_beta != nullptr) {
+                    float km = 0.0f;
+                    float d0 = v0;
+                    float d1 = v1;
+                    if (p.norm_kind == 3u) {
+                        km = simd_sum(v0 + v1) * (1.0f / 64.0f);
+                        d0 = v0 - km;
+                        d1 = v1 - km;
+                    }
+                    float krstd = rsqrt(simd_sum(d0 * d0 + d1 * d1) * (1.0f / 64.0f) + p.eps);
+                    v0 = d0 * krstd * k_gamma[lane];
+                    v1 = d1 * krstd * k_gamma[lane + 32u];
+                    if (p.norm_kind == 3u && has_k_beta) {
                         v0 += k_beta[lane];
                         v1 += k_beta[lane + 32u];
                     }
@@ -1664,8 +1877,13 @@ inline void esmc_attn_sg64_impl(
                     ulong bl = ulong(b) * ulong(L) + kj;
                     float km = k_stats[bl * 2u + 0u];
                     float krstd = k_stats[bl * 2u + 1u];
-                    v0 = (v0 - km) * krstd * k_gamma[h * D + lane];
-                    v1 = (v1 - km) * krstd * k_gamma[h * D + lane + 32u];
+                    uint hd0 = h * D + lane;
+                    v0 = (v0 - km) * krstd * k_gamma[hd0];
+                    v1 = (v1 - km) * krstd * k_gamma[hd0 + 32u];
+                    if (has_k_beta) {
+                        v0 += k_beta[hd0];
+                        v1 += k_beta[hd0 + 32u];
+                    }
                 }
                 if (do_rope) {
                     if (!rope_inter) {
@@ -1677,20 +1895,7 @@ inline void esmc_attn_sg64_impl(
                         v0 = r0;
                         v1 = r1;
                     } else {
-                        sg_s[lane] = v0;
-                        sg_s[lane + 32u] = v1;
-                        simdgroup_barrier(mem_flags::mem_threadgroup);
-                        uint p0 = lane >> 1u;
-                        float f0 = float(kj) * inv_f_tg[p0];
-                        float x0 = sg_s[p0 << 1u];
-                        float x1 = sg_s[(p0 << 1u) + 1u];
-                        v0 = ((lane & 1u) == 0u) ? (x0 * cos(f0) - x1 * sin(f0)) : (x0 * sin(f0) + x1 * cos(f0));
-                        uint d1 = lane + 32u;
-                        uint p1 = d1 >> 1u;
-                        float f1 = float(kj) * inv_f_tg[p1];
-                        float y0 = sg_s[p1 << 1u];
-                        float y1 = sg_s[(p1 << 1u) + 1u];
-                        v1 = ((d1 & 1u) == 0u) ? (y0 * cos(f1) - y1 * sin(f1)) : (y0 * sin(f1) + y1 * cos(f1));
+                        afm_rope_interleaved_d64_reg(v0, v1, kj, lane, inv_f_tg);
                     }
                 }
                 k_dst[lane] = T(v0);
@@ -1708,16 +1913,20 @@ inline void esmc_attn_sg64_impl(
 
         // Hardware MMA: S[8, 32] = Q[8, 64] @ K[32, 64]^T
         simdgroup_matrix<float, 8, 8> s_mat[4];
+        _Pragma("clang loop unroll(full)")
         for (uint kt = 0u; kt < 4u; ++kt) {
             s_mat[kt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
+        _Pragma("clang loop unroll(full)")
         for (uint d8 = 0u; d8 < 8u; ++d8) {
+            _Pragma("clang loop unroll(full)")
             for (uint kt = 0u; kt < 4u; ++kt) {
                 simdgroup_matrix<T, 8, 8> km;
                 simdgroup_load(km, k_tg + (kt * 8u) * D + d8 * 8u, D, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(s_mat[kt], q_mat[d8], km, s_mat[kt]);
             }
         }
+        _Pragma("clang loop unroll(full)")
         for (uint kt = 0u; kt < 4u; ++kt) {
             simdgroup_store(s_mat[kt], sg_s + kt * 8u, BK);
         }
@@ -1727,6 +1936,10 @@ inline void esmc_attn_sg64_impl(
         uint kj = k0 + lane;
         bool k_ok_base = (lane < k_lim) && (!has_kmask || key_mask_u8[b_mask_base + kj] != 0u);
         int k_sid = (has_seqid && lane < k_lim) ? seq_id_i32[b_mask_base + kj] : -1;
+        float alpha_arr[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        bool any_valid = false;
+        bool any_rescale = false;
+        _Pragma("clang loop unroll(full)")
         for (uint r = 0u; r < 8u; ++r) {
             uint qi = q_base + qr_sg + r;
             float sc = -INFINITY;
@@ -1735,51 +1948,107 @@ inline void esmc_attn_sg64_impl(
                 if (sid_ok) sc = sg_s[r * BK + lane] * scale_log2e;
             }
             float m_tile = simd_max(sc);
-            float alpha = 0.0f;
+            float o_alpha = 1.0f;
             float pw = 0.0f;
             if (m_tile > -INFINITY) {
-                float new_m = max(m_row[r], m_tile);
-                alpha = (m_row[r] == -INFINITY) ? 0.0f : exp2(m_row[r] - new_m);
+                any_valid = true;
+                float prev_m = m_row[r];
+                float new_m = max(prev_m, m_tile);
+                float l_alpha = (prev_m == -INFINITY) ? 0.0f : exp2(prev_m - new_m);
+                // o_mat rows initialized to 0.0f stay exact under 1.0f on first valid tile.
+                o_alpha = (prev_m == -INFINITY) ? 1.0f : l_alpha;
                 pw = (sc > -INFINITY) ? exp2(sc - new_m) : 0.0f;
                 float tsum = simd_sum(pw);
-                l_row[r] = l_row[r] * alpha + tsum;
+                l_row[r] = l_row[r] * l_alpha + tsum;
                 m_row[r] = new_m;
-            } else {
-                alpha = 1.0f;
             }
+            alpha_arr[r] = o_alpha;
+            if (o_alpha != 1.0f) any_rescale = true;
             sg_p[r * BK + lane] = T(pw);
-            // Rescale output row r once per 32-key tile
-            if (alpha != 1.0f) {
-                sg_o[r * D + lane] *= alpha;
-                sg_o[r * D + lane + 32u] *= alpha;
-            }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Hardware MMA: O[8, 64] += P[8, 32] @ V[32, 64]
-        for (uint d8 = 0u; d8 < 8u; ++d8) {
-            simdgroup_matrix<float, 8, 8> o_mat;
-            simdgroup_load(o_mat, sg_o + d8 * 8u, D);
-            for (uint kt = 0u; kt < 4u; ++kt) {
-                simdgroup_matrix<T, 8, 8> pm, vm;
-                simdgroup_load(pm, sg_p + kt * 8u, BK);
-                simdgroup_load(vm, v_tg + (kt * 8u) * D + d8 * 8u, D);
-                simdgroup_multiply_accumulate(o_mat, pm, vm, o_mat);
+        if (any_valid) {
+            if (any_rescale) {
+                // Rescale register-resident o_mat via 8x8 diagonal matrix in sg_s[0..63]
+                // (layout-independent across all Apple Silicon GPU generations).
+                if (lane != 0u && lane != 9u && lane != 18u && lane != 27u) {
+                    sg_s[lane] = 0.0f;
+                }
+                uint l2 = lane + 32u;
+                if (l2 != 36u && l2 != 45u && l2 != 54u && l2 != 63u) {
+                    sg_s[l2] = 0.0f;
+                }
+                if (lane == 0u) {
+                    sg_s[0]  = alpha_arr[0];
+                    sg_s[9]  = alpha_arr[1];
+                    sg_s[18] = alpha_arr[2];
+                    sg_s[27] = alpha_arr[3];
+                    sg_s[36] = alpha_arr[4];
+                    sg_s[45] = alpha_arr[5];
+                    sg_s[54] = alpha_arr[6];
+                    sg_s[63] = alpha_arr[7];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_matrix<float, 8, 8> dm;
+                simdgroup_load(dm, sg_s, 8u);
+                simdgroup_matrix<float, 8, 8> zero_mat = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                _Pragma("clang loop unroll(full)")
+                for (uint d8 = 0u; d8 < 8u; ++d8) {
+                    simdgroup_matrix<float, 8, 8> tmp;
+                    simdgroup_multiply_accumulate(tmp, dm, o_mat[d8], zero_mat);
+                    o_mat[d8] = tmp;
+                }
             }
-            simdgroup_store(o_mat, sg_o + d8 * 8u, D);
+            // Hardware MMA: O[8, 64] += P[8, 32] @ V[32, 64] (register-resident across K-tiles!)
+            _Pragma("clang loop unroll(full)")
+            for (uint d8 = 0u; d8 < 8u; ++d8) {
+                _Pragma("clang loop unroll(full)")
+                for (uint kt = 0u; kt < 4u; ++kt) {
+                    simdgroup_matrix<T, 8, 8> pm, vm;
+                    simdgroup_load(pm, sg_p + kt * 8u, BK);
+                    simdgroup_load(vm, v_tg + (kt * 8u) * D + d8 * 8u, D);
+                    simdgroup_multiply_accumulate(o_mat[d8], pm, vm, o_mat[d8]);
+                }
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Store normalized output + optional LSE
-    for (uint r = 0u; r < 8u; ++r) {
-        uint qi = q_base + qr_sg + r;
-        if (qi < L) {
-            float inv_l = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
-            ulong o_off = b_base + ulong(qi) * ulong(hd_stride) + ulong(h) * D;
-            out[o_off + lane] = T(sg_o[r * D + lane] * inv_l);
-            out[o_off + lane + 32u] = T(sg_o[r * D + lane + 32u] * inv_l);
-            if (write_lse && lane == 0u) {
+    // Store normalized output in two coalesced [8, 32] halves via sg_s + optional LSE.
+    _Pragma("clang loop unroll(full)")
+    for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+        uint d_off = half_idx * 32u;
+        if (half_idx == 0u) {
+            simdgroup_store(o_mat[0], sg_s + 0u,  32u);
+            simdgroup_store(o_mat[1], sg_s + 8u,  32u);
+            simdgroup_store(o_mat[2], sg_s + 16u, 32u);
+            simdgroup_store(o_mat[3], sg_s + 24u, 32u);
+        } else {
+            simdgroup_store(o_mat[4], sg_s + 0u,  32u);
+            simdgroup_store(o_mat[5], sg_s + 8u,  32u);
+            simdgroup_store(o_mat[6], sg_s + 16u, 32u);
+            simdgroup_store(o_mat[7], sg_s + 24u, 32u);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < 8u; ++r) {
+            uint qi = q_base + qr_sg + r;
+            if (qi < L) {
+                float inv_l = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+                ulong o_off = b_base + ulong(qi) * ulong(hd_stride) + ulong(h) * D + d_off;
+                out[o_off + lane] = T(sg_s[r * 32u + lane] * inv_l);
+            }
+        }
+        if (half_idx == 0u) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (write_lse && lane == 0u) {
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < 8u; ++r) {
+            uint qi = q_base + qr_sg + r;
+            if (qi < L) {
                 ulong lse_off = (ulong(b) * ulong(L) + qi) * ulong(H) + h;
                 lse[lse_off] = (l_row[r] > 0.0f) ? (m_row[r] * 0.6931471805599453f + log(l_row[r])) : -INFINITY;
             }
@@ -1811,12 +2080,11 @@ kernel void afm_esmc_attn_sg64_##SFX(                                           
     threadgroup T v_tg[32u * 64u];                                                    \
     threadgroup float s_tg[4u * 8u * 32u];                                            \
     threadgroup T p_tg[4u * 8u * 32u];                                                \
-    threadgroup float o_tg[4u * 8u * 64u];                                            \
     threadgroup float inv_f_tg[32u];                                                  \
     esmc_attn_sg64_impl<T>(                                                           \
         q, k, v, q_gamma, k_gamma, q_beta, k_beta, key_mask_u8, seq_id_i32,           \
         q_stats, k_stats, out, lse, p, tid, tgid,                                     \
-        q_tg, k_tg, v_tg, s_tg, p_tg, o_tg, inv_f_tg);                                \
+        q_tg, k_tg, v_tg, s_tg, p_tg, inv_f_tg);                                      \
 }
 
 DEFINE_ESMC_SG64_KERNEL(f16, half)
@@ -1975,14 +2243,14 @@ inline void mpnn_decode_loop_impl(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        // Residual + LayerNorm 1
+        // Residual + two-pass LayerNorm 1
         float v1 = (tid < C) ? (tg_vi[tid] + p.msg_scale * msg_acc) : 0.0f;
-        float s1 = afm_tg_sum<float>(tg_red, v1, tid, 128u);
-        float sq1 = afm_tg_sum<float>(tg_red, v1 * v1, tid, 128u);
-        float mean1 = s1 * p.inv_C;
-        float rstd1 = rsqrt(max(sq1 * p.inv_C - mean1 * mean1, 0.0f) + p.eps);
+        float mean1 = afm_tg_sum<float>(tg_red, v1, tid, 128u) * p.inv_C;
+        float dv1 = (tid < C) ? (v1 - mean1) : 0.0f;
+        float sq1 = afm_tg_sum<float>(tg_red, dv1 * dv1, tid, 128u);
+        float rstd1 = rsqrt(sq1 * p.inv_C + p.eps);
         if (tid < C) {
-            tg_vi[tid] = (v1 - mean1) * rstd1 * ln1_g[tid] + ln1_b[tid];
+            tg_vi[tid] = dv1 * rstd1 * ln1_g[tid] + ln1_b[tid];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2006,12 +2274,13 @@ inline void mpnn_decode_loop_impl(
             }
             v2 = tg_vi[tid] + z;
         }
-        float s2 = afm_tg_sum<float>(tg_red, v2, tid, 128u);
-        float sq2 = afm_tg_sum<float>(tg_red, v2 * v2, tid, 128u);
-        float mean2 = s2 * p.inv_C;
-        float rstd2 = rsqrt(max(sq2 * p.inv_C - mean2 * mean2, 0.0f) + p.eps);
+        // Two-pass LayerNorm 2
+        float mean2 = afm_tg_sum<float>(tg_red, v2, tid, 128u) * p.inv_C;
+        float dv2 = (tid < C) ? (v2 - mean2) : 0.0f;
+        float sq2 = afm_tg_sum<float>(tg_red, dv2 * dv2, tid, 128u);
+        float rstd2 = rsqrt(sq2 * p.inv_C + p.eps);
         if (tid < C) {
-            float hn = (v2 - mean2) * rstd2 * ln2_g[tid] + ln2_b[tid];
+            float hn = dv2 * rstd2 * ln2_g[tid] + ln2_b[tid];
             tg_vi[tid] = hn;
             h_V[bLC + ulong(node) * C + tid] = hn;
         }
@@ -2161,8 +2430,8 @@ kernel void afm_flash_ipa_fwd_f32(
 {
     const uint i = tgid.x;
     const uint bh = tgid.y;
-    const uint b = bh / p.H;
-    const uint h = bh % p.H;
+    const uint b = lf_udiv(bh, p.H);
+    const uint h = bh - b * p.H;
     if (i >= p.N || b >= p.B) return;
 
     const bool has_bias    = (p.flags & 1u) != 0u;
@@ -2309,8 +2578,8 @@ kernel void afm_flash_ipa_fwd_f32(
             for (uint t = 0u; t < 2u; ++t) {
                 uint idx = lane + t * 32u;
                 if (idx < vp3) {
-                    uint pt = idx / 3u;
-                    uint coord = idx % 3u;
+                    uint pt = lf_udiv_inv(idx, 3u, 1.0f / 3.0f);
+                    uint coord = idx - pt * 3u;
                     float a_val = acc_p[t] * alpha;
                     for (uint kl = 0u; kl < k_lim; ++kl) {
                         float w = p_tg[kl];

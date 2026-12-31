@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Split C++20 host + parallel C++17 nvcc builder and ctypes planner interface for native CUDA trunk."""
 from __future__ import annotations
 
@@ -68,14 +68,12 @@ def _csrc_paths() -> dict[str, Path]:
     abi_dir = core_root / "abi"
     core_dir = core_root / "core"
     ffi_dir = root / "jax_ffi"
-    foldjet_dir = core_root / "third_party" / "foldjet"
     return {
         "csrc_root": root,
         "dir": core_root,
         "abi_dir": abi_dir,
         "core_dir": core_dir,
         "ffi_dir": ffi_dir,
-        "foldjet_dir": foldjet_dir,
         "version_script": abi_dir / "afm_core.ver",
         "ffi_version_script": ffi_dir / "afm_jax_ffi.ver",
     }
@@ -156,7 +154,7 @@ _PTXAS_REGS_RE = re.compile(r"ptxas\s+info\s*:\s*Used\s+(\d+)\s+registers")
 
 
 # ---------------------------------------------------------------------------
-# Process-wide build concurrency & atomic locking (mirrors cuda_foldjet)
+# Process-wide build concurrency & atomic locking
 # ---------------------------------------------------------------------------
 
 def _available_ram_gib() -> float:
@@ -222,21 +220,13 @@ def _auto_nvcc_jobs() -> int:
 def _nvcc_jobs() -> int:
     from ariax_formers.core import env as _afm_env
 
-    raw = (_afm_env.get_env_str("AFM_NVCC_JOBS", ("BC2_CUDA_FOLDJET_NVCC_JOBS",), "") or "").strip()
-    if raw:
-        try:
-            n = int(raw)
-            if n >= 1:
-                return n
-        except ValueError:
-            pass
-    # Delegate to afm_env.nvcc_jobs() when it provides auto-scaling; fall back to
-    # the local RAM/cgroup-v2-safe formula pre-merge (where afm_env hardcoded 4).
+    # Delegate to afm_env.nvcc_jobs() for env override and auto-scaling; fall back to
+    # the local RAM/cgroup-v2-safe formula when unset and afm_env returns legacy default 4.
     afm_fn = getattr(_afm_env, "nvcc_jobs", None)
     if callable(afm_fn):
         try:
             val = int(afm_fn())
-            if val != 4:
+            if _afm_env.get_env_str("AFM_NVCC_JOBS", default=None) is not None or val != 4:
                 return max(1, val)
         except Exception:
             pass
@@ -882,6 +872,35 @@ def _jax_version_tag() -> str:
         return "nojax"
 
 
+def _jax_version_tag_loaded() -> str:
+    """Return loaded ``jax.__version__`` without importing ``jax``."""
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is None:
+        return "nojax"
+    ver = getattr(jax_mod, "__version__", None)
+    return str(ver) if ver else "nojax"
+
+
+def _read_xla_ffi_api_tag(jax_ffi_mod: Any) -> str | None:
+    try:
+        inc_fn = getattr(jax_ffi_mod, "include_dir", None)
+        if not callable(inc_fn):
+            return None
+        c_api = Path(inc_fn()) / "xla" / "ffi" / "api" / "c_api.h"
+        if not c_api.is_file():
+            return None
+        txt = c_api.read_text(encoding="utf-8", errors="ignore")
+        maj = min_ = ""
+        for line in txt.splitlines():
+            if "XLA_FFI_API_MAJOR" in line and line.strip().startswith("#define"):
+                maj = line.split()[-1]
+            elif "XLA_FFI_API_MINOR" in line and line.strip().startswith("#define"):
+                min_ = line.split()[-1]
+        return f"ffi_api:{maj}.{min_}"
+    except Exception:
+        return None
+
+
 def _jaxlib_abi_tag() -> str:
     """Return jaxlib version + XLA FFI API major/minor constants."""
     parts = [f"jax:{_jax_version_tag()}"]
@@ -892,18 +911,25 @@ def _jaxlib_abi_tag() -> str:
         parts.append("jaxlib:missing")
     try:
         import jax.ffi
-        c_api = Path(jax.ffi.include_dir()) / "xla" / "ffi" / "api" / "c_api.h"
-        if c_api.is_file():
-            txt = c_api.read_text(encoding="utf-8", errors="ignore")
-            maj = min_ = ""
-            for line in txt.splitlines():
-                if "XLA_FFI_API_MAJOR" in line and line.strip().startswith("#define"):
-                    maj = line.split()[-1]
-                elif "XLA_FFI_API_MINOR" in line and line.strip().startswith("#define"):
-                    min_ = line.split()[-1]
-            parts.append(f"ffi_api:{maj}.{min_}")
+        ffi_tag = _read_xla_ffi_api_tag(jax.ffi)
+        if ffi_tag is not None:
+            parts.append(ffi_tag)
     except Exception:
         pass
+    return "|".join(parts)
+
+
+def _jaxlib_abi_tag_loaded() -> str:
+    """Return jaxlib/FFI ABI tag from already-loaded ``sys.modules`` without importing."""
+    parts = [f"jax:{_jax_version_tag_loaded()}"]
+    jaxlib_mod = sys.modules.get("jaxlib")
+    jaxlib_ver = getattr(jaxlib_mod, "__version__", None) if jaxlib_mod is not None else None
+    parts.append(f"jaxlib:{jaxlib_ver}" if jaxlib_ver else "jaxlib:missing")
+    jax_ffi_mod = sys.modules.get("jax.ffi")
+    if jax_ffi_mod is not None:
+        ffi_tag = _read_xla_ffi_api_tag(jax_ffi_mod)
+        if ffi_tag is not None:
+            parts.append(ffi_tag)
     return "|".join(parts)
 
 
@@ -979,18 +1005,6 @@ def host_compile_flags(
     if is_shared:
         flags.append("-shared" if is_linux_elf else "-dynamiclib")
     return flags
-
-
-def host_link_flags(*, is_linux_elf: bool, version_script: Path | None = None) -> list[str]:
-    """Symbol-isolating linker flags restricting exports to tc2_trunk_*."""
-    if is_linux_elf:
-        eff_vs = _csrc_paths()["version_script"] if version_script is None else version_script
-        return [
-            "-shared",
-            "-Wl,--exclude-libs,ALL",
-            f"-Wl,--version-script={eff_vs}",
-        ]
-    return ["-dynamiclib"]
 
 
 def cuda_link_command(
@@ -1285,7 +1299,7 @@ def core_source_digest(
     compile_flags: tuple[str, ...] | list[str] = (),
     link_flags: tuple[str, ...] | list[str] = (),
 ) -> str:
-    """SHA-256[:16] over ``csrc/core/**`` (incl. foldjet & ``sm120a/*.cuh``) + portable build tags.
+    """SHA-256[:16] over ``csrc/core/**`` (incl. ``sm120a/*.cuh``) + portable build tags.
 
     Intentionally independent of JAX/jaxlib version, ``csrc/jax_ffi/``, and
     machine/venv-specific absolute ``-I``/``-L``/``-rpath`` paths.
@@ -1513,6 +1527,7 @@ def resolve_core_so(
     expected_source_digest: str | None = None,
     pkg_lib_dir: Path | None = None,
     cache_dir: Path | None = None,
+    allow_device_probe: bool = True,
 ) -> Path | None:
     """Shared compatible-core DSO resolver for ``pairformer_ops`` and ``mpnn_ops``."""
     from ariax_formers.core import env as _afm_env
@@ -1535,7 +1550,11 @@ def resolve_core_so(
                 return None
         return p
 
-    target_arch = arch_tag if arch_tag is not None else _detect_target_arch_tag_safe()
+    target_arch = (
+        arch_tag
+        if arch_tag is not None
+        else (_detect_target_arch_tag_safe() if allow_device_probe else None)
+    )
     eff_pkg_dir = _PACKAGED_LIB_DIR if pkg_lib_dir is None else Path(pkg_lib_dir)
     if eff_pkg_dir.is_dir():
         manifest_path = eff_pkg_dir / "manifest.json"
@@ -1662,6 +1681,8 @@ def resolve_jax_ffi_so(
     expected_jaxlib_tag: str | None = None,
     pkg_lib_dir: Path | None = None,
     cache_dir: Path | None = None,
+    allow_device_probe: bool = True,
+    allow_framework_import: bool = True,
 ) -> Path | None:
     """Shared compatible JAX FFI DSO resolver for ``pairformer_ops`` and ``mpnn_ops``."""
     from ariax_formers.core import env as _afm_env
@@ -1670,11 +1691,19 @@ def resolve_jax_ffi_so(
     if eff_explicit is None:
         env_override = _afm_env.get_env_str("AFM_JAX_FFI_SO", default=None)
         eff_explicit = env_override if env_override else None
-    target_arch = arch_tag if arch_tag is not None else _detect_target_arch_tag_safe()
-    target_jax = _sanitize_tag(jax_tag) if jax_tag is not None else _sanitize_tag(_jax_version_tag())
+    target_arch = (
+        arch_tag
+        if arch_tag is not None
+        else (_detect_target_arch_tag_safe() if allow_device_probe else None)
+    )
+    if jax_tag is not None:
+        target_jax = _sanitize_tag(jax_tag)
+    else:
+        raw_jtag = _jax_version_tag() if allow_framework_import else _jax_version_tag_loaded()
+        target_jax = _sanitize_tag(raw_jtag)
     eff_jaxlib = expected_jaxlib_tag
     if eff_jaxlib is None and "jax" in sys.modules:
-        eff_jaxlib = _jaxlib_abi_tag()
+        eff_jaxlib = _jaxlib_abi_tag() if allow_framework_import else _jaxlib_abi_tag_loaded()
     if eff_explicit is not None:
         p = Path(eff_explicit)
         if not p.is_file():
@@ -1699,7 +1728,8 @@ def resolve_jax_ffi_so(
         if manifest_path.is_file():
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                ffi_cands: list[Path] = []
+                exact_cands: list[Path] = []
+                generic_cands: list[Path] = []
                 for entry in manifest.get("binaries", ()):
                     if not isinstance(entry, dict) or entry.get("kind") != "jax_ffi":
                         continue
@@ -1709,30 +1739,42 @@ def resolve_jax_ffi_so(
                     cand = eff_pkg_dir / fname
                     if not cand.is_file():
                         continue
-                    if target_arch is not None and entry.get("arch_tag") not in (None, target_arch):
+                    ent_arch = entry.get("arch_tag")
+                    if target_arch is not None and ent_arch not in (None, target_arch):
                         continue
                     ent_jax = entry.get("jax_version") or entry.get("jax_tag")
                     if ent_jax and target_jax not in ("", "nojax") and _sanitize_tag(str(ent_jax)) != target_jax:
                         continue
                     if expected_core_digest is not None and entry.get("core_digest") not in (None, expected_core_digest):
                         continue
-                    ffi_cands.append(cand)
-                if len(ffi_cands) == 1:
-                    return ffi_cands[0]
+                    if target_arch is not None and ent_arch == target_arch:
+                        exact_cands.append(cand)
+                    else:
+                        generic_cands.append(cand)
+                if len(exact_cands) == 1:
+                    return exact_cands[0]
+                if not exact_cands and len(generic_cands) == 1:
+                    return generic_cands[0]
             except Exception:
                 pass
         else:
-            wheel_so = eff_pkg_dir / "libariax_formers_jax_ffi.so"
-            if wheel_so.is_file():
-                sidecar = _read_dso_sidecar(wheel_so)
-                if sidecar is None:
-                    return wheel_so
-                if (
-                    (target_arch is None or sidecar.get("arch") in (None, target_arch))
-                    and (target_jax in ("", "nojax") or sidecar.get("jax_tag") in (None, target_jax))
-                    and (expected_core_digest is None or sidecar.get("core_digest") == expected_core_digest)
-                ):
-                    return wheel_so
+            cand_names = (
+                (f"libariax_formers_jax_ffi_{target_arch}.so", "libariax_formers_jax_ffi.so")
+                if target_arch
+                else ("libariax_formers_jax_ffi.so",)
+            )
+            for cname in cand_names:
+                wheel_so = eff_pkg_dir / cname
+                if wheel_so.is_file():
+                    sidecar = _read_dso_sidecar(wheel_so)
+                    if sidecar is None:
+                        return wheel_so
+                    if (
+                        (target_arch is None or sidecar.get("arch") in (None, target_arch))
+                        and (target_jax in ("", "nojax") or sidecar.get("jax_tag") in (None, target_jax))
+                        and (expected_core_digest is None or sidecar.get("core_digest") == expected_core_digest)
+                    ):
+                        return wheel_so
 
     eff_cache_dir = (Path(_afm_env.cache_root()) / "cuda_trunk") if cache_dir is None else Path(cache_dir)
     if not eff_cache_dir.is_dir():
@@ -1765,7 +1807,8 @@ def prebuilt_trunk_libs(arch_tag: str) -> tuple[Path, Path] | None:
 
     base = _PACKAGED_LIB_DIR
     core_name = f"libariax_formers_core_{arch_tag}.so.{CORE_SONAME_MAJOR}"
-    core_path = ffi_path = None
+    arch_ffi_name = f"libariax_formers_jax_ffi_{arch_tag}.so"
+    core_path = arch_ffi_path = generic_ffi_path = None
     for entry in _wheel.wheel_entries(base, arch_tag):
         if entry.get("kind") == "core" and entry.get("arch_tag") == arch_tag:
             core_path = _wheel.verified_binary(base, entry, core_name)
@@ -1776,7 +1819,12 @@ def prebuilt_trunk_libs(arch_tag: str) -> tuple[Path, Path] | None:
                 for dep in audit.get("needed", ())
             ):
                 continue
-            ffi_path = _wheel.verified_binary(base, entry, "libariax_formers_jax_ffi.so")
+            fname = entry.get("filename")
+            if fname == arch_ffi_name:
+                arch_ffi_path = _wheel.verified_binary(base, entry, arch_ffi_name)
+            elif fname == "libariax_formers_jax_ffi.so":
+                generic_ffi_path = _wheel.verified_binary(base, entry, "libariax_formers_jax_ffi.so")
+    ffi_path = arch_ffi_path or generic_ffi_path
     if core_path is None or ffi_path is None:
         return None
     return core_path, ffi_path
@@ -1830,10 +1878,43 @@ _PLANNER_LIB: ctypes.CDLL | None = None
 _PLANNER_PATH: Path | None = None
 
 
+def _packaged_planner_core(arch_tag: str | None = None) -> Path | None:
+    """Return a SHA-256-verified packaged core DSO suitable for host tape planning."""
+    base = _PACKAGED_LIB_DIR
+    if not base.is_dir():
+        return None
+    manifest_path = base / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != "ariax_formers.wheel_manifest.v1":
+        return None
+    entries = data.get("binaries")
+    if not isinstance(entries, list):
+        return None
+    fallback: Path | None = None
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("kind") != "core":
+            continue
+        fname = entry.get("filename")
+        if not isinstance(fname, str):
+            continue
+        verified = _wheel.verified_binary(base, entry, fname)
+        if verified is None:
+            continue
+        if arch_tag is not None and entry.get("arch_tag") == arch_tag:
+            return verified
+        if fallback is None:
+            fallback = verified
+    return fallback
+
+
 def build_planner_library(*, force: bool = False) -> Path:
     """Reuse the packaged/prebuilt core planner when available, or compile CPU C++20 planner."""
-    has_csrc = _afm_find_csrc_root() is not None
-    if not force and (not has_csrc or os.environ.get("AFM_CORE_SO") or os.environ.get("AFM_JAX_FFI_SO")):
+    if not force:
         env_core = os.environ.get("AFM_CORE_SO", "").strip()
         if env_core and Path(env_core).is_file():
             return Path(env_core)
@@ -1844,6 +1925,7 @@ def build_planner_library(*, force: bool = False) -> Path:
             cc = _accel_cuda.cuda_compute_capability()
         except Exception:
             cc = (0, 0)
+        arch_tag: str | None = None
         if cc != (0, 0):
             try:
                 arch_tag, _ = arch_flags(cc)
@@ -1852,20 +1934,20 @@ def build_planner_library(*, force: bool = False) -> Path:
                     return prebuilt[0]
             except Exception:
                 pass
-        elif _PACKAGED_LIB_DIR.is_dir():
-            packaged_cores = sorted(
-                p
-                for p in _PACKAGED_LIB_DIR.glob(f"libariax_formers_core_*.so.{CORE_SONAME_MAJOR}")
-                if p.is_file()
-            )
-            if packaged_cores:
-                return packaged_cores[0]
+        packaged_core = _packaged_planner_core(arch_tag)
+        if packaged_core is not None:
+            return packaged_core
+    paths = _csrc_paths()
+    src = paths["core_dir"] / "tc2_tape_planner.cpp"
+    if not src.is_file():
+        raise FileNotFoundError(
+            f"Host tape planner source not found at {src} and no verified prebuilt core library is available."
+        )
     is_linux = sys.platform.startswith("linux")
     suffix = ".so" if is_linux else (".dylib" if sys.platform == "darwin" else ".so")
     cxx = _find_host_cxx()
     cxx_tag = _compiler_abi_tag(cxx)
     flags = host_compile_flags(is_linux_elf=is_linux, is_shared=True, compiler=cxx)
-    paths = _csrc_paths()
     link_extra = (
         ["-Wl,--exclude-libs,ALL", f"-Wl,--version-script={paths['version_script']}"]
         if is_linux
@@ -1888,7 +1970,6 @@ def build_planner_library(*, force: bool = False) -> Path:
     with _destination_lock(out_path):
         if out_path.is_file() and not force:
             return out_path
-        src = paths["core_dir"] / "tc2_tape_planner.cpp"
         with tempfile.NamedTemporaryFile(dir=str(out_path.parent), suffix=suffix, delete=False) as tf:
             tmp_path = Path(tf.name)
         try:
@@ -1927,72 +2008,19 @@ _WAVE234_SM120_EXTRA_TUS = (
     "pairformer_mxfp8_sm120a_tu.cu",
 )
 
-_WAVE234_CORE_EXTRA_TUS = (
-    "csrc/core/engine/esmc_engine.cpp",
-    "csrc/core/core/afm_pf_grad_api.cpp",
-    "csrc/core/engine/pf_grad_v1.cpp",
-    "csrc/core/core/afm_w8_api.cpp",
-    "csrc/core/engine/w8_v1.cpp",
-    "csrc/core/kernels/common/esmc_transformer_tu.cu",
-    "csrc/core/kernels/common/atom_window_attn_tu.cu",
-    "csrc/core/kernels/common/boltzgen_ops_tu.cu",
-    "csrc/core/kernels/common/diffusion_200step_tu.cu",
-    "csrc/core/kernels/common/pairformer_bwd_tu.cu",
-    "csrc/core/kernels/common/extra_msa_populated_tu.cu",
-    "csrc/core/kernels/common/msa_diff_atom_bwd_tu.cu",
-    "csrc/core/kernels/common/w8a16_dequant_gemm_tu.cu",
-    "csrc/core/kernels/common/ecosystem_ext_tu.cu",
-    "csrc/core/kernels/sm120a/pairformer_megafuse_sm120a_tu.cu",
-    "csrc/core/kernels/sm120a/pairformer_mxfp8_sm120a_tu.cu",
-)
-
-# Hopper sm_90a-only device TUs (NEVER compiled on sm80/sm86/sm89/sm100a/sm120a).
-_WAVE16_SM90A_ONLY_TUS = (
-    "csrc/core/kernels/sm90a/pf_wide_diff_sm90a_tu.cu",
-)
-
 
 def _discover_trunk_sources(arch_tag: str) -> tuple[list[Path], list[Path]]:
     """Return (host_cpp_files, device_cu_files) for the given arch."""
     paths = _csrc_paths()
     core_root = paths["dir"]
     core_dir = paths["core_dir"]
-    foldjet_dir = paths["foldjet_dir"]
     host_cpps = sorted(core_dir.glob("*.cpp"))
-    # Exclude standalone selftest main() from the shared library.
-    host_cpps = [p for p in host_cpps if p.name != "tc2_host_selftest.cpp"]
     for subdir in ("engine", "ops_tables"):
         d = core_root / subdir
         if d.is_dir():
             host_cpps.extend(sorted(d.glob("*.cpp")))
 
     cu_files: list[Path] = []
-    adapters_dir = core_root / "adapters"
-    if adapters_dir.is_dir():
-        if arch_tag in ("sm90a", "sm100a"):
-            p90 = adapters_dir / "foldjet_adapters_sm90_tu.cu"
-            if p90.is_file():
-                cu_files.append(p90)
-            for name in (
-                "trimul_sm90_k1k3_tu.cu",
-                "trimul_sm90_b1_tu.cu",
-                "trimul_sm90_b7_tu.cu",
-                "triattn_sm90_core_tu.cu",
-                "triattn_sm90_mod_tu.cu",
-                "triattn_sm90_bwd_tu.cu",
-            ):
-                p = foldjet_dir / name
-                if p.is_file():
-                    cu_files.append(p)
-        else:
-            for name in (
-                "foldjet_adapters_sm120_tu.cu",
-                "foldjet_triattn_adapter_sm120_tu.cu",
-            ):
-                p = adapters_dir / name
-                if p.is_file():
-                    cu_files.append(p)
-
     kernels_root = core_root / "kernels"
     if kernels_root.is_dir():
         common_dir = kernels_root / "common"
@@ -2128,7 +2156,6 @@ def _core_build_spec(cc: tuple[int, int]) -> dict[str, Any]:
         f"-I{paths['abi_dir']}",
         f"-I{paths['core_dir']}",
         f"-I{paths['dir']}",
-        f"-I{paths['foldjet_dir']}",
     ]
     for inc in _cuda_include_dirs(nvcc=nvcc):
         d_flags.append(f"-I{inc}")
@@ -2250,7 +2277,7 @@ def build_core_lib(
                 except OSError:
                     pass
         paths = _csrc_paths()
-        local_incs = (paths["abi_dir"], paths["core_dir"], paths["dir"], paths["foldjet_dir"])
+        local_incs = (paths["abi_dir"], paths["core_dir"], paths["dir"])
         tu_plan = plan_core_object_cache(
             host_cpps,
             cu_files,
@@ -2709,7 +2736,12 @@ def plan_trunk_tape(
         raise TypeError(f"use_f1_or_split must be bool or None (got {type(use_f1_or_split).__name__})")
     if db_atomic is not None and not isinstance(db_atomic, bool):
         raise TypeError(f"db_atomic must be bool or None (got {type(db_atomic).__name__})")
-    ta_layout_mode = 0 if use_f1_or_split is None else (1 if use_f1_or_split else 2)
+    if use_f1_or_split is False:
+        raise ValueError(
+            "Legacy 520-column TriAttn layout mode has been removed; "
+            "use_f1_or_split must be True or None"
+        )
+    ta_layout_mode = 0 if use_f1_or_split is None else 1
     ta_db_atomic_mode = 0 if db_atomic is None else (1 if db_atomic else 2)
     req = CTc2TapePlanRequest(
         arch_id=_check_uint("arch_id", aid, _UINT32_MAX),

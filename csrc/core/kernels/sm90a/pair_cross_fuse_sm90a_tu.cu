@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 AND MIT
 // Isolated device TU exporting Wave 5 (W5-FUSE) Hopper sm_90a cross-sublayer
 // fused pair-stack kernels. Zero cudaMalloc, CMDBUF=1 capture-safe, zero
 // duplicate symbols when linked alongside W4-1A/W4-2B/W4-6.
@@ -1937,15 +1937,15 @@ __global__ void w10_any_live_kernel(const uint8_t* __restrict__ mask, int L, int
 
 __global__ void __launch_bounds__(THREADS, 1) w10_ta_f1_only_kernel(
     int L, int bias_ld, int T, int nchunks, int ntiles, float eps, float inv_scale, int tr,
-    const __grid_constant__ CUtensorMap xmap,
-    const __grid_constant__ CUtensorMap wmap,
-    const __grid_constant__ CUtensorMap wbmap,
+    const __grid_constant__ CUtensorMap tma_x,
+    const __grid_constant__ CUtensorMap tma_w,
+    const __grid_constant__ CUtensorMap tma_wb,
     const float* __restrict__ LNW, const float* __restrict__ LNB,
     const uint8_t* __restrict__ MASK,
-    const __grid_constant__ CUtensorMap qmap,
-    const __grid_constant__ CUtensorMap kmap,
-    const __grid_constant__ CUtensorMap vmap,
-    const __grid_constant__ CUtensorMap gmap,
+    const __grid_constant__ CUtensorMap tma_q,
+    const __grid_constant__ CUtensorMap tma_k,
+    const __grid_constant__ CUtensorMap tma_v,
+    const __grid_constant__ CUtensorMap tma_g,
     bf* __restrict__ BIAS,
     const int* __restrict__ ANY_LIVE) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
@@ -1998,11 +1998,11 @@ __global__ void __launch_bounds__(THREADS, 1) w10_ta_f1_only_kernel(
   if (wg == 0) {
     f1_reg_dealloc<40>();
     if (tid == 0) {
-      f1_prefetch_map(&wmap); f1_prefetch_map(&wbmap); f1_prefetch_map(&xmap);
+      f1_prefetch_map(&tma_w); f1_prefetch_map(&tma_wb); f1_prefetch_map(&tma_x);
       f1_expect_tx(wf, (WT + WBT) * 2);
       for (int kh = 0; kh < 2; ++kh) {
-        for (int nb = 0; nb < 2; ++nb) f1_load_2d(&wmap, sW + (kh * 4 * C + nb * 256) * 128, wf, kh * 64, nb * 256);
-        f1_load_2d(&wbmap, sWb + kh * 16 * 128, wf, kh * 64, 0);
+        for (int nb = 0; nb < 2; ++nb) f1_load_2d(&tma_w, sW + (kh * 4 * C + nb * 256) * 128, wf, kh * 64, nb * 256);
+        f1_load_2d(&tma_wb, sWb + kh * 16 * 128, wf, kh * 64, 0);
       }
       int st = 0, ph = 0;
       for (int t = blockIdx.x; t < ntasks_f1; t += gridDim.x) {
@@ -2015,11 +2015,11 @@ __global__ void __launch_bounds__(THREADS, 1) w10_ta_f1_only_kernel(
           if (tr) {
             const int ik = cid / cpr, jk = (cid - ik * cpr) * 64;
             for (int kh = 0; kh < 2; ++kh)
-              f1_load_4d(&xmap, sX + (st * XT + kh * BM * 64 + k * 64 * 64) * 2, xf(st), kh * 64, jk, ik, 0);
+              f1_load_4d(&tma_x, sX + (st * XT + kh * BM * 64 + k * 64 * 64) * 2, xf(st), kh * 64, jk, ik, 0);
           } else {
             const int r0 = cid * 64;
             for (int kh = 0; kh < 2; ++kh)
-              f1_load_2d(&xmap, sX + (st * XT + kh * BM * 64 + k * 64 * 64) * 2, xf(st), kh * 64, r0);
+              f1_load_2d(&tma_x, sX + (st * XT + kh * BM * 64 + k * 64 * 64) * 2, xf(st), kh * 64, r0);
           }
         }
         if (++st == NX) { st = 0; ph ^= 1; }
@@ -2049,77 +2049,104 @@ __global__ void __launch_bounds__(THREADS, 1) w10_ta_f1_only_kernel(
       if (++st == NX) { st = 0; ph ^= 1; }
       continue;
     }
-    auto chunk = [&](int c16) { return xs + (c16 >> 3) * BM * 128 + lrow * 128 + (((c16 & 7) ^ (lrow & 7)) << 4); };
+    auto tile_addr = [&](int tile_col) {
+      const uint32_t panel_off = static_cast<uint32_t>(tile_col >> 3) * (BM * 128u);
+      const uint32_t swz_col = static_cast<uint32_t>((tile_col & 7) ^ (lrow & 7)) << 4;
+      return xs + panel_off + static_cast<uint32_t>(lrow) * 128u + swz_col;
+    };
     uint32_t xa[8][4];
 #pragma unroll
-    for (int kb = 0; kb < 8; ++kb) ldsm_x4(chunk(2 * kb + lcol8), xa[kb]);
-    float s0 = 0.f, s1 = 0.f;
-#pragma unroll
-    for (int kb = 0; kb < 8; ++kb) {
-      const float2 a = bf2f(xa[kb][0]), b = bf2f(xa[kb][2]), c = bf2f(xa[kb][1]), d = bf2f(xa[kb][3]);
-      s0 += (a.x + a.y) + (b.x + b.y);
-      s1 += (c.x + c.y) + (d.x + d.y);
+    for (int grp = 0; grp < 8; ++grp) {
+      ldsm_x4(tile_addr(2 * grp + lcol8), xa[grp]);
     }
-    const float mu0 = quad_sum(s0) * (1.f / C), mu1 = quad_sum(s1) * (1.f / C);
-    float v0 = 0.f, v1 = 0.f;
+    constexpr float kInvChan = 1.0f / static_cast<float>(C);
+    float sum_row[2] = {0.f, 0.f};
 #pragma unroll
-    for (int kb = 0; kb < 8; ++kb) {
-      const float2 a = bf2f(xa[kb][0]), b = bf2f(xa[kb][2]), c = bf2f(xa[kb][1]), d = bf2f(xa[kb][3]);
-      v0 += (a.x - mu0) * (a.x - mu0) + (a.y - mu0) * (a.y - mu0) + (b.x - mu0) * (b.x - mu0) + (b.y - mu0) * (b.y - mu0);
-      v1 += (c.x - mu1) * (c.x - mu1) + (c.y - mu1) * (c.y - mu1) + (d.x - mu1) * (d.x - mu1) + (d.y - mu1) * (d.y - mu1);
+    for (int grp = 0; grp < 8; ++grp) {
+      const float2 lo0 = bf2f(xa[grp][0]), lo1 = bf2f(xa[grp][2]);
+      const float2 hi0 = bf2f(xa[grp][1]), hi1 = bf2f(xa[grp][3]);
+      sum_row[0] += (lo0.x + lo0.y) + (lo1.x + lo1.y);
+      sum_row[1] += (hi0.x + hi0.y) + (hi1.x + hi1.y);
     }
-    const float r0 = rsqrtf(quad_sum(v0) * (1.f / C) + eps), r1 = rsqrtf(quad_sum(v1) * (1.f / C) + eps);
-    const int loc0 = 16 * wi + g8, loc1 = loc0 + 8;
-    const bool wr0 = (loc0 >= split_c), wr1 = (loc1 >= split_c);
-    const int ic0 = i0_c + (wr0 ? 1 : 0), jc0 = wr0 ? (loc0 - split_c) : (j0_c + loc0);
-    const int ic1 = i0_c + (wr1 ? 1 : 0), jc1 = wr1 ? (loc1 - split_c) : (j0_c + loc1);
-    const bool inb0 = tr ? (jc0 < L) : (r0_w + loc0 < T);
-    const bool inb1 = tr ? (jc1 < L) : (r0_w + loc1 < T);
-    const bool live0 = valid_w && inb0 && ((MASK == nullptr) || (__ldg(MASK + ic0) != 0 && __ldg(MASK + jc0) != 0));
-    const bool live1 = valid_w && inb1 && ((MASK == nullptr) || (__ldg(MASK + ic1) != 0 && __ldg(MASK + jc1) != 0));
+    const float mean0 = quad_sum(sum_row[0]) * kInvChan;
+    const float mean1 = quad_sum(sum_row[1]) * kInvChan;
+    float var_row[2] = {0.f, 0.f};
+#pragma unroll
+    for (int grp = 0; grp < 8; ++grp) {
+      const float2 lo0 = bf2f(xa[grp][0]), lo1 = bf2f(xa[grp][2]);
+      const float2 hi0 = bf2f(xa[grp][1]), hi1 = bf2f(xa[grp][3]);
+      const float d0x = lo0.x - mean0, d0y = lo0.y - mean0;
+      const float d1x = lo1.x - mean0, d1y = lo1.y - mean0;
+      const float e0x = hi0.x - mean1, e0y = hi0.y - mean1;
+      const float e1x = hi1.x - mean1, e1y = hi1.y - mean1;
+      var_row[0] += d0x * d0x + d0y * d0y + d1x * d1x + d1y * d1y;
+      var_row[1] += e0x * e0x + e0y * e0y + e1x * e1x + e1y * e1y;
+    }
+    const float rstd0 = rsqrtf(quad_sum(var_row[0]) * kInvChan + eps);
+    const float rstd1 = rsqrtf(quad_sum(var_row[1]) * kInvChan + eps);
+    const int row_base = 16 * wi + g8;
+    const int row_alt = row_base + 8;
+    const bool wrap0 = (row_base >= split_c);
+    const bool wrap1 = (row_alt >= split_c);
+    const int ic0 = wrap0 ? (i0_c + 1) : i0_c;
+    const int jc0 = wrap0 ? (row_base - split_c) : (j0_c + row_base);
+    const int ic1 = wrap1 ? (i0_c + 1) : i0_c;
+    const int jc1 = wrap1 ? (row_alt - split_c) : (j0_c + row_alt);
+    const bool inb0 = tr ? (jc0 < L) : ((r0_w + row_base) < T);
+    const bool inb1 = tr ? (jc1 < L) : ((r0_w + row_alt) < T);
+    const bool live0 = valid_w && inb0 && (!MASK || (__ldg(MASK + ic0) && __ldg(MASK + jc0)));
+    const bool live1 = valid_w && inb1 && (!MASK || (__ldg(MASK + ic1) && __ldg(MASK + jc1)));
     uint32_t ya[8][4];
 #pragma unroll
-    for (int kb = 0; kb < 8; ++kb) {
+    for (int grp = 0; grp < 8; ++grp) {
 #pragma unroll
-      for (int hf = 0; hf < 2; ++hf) {
-        const int k = 16 * kb + 8 * hf + 2 * t4;
-        const float2 gm = *reinterpret_cast<const float2*>(gb + k);
-        const float2 bt = *reinterpret_cast<const float2*>(gb + C + k);
-        const float2 a = bf2f(xa[kb][2 * hf]), c = bf2f(xa[kb][2 * hf + 1]);
-        ya[kb][2 * hf] = live0 ? pack2(fmaf((a.x - mu0) * r0, gm.x, bt.x), fmaf((a.y - mu0) * r0, gm.y, bt.y)) : 0u;
-        ya[kb][2 * hf + 1] = live1 ? pack2(fmaf((c.x - mu1) * r1, gm.x, bt.x), fmaf((c.y - mu1) * r1, gm.y, bt.y)) : 0u;
+      for (int half = 0; half < 2; ++half) {
+        const int ch = 16 * grp + 8 * half + 2 * t4;
+        const float2 gamma_v = *reinterpret_cast<const float2*>(gb + ch);
+        const float2 beta_v = *reinterpret_cast<const float2*>(gb + C + ch);
+        const float2 x_lo = bf2f(xa[grp][2 * half]);
+        const float2 x_hi = bf2f(xa[grp][2 * half + 1]);
+        ya[grp][2 * half] = live0 ? pack2(fmaf((x_lo.x - mean0) * rstd0, gamma_v.x, beta_v.x),
+                                          fmaf((x_lo.y - mean0) * rstd0, gamma_v.y, beta_v.y)) : 0u;
+        ya[grp][2 * half + 1] = live1 ? pack2(fmaf((x_hi.x - mean1) * rstd1, gamma_v.x, beta_v.x),
+                                              fmaf((x_hi.y - mean1) * rstd1, gamma_v.y, beta_v.y)) : 0u;
       }
     }
-    const CUtensorMap* omaps[4] = {&qmap, &kmap, &vmap, &gmap};
+    const CUtensorMap* out_maps[4] = {&tma_q, &tma_k, &tma_v, &tma_g};
     float accs[2][64];
-    auto issue = [&](float (&acc)[64], int c) {
+    auto launch_proj = [&](float (&dst)[64], int proj_idx) {
       wg_fence();
 #pragma unroll
-      for (int kb = 0; kb < 8; ++kb)
-        f1_mma_rs_n128<0>(acc, ya[kb], desc_k128(sW + ((kb >> 2) * 4 * C + c * C) * 128 + (kb & 3) * 32), kb ? 1u : 0u);
+      for (int grp = 0; grp < 8; ++grp) {
+        const uint32_t w_addr = sW + ((grp >> 2) * 4 * C + proj_idx * C) * 128 + (grp & 3) * 32;
+        f1_mma_rs_n128<0>(dst, ya[grp], desc_k128(w_addr), grp ? 1u : 0u);
+      }
       wg_commit();
     };
-    issue(accs[0], 0);
+    launch_proj(accs[0], 0);
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       float (&acc)[64] = accs[c & 1];
-      if (c + 1 < 4) { issue(accs[(c + 1) & 1], c + 1); wg_wait<1>(); } else wg_wait<0>();
+      if (c + 1 < 4) { launch_proj(accs[(c + 1) & 1], c + 1); wg_wait<1>(); } else wg_wait<0>();
       fence_regs(acc);
       if (c > 0) {
         if (Tt == 0) f1_bulk_wait_read<0>();
         named_sync(3 + w, 128);
       }
 #pragma unroll
-      for (int i2 = 0; i2 < 8; ++i2)
-        stsm_x4(chunk(2 * i2 + lcol8),
-                pack2(acc[8 * i2], acc[8 * i2 + 1]), pack2(acc[8 * i2 + 2], acc[8 * i2 + 3]),
-                pack2(acc[8 * i2 + 4], acc[8 * i2 + 5]), pack2(acc[8 * i2 + 6], acc[8 * i2 + 7]));
+      for (int i2 = 0; i2 < 8; ++i2) {
+        const uint32_t p0 = pack2(acc[8 * i2 + 0], acc[8 * i2 + 1]);
+        const uint32_t p1 = pack2(acc[8 * i2 + 2], acc[8 * i2 + 3]);
+        const uint32_t p2 = pack2(acc[8 * i2 + 4], acc[8 * i2 + 5]);
+        const uint32_t p3 = pack2(acc[8 * i2 + 6], acc[8 * i2 + 7]);
+        stsm_x4(tile_addr(2 * i2 + lcol8), p0, p1, p2, p3);
+      }
       fence_proxy_async();
       named_sync(3 + w, 128);
       if (Tt == 0 && valid_w) {
         for (int kh = 0; kh < 2; ++kh) {
-          if (tr) f1_store_3d_el(omaps[c], xs + kh * BM * 128 + 64 * w * 128, kh * 64, j0_c, i0_c);
-          else f1_store_2d_el(omaps[c], xs + kh * BM * 128 + 64 * w * 128, kh * 64, r0_w);
+          if (tr) f1_store_3d_el(out_maps[c], xs + kh * BM * 128 + 64 * w * 128, kh * 64, j0_c, i0_c);
+          else f1_store_2d_el(out_maps[c], xs + kh * BM * 128 + 64 * w * 128, kh * 64, r0_w);
         }
         f1_bulk_commit();
       }
@@ -2142,10 +2169,11 @@ __global__ void __launch_bounds__(THREADS, 1) w10_ta_f1_only_kernel(
             const int jc = hf ? jc1 : jc0;
             const bool keep = (MASK == nullptr) || (__ldg(MASK + jc) != 0) || (jc == 0 && all_dead);
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-              const int h = 2 * t4 + e;
-              const float val = keep ? acc[2 * hf + e] * inv_scale : -INFINITY;
-              BIAS[(static_cast<long>(h) * L + ic) * bias_ld + jc] = __float2bfloat16_rn(val);
+            for (int head_slot = 0; head_slot < 2; ++head_slot) {
+              const int head_idx = 2 * t4 + head_slot;
+              const float bval = keep ? (acc[2 * hf + head_slot] * inv_scale) : -INFINITY;
+              const long lin_off = (static_cast<long>(head_idx) * L + ic) * bias_ld + jc;
+              BIAS[lin_off] = __float2bfloat16_rn(bval);
             }
           }
         }

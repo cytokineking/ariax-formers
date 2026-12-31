@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification suite for Track W165-A:
   1. ABI v2.x: AFM_PF_OP_SINGLE_SEQ_FP32 (1ULL << 38) and AFM_PF_OP_VALID_MASK.
   2. Host C++20 engine tests: pf_validate_config, pf_compute_layout slab/scratch/ping-pong
@@ -128,19 +128,21 @@ def test_abi_single_seq_fp32_c99_and_cpp20_clean() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         c_src = Path(td) / "check_c99.c"
+        c_exe = Path(td) / "check_c99"
         c_src.write_text(
             '#include "abi/afm_pairformer_v2_api.h"\n'
-            "int check_flags(void) {\n"
-            "  return (AFM_PF_OP_SINGLE_SEQ_FP32 == (1ULL << 38)) &&\n"
-            "         (AFM_PF_OP_VALID_MASK == ((1ULL << 39) - 1ULL));\n"
+            "int main(void) {\n"
+            "  return ((AFM_PF_OP_SINGLE_SEQ_FP32 == (1ULL << 38)) &&\n"
+            "          (AFM_PF_OP_VALID_MASK == ((1ULL << 39) - 1ULL))) ? 0 : 1;\n"
             "}\n",
             encoding="utf-8",
         )
         subprocess.run(
-            ["clang", "-std=c99", "-Wall", "-Wextra", "-Werror", "-c",
-             "-I", str(CORE_DIR), str(c_src), "-o", str(Path(td) / "check_c99.o")],
+            ["clang", "-std=c99", "-Wall", "-Wextra", "-Werror",
+             "-I", str(CORE_DIR), str(c_src), "-o", str(c_exe)],
             check=True,
         )
+        subprocess.run([str(c_exe)], check=True)
 
 
 def test_pf_single_fp32_source_portability_and_ieee_math() -> None:
@@ -150,7 +152,7 @@ def test_pf_single_fp32_source_portability_and_ieee_math() -> None:
     # License headers present on both new files.
     for text in (cuh, cu):
         assert "Copyright (c) 2026 Ariax Bio, LLC. All rights reserved." in text
-        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1" in text
+        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2" in text
 
     # Zero Hopper/Blackwell arch-locked PTX and zero capture-unsafe calls (code lines only).
     cu_code = "\n".join(line for line in cu.splitlines() if not line.lstrip().startswith("//"))

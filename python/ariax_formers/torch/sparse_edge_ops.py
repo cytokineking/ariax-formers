@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Tier-1 PyTorch API for sparse kNN graph construction, attention, and message reduction.
 
 Matches the Wave 14 Track W14-B native tensor contracts:
@@ -98,6 +98,52 @@ def _same_cuda_device(*tensors: Any) -> bool:
     return first is not None
 
 
+def _same_mps_device(*tensors: Any) -> bool:
+    first = None
+    for t in tensors:
+        if t is None:
+            continue
+        if t.device.type != "mps":
+            return False
+        if first is None:
+            first = t.device
+        elif t.device != first:
+            return False
+    return first is not None
+
+
+def _get_mps_sparse_ext(op_names: tuple[str, ...]) -> tuple[Any | None, Any | None]:
+    """Lazily return ``(ext, _mps_dispatch)`` if MPS sparse ops are enabled & registered."""
+    try:
+        from ariax_formers.core import backends as afm_backends
+        from ariax_formers.metal import _mps_dispatch
+
+        backend = afm_backends.configured_backend()
+        if backend in ("cuda", "tpu", "cpu"):
+            return None, None
+        if not _mps_dispatch.is_mps_native_available(
+            auto_build=True,
+            require_experimental_flag=(backend == "auto"),
+        ):
+            return None, None
+        ext = _mps_dispatch._get_ext(require=False, auto_build=False)
+        if ext is None or not all(hasattr(ext, n) for n in op_names):
+            return None, None
+        return ext, _mps_dispatch
+    except Exception:
+        return None, None
+
+
+def _safe_idx_to_i32(torch: Any, nbr_idx: Any, n_k: int) -> Any:
+    """Convert int64/int32 neighbor indices to int32 mapping OOB entries to -1 safely."""
+    if nbr_idx.dtype == torch.int32:
+        return nbr_idx.contiguous()
+    idx_l = nbr_idx.to(torch.int64)
+    invalid = (idx_l < 0) | (idx_l >= int(n_k))
+    safe = torch.where(invalid, torch.full_like(idx_l, -1), idx_l)
+    return safe.to(torch.int32).contiguous()
+
+
 # ---------------------------------------------------------------------------
 # edge_knn_build
 # ---------------------------------------------------------------------------
@@ -192,6 +238,62 @@ def edge_knn_build(
     out_dtype = coords_q.dtype
     cdtype = _compute_dtype(torch, coords_q, ck)
     dev = coords_q.device
+
+    max_i32 = (1 << 31) - 2
+    if (
+        not needs_grad
+        and _same_mps_device(coords_q, ck, mask_q, mk)
+        and coords_q.dtype == torch.float32
+        and ck.dtype == torch.float32
+        and n_q > 0
+        and n_k > 0
+        and 1 <= k_int <= 64
+        and 0 <= num_rbf_int <= 64
+        and n_q <= max_i32
+        and n_k <= max_i32
+    ):
+        ext, md = _get_mps_sparse_ext(("edge_knn_build",))
+        if ext is not None and md is not None:
+            try:
+                flags = 0
+                if exclude_self and is_self:
+                    flags |= md.EDGE_KNN_FLAG_EXCLUDE_SELF
+                if num_rbf_int > 0:
+                    flags |= md.EDGE_KNN_FLAG_COMPUTE_RBF
+                if compute_unit_vec:
+                    flags |= md.EDGE_KNN_FLAG_COMPUTE_UNIT
+                mq_f = (
+                    _mask_pos_bool(torch, mask_q).to(torch.float32).reshape(b_flat, n_q).contiguous()
+                    if mask_q is not None
+                    else None
+                )
+                mk_f = (
+                    _mask_pos_bool(torch, mk).to(torch.float32).reshape(b_flat, n_k).contiguous()
+                    if mk is not None
+                    else None
+                )
+                ni, nd, nm, rbf_t, uv_t = md.edge_knn_build(
+                    coords_q.reshape(b_flat, n_q, 3).contiguous(),
+                    ck.reshape(b_flat, n_k, 3).contiguous(),
+                    mask_q=mq_f,
+                    mask_k=mk_f,
+                    K=k_int,
+                    num_rbf=num_rbf_int,
+                    rbf_min=float(rbf_min),
+                    rbf_max=float(rbf_max),
+                    rbf_sigma=float(rbf_sigma),
+                    eps=float(eps),
+                    flags=flags,
+                )
+                return (
+                    ni.to(torch.int64).reshape(*lead, n_q, k_int),
+                    nd.reshape(*lead, n_q, k_int),
+                    (nm > 0).reshape(*lead, n_q, k_int),
+                    rbf_t.reshape(*lead, n_q, k_int, num_rbf_int) if num_rbf_int > 0 else None,
+                    uv_t.reshape(*lead, n_q, k_int, 3) if compute_unit_vec else None,
+                )
+            except Exception:
+                pass
 
     if n_q == 0 or n_k == 0 or k_int == 0:
         nbr_idx = torch.zeros((*lead, n_q, k_int), dtype=torch.int64, device=dev)
@@ -375,6 +477,7 @@ def _get_edge_attn_fn() -> type:
             scale_f = float(scale) if scale is not None else (1.0 / math.sqrt(float(d)) if d > 0 else 0.0)
             ctx.scale = scale_f
             ctx.used_native = False
+            ctx.used_mps = False
             ctx.is_empty = (n_q == 0 or n_k == 0 or k_nbr == 0)
             ctx.has_bias = edge_bias is not None
             ctx.has_mask = nbr_mask is not None
@@ -428,6 +531,48 @@ def _get_edge_attn_fn() -> type:
                     except (NotImplementedError, TypeError):
                         pass
 
+            max_i32 = (1 << 31) - 2
+            if (
+                scale_f > 0.0
+                and d == d_v
+                and 1 <= k_nbr <= 64
+                and 1 <= h <= 32
+                and 1 <= d <= 64
+                and n_k <= max_i32
+                and _same_mps_device(q, k, v, nbr_idx, edge_bias, nbr_mask)
+                and q.dtype in (torch.float32, torch.bfloat16)
+                and k.dtype == q.dtype
+                and v.dtype == q.dtype
+                and (edge_bias is None or edge_bias.dtype == q.dtype)
+            ):
+                ext, md = _get_mps_sparse_ext(("edge_attn_fwd", "edge_attn_bwd"))
+                if ext is not None and md is not None:
+                    try:
+                        flags = 0
+                        if q.dtype == torch.bfloat16:
+                            flags |= md.EDGE_FLAG_BF16_IO
+                        if edge_bias is not None:
+                            flags |= md.EDGE_FLAG_HAS_EDGE_BIAS
+                        if nbr_mask is not None:
+                            flags |= md.EDGE_FLAG_HAS_MASK
+                        idx_i32 = _safe_idx_to_i32(torch, nbr_idx, n_k).reshape(b, n_q, k_nbr)
+                        nm_f = (
+                            _mask_pos_bool(torch, nbr_mask).to(torch.float32).reshape(b, n_q, k_nbr).contiguous()
+                            if nbr_mask is not None
+                            else None
+                        )
+                        qf = q.detach().reshape(b, n_q, h, d).contiguous()
+                        kf = k.detach().reshape(b, n_k, h, d).contiguous()
+                        vf = v.detach().reshape(b, n_k, h, d).contiguous()
+                        ebf = edge_bias.detach().reshape(b, n_q, k_nbr, h).contiguous() if edge_bias is not None else None
+                        out, lse = ext.edge_attn_fwd(qf, kf, vf, idx_i32, ebf, nm_f, scale_f, flags)
+                        ctx.used_mps = True
+                        ctx.mps_flags = int(flags)
+                        ctx.save_for_backward(qf, kf, vf, idx_i32, ebf, nm_f, out, lse)
+                        return out.reshape(*lead, n_q, h, d)
+                    except Exception:
+                        pass
+
             cdtype = _compute_dtype(torch, q, k, v, edge_bias)
             q_c = q.to(cdtype).reshape(b, n_q, h, d)
             k_c = k.to(cdtype).reshape(b, n_k, h, d)
@@ -478,6 +623,29 @@ def _get_edge_attn_fn() -> type:
                     torch.zeros_like(saved[2]) if ctx.needs_input_grad[2] else None,
                     None,
                     torch.zeros_like(saved[4]) if (ctx.has_bias and ctx.needs_input_grad[4]) else None,
+                    None,
+                    None,
+                )
+
+            if ctx.used_mps:
+                ext, _md = _get_mps_sparse_ext(("edge_attn_bwd",))
+                if ext is None:
+                    raise RuntimeError("Native ariax_formers_mps.edge_attn_bwd disappeared after forward")
+                qf, kf, vf, idx_i32, ebf, nm_f, out, lse = ctx.saved_tensors
+                b, n_q, h, d = qf.shape
+                d_out = grad_out.detach().to(qf.dtype).reshape(b, n_q, h, d).contiguous()
+                need_db = bool(ctx.has_bias and ctx.needs_input_grad[4])
+                dq, dk, dv, db = ext.edge_attn_bwd(
+                    qf, kf, vf, idx_i32, ebf, nm_f, out, lse, d_out,
+                    float(ctx.scale), int(ctx.mps_flags), need_db,
+                )
+                s_q, s_k, s_v, s_b = ctx.orig_shapes
+                return (
+                    dq.reshape(s_q) if ctx.needs_input_grad[0] else None,
+                    dk.reshape(s_k) if ctx.needs_input_grad[1] else None,
+                    dv.reshape(s_v) if ctx.needs_input_grad[2] else None,
+                    None,
+                    db.reshape(s_b) if (need_db and int(db.numel()) > 0 and s_b is not None) else None,
                     None,
                     None,
                 )
@@ -642,6 +810,7 @@ def _get_edge_reduce_fn() -> type:
             ctx.reduce_op = reduce_op
             ctx.gate_sigmoid = bool(gate_sigmoid)
             ctx.used_native = False
+            ctx.used_mps = False
             ctx.is_empty = (n_q == 0 or n_k == 0 or k_nbr == 0)
             ctx.has_edge_feat = edge_feat is not None
             ctx.has_gate = gate is not None
@@ -687,6 +856,57 @@ def _get_edge_reduce_fn() -> type:
                         ctx.save_for_backward(src_nodes, nbr_idx, edge_feat, gate, nbr_mask, out, *extra)
                         return out
                     except (NotImplementedError, TypeError):
+                        pass
+
+            max_i32 = (1 << 31) - 2
+            gate_full = gate is None or tuple(gate.shape) == (*lead, n_q, k_nbr, c)
+            if (
+                gate_full
+                and 1 <= k_nbr <= 64
+                and 1 <= c <= 512
+                and n_k <= max_i32
+                and _same_mps_device(src_nodes, nbr_idx, edge_feat, gate, nbr_mask)
+                and src_nodes.dtype in (torch.float32, torch.bfloat16)
+                and (edge_feat is None or edge_feat.dtype == src_nodes.dtype)
+                and (gate is None or gate.dtype == src_nodes.dtype)
+            ):
+                ext, md = _get_mps_sparse_ext(("edge_reduce_fwd", "edge_reduce_bwd"))
+                if ext is not None and md is not None:
+                    try:
+                        op_map = {"sum": md.EDGE_REDUCE_SUM, "mean": md.EDGE_REDUCE_MEAN, "max": md.EDGE_REDUCE_MAX}
+                        op_code = int(op_map[reduce_op])
+                        flags = 0
+                        if src_nodes.dtype == torch.bfloat16:
+                            flags |= md.EDGE_FLAG_BF16_IO
+                        if edge_feat is not None:
+                            flags |= md.EDGE_FLAG_HAS_EDGE_FEAT
+                        if gate is not None:
+                            flags |= md.EDGE_FLAG_HAS_GATE
+                            if gate_sigmoid:
+                                flags |= md.EDGE_FLAG_GATE_SIGMOID
+                        if nbr_mask is not None:
+                            flags |= md.EDGE_FLAG_HAS_MASK
+                        idx_i32 = _safe_idx_to_i32(torch, nbr_idx, n_k).reshape(b, n_q, k_nbr)
+                        nm_f = None
+                        if nbr_mask is not None:
+                            nm_raw = nbr_mask.detach().reshape(b, n_q, k_nbr)
+                            if nm_raw.dtype == torch.bool:
+                                nm_f = nm_raw.to(torch.float32).contiguous()
+                            else:
+                                nm_c = nm_raw.to(torch.float32)
+                                nm_pos = torch.isfinite(nm_c) & (nm_c > 0)
+                                nm_f = torch.where(nm_pos, nm_c, torch.zeros_like(nm_c)).contiguous()
+                        src_f = src_nodes.detach().reshape(b, n_k, c).contiguous()
+                        ef_f = edge_feat.detach().reshape(b, n_q, k_nbr, c).contiguous() if edge_feat is not None else None
+                        gt_f = gate.detach().reshape(b, n_q, k_nbr, c).contiguous() if gate is not None else None
+                        out, am = ext.edge_reduce_fwd(src_f, idx_i32, ef_f, gt_f, nm_f, op_code, flags)
+                        am_saved = am if (op_code == int(md.EDGE_REDUCE_MAX) and int(am.numel()) > 0) else None
+                        ctx.used_mps = True
+                        ctx.mps_flags = int(flags)
+                        ctx.mps_op_code = op_code
+                        ctx.save_for_backward(src_f, idx_i32, ef_f, gt_f, nm_f, am_saved)
+                        return out.reshape(*lead, n_q, c)
+                    except Exception:
                         pass
 
             cdtype = _compute_dtype(torch, src_nodes, edge_feat, gate)
@@ -761,6 +981,31 @@ def _get_edge_reduce_fn() -> type:
                     None,
                     torch.zeros_like(saved[2]) if (ctx.has_edge_feat and ctx.needs_input_grad[2]) else None,
                     torch.zeros_like(saved[3]) if (ctx.has_gate and ctx.needs_input_grad[3]) else None,
+                    None,
+                    None,
+                    None,
+                )
+
+            if ctx.used_mps:
+                ext, _md = _get_mps_sparse_ext(("edge_reduce_bwd",))
+                if ext is None:
+                    raise RuntimeError("Native ariax_formers_mps.edge_reduce_bwd disappeared after forward")
+                src_f, idx_i32, ef_f, gt_f, nm_f, am_saved = ctx.saved_tensors
+                b, n_q, _ = idx_i32.shape
+                c = int(src_f.shape[-1])
+                d_out = grad_out.detach().to(src_f.dtype).reshape(b, n_q, c).contiguous()
+                need_de = bool(ctx.has_edge_feat and ctx.needs_input_grad[2])
+                need_dg = bool(ctx.has_gate and ctx.needs_input_grad[3])
+                dsrc, dedge, dgate = ext.edge_reduce_bwd(
+                    src_f, idx_i32, ef_f, gt_f, nm_f, am_saved, d_out,
+                    int(ctx.mps_op_code), int(ctx.mps_flags), need_de, need_dg,
+                )
+                s_src, s_e, s_g = ctx.orig_shapes
+                return (
+                    dsrc.reshape(s_src) if ctx.needs_input_grad[0] else None,
+                    None,
+                    dedge.reshape(s_e) if (need_de and int(dedge.numel()) > 0 and s_e is not None) else None,
+                    dgate.reshape(s_g) if (need_dg and int(dgate.numel()) > 0 and s_g is not None) else None,
                     None,
                     None,
                     None,

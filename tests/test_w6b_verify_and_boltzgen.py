@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU unit tests for W6B-Worker-2:
   1. P0.2: 3-way FP32-calibrated ``verify=True`` + OOM-safe cropped verification
      + global checkpoint-keyed verification cache + ``conversion_stats(model)``.
@@ -740,7 +740,6 @@ def test_miniformer_and_noseq_verify_and_telemetry():
 def test_global_verification_cache_reuses_identical_checkpoint_and_catches_bad_op(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    afm_convert._GLOBAL_VERIFIED_KEYS.clear()
     ct1 = _init_frozen(_ExactCondTrans(dim_a=16, dim_s=16, mult=2), seed=81)
     ct2 = _init_frozen(_ExactCondTrans(dim_a=16, dim_s=16, mult=2), seed=81)
     ct3 = _init_frozen(_ExactCondTrans(dim_a=16, dim_s=16, mult=2), seed=81)
@@ -931,7 +930,6 @@ def test_p0_5_transposed_square_weight_misses_caches_and_verify_keys():
 
     # 4) End-to-end BoltzGen MiniTriangularUpdate square p_in.weight replaced with .t().
     GLOBAL_BOLTZGEN_TENSOR_CACHE.clear()
-    afm_convert._GLOBAL_VERIFIED_KEYS.clear()
     mtm = _init_frozen(_ExactMiniTriMul(dim=16), seed=127)
     asym = torch.randn(16, 16) * 0.2
     asym[0, 1] += 1.0
@@ -974,7 +972,6 @@ def test_p1_1_verify_never_rescues_nan_in_later_output_via_3way_fp32(
     mod = _DummyPairformer(n_blocks=64, c_s=8, c_z=8, dtype=torch.float32).eval()
     state, report = _make_dummy_state(mod, n_blocks=64, c_s=8, c_z=8)
     afm_convert._install_wrapper(state)
-    afm_convert._GLOBAL_VERIFIED_KEYS.clear()
 
     fp32_oracle_calls = 0
 

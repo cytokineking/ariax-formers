@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // CUDA implementation of AF2-Multimer StructureModule & Packed 1-GEMM IPA.
 // Zero raw cudaMalloc/cudaFree/cublasCreate; uses capture-safe ScopedCublasHandle.
@@ -7,7 +7,7 @@
 
 #include "../../engine/structure_module.hpp"
 #include "structure_ipa.cuh"
-#include "tc2_fj_capture_safe.cuh"
+#include "../../core/afm_cuda_runtime.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -142,7 +142,7 @@ inline Tc2Status check_ptr_align4(const void* p) noexcept {
 }  // namespace
 
 Tc2Status sm_cuda_warmup(int dev) {
-  cudaError_t err = tc2_fj_runtime::ScopedCublasHandle::warmup(dev);
+  cudaError_t err = afm::cuda::ScopedCublasHandle::warmup(dev);
   return (err == cudaSuccess) ? TC2_OK : TC2_ERR_CUDA;
 }
 
@@ -241,7 +241,7 @@ Tc2Status sm_cuda_ipa_forward(
     const Tc2SmWeightOffsets& wo,
     const SmScratchLayout& sl) {
   cudaStream_t stream = static_cast<cudaStream_t>(a->ctx->stream);
-  tc2_fj_runtime::ScopedCublasHandle ch(
+  afm::cuda::ScopedCublasHandle ch(
       static_cast<int>(a->ctx->device_ordinal), stream, a->ctx->cublas_ws_ptr);
   cublasHandle_t h = ch.get();
   if (!h) return TC2_ERR_CAPTURE_UNSAFE;
@@ -291,7 +291,7 @@ Tc2Status sm_cuda_ipa_backward(
     const Tc2SmWeightOffsets& wo,
     const SmScratchLayout& sl) {
   cudaStream_t stream = static_cast<cudaStream_t>(a->ctx->stream);
-  tc2_fj_runtime::ScopedCublasHandle ch(
+  afm::cuda::ScopedCublasHandle ch(
       static_cast<int>(a->ctx->device_ordinal), stream, a->ctx->cublas_ws_ptr);
   cublasHandle_t h = ch.get();
   if (!h) return TC2_ERR_CAPTURE_UNSAFE;
@@ -332,13 +332,11 @@ Tc2Status sm_cuda_ipa_backward(
   TC2_CHECK_LAST_KERNEL();
 
   // Backward through output_projection: d_final_act = d_out @ W_o^T
-  float* d_final_act = fptr(sc, sl.h_384_b); // Wait: need L * 2112! Re-use qkv_raw after prep? No, use sl.d_final_act after copying qkv_loc!
-  // Move qkv_loc into sl.qkv_raw (L * 576 <= L * 1152) so sl.d_final_act is 100% free!
+  // Move qkv_loc into sl.qkv_raw (L * 576 <= L * 1152) to free sl.d_final_act (L * 2112).
   TC2_CHECK_CUDA(cudaMemcpyAsync(
       qkv_raw, qkv_loc, static_cast<size_t>(L) * kLocPtsDim * sizeof(float),
       cudaMemcpyDeviceToDevice, stream));
-  d_final_act = fptr(sc, sl.d_final_act);
-  (void)h;
+  float* d_final_act = fptr(sc, sl.d_final_act);
   st = cublas_rm_gemm_f32(
       h, false, true, L, kOutIpaDim, kCs,
       a->d_out_in, kCs, wptr(wb, wo.out_proj_w), kCs,
@@ -407,7 +405,7 @@ Tc2Status sm_cuda_forward(
     const SmTapeLayout& tl,
     const SmScratchLayout& sl) {
   cudaStream_t stream = static_cast<cudaStream_t>(a->ctx->stream);
-  tc2_fj_runtime::ScopedCublasHandle ch(
+  afm::cuda::ScopedCublasHandle ch(
       static_cast<int>(a->ctx->device_ordinal), stream, a->ctx->cublas_ws_ptr);
   cublasHandle_t h = ch.get();
   if (!h) return TC2_ERR_CAPTURE_UNSAFE;
@@ -751,7 +749,7 @@ Tc2Status sm_cuda_backward(
     const SmTapeLayout& tl,
     const SmScratchLayout& sl) {
   cudaStream_t stream = static_cast<cudaStream_t>(a->ctx->stream);
-  tc2_fj_runtime::ScopedCublasHandle ch(
+  afm::cuda::ScopedCublasHandle ch(
       static_cast<int>(a->ctx->device_ordinal), stream, a->ctx->cublas_ws_ptr);
   cublasHandle_t h = ch.get();
   if (!h) return TC2_ERR_CAPTURE_UNSAFE;

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // C++20 RAII orchestration engine for ariax-formers Wave 3C-1:
 //   (A) C=64 TemplatePairStack (N_tmpl >= 1, 2 blocks/template, H=4, D_h=16, expand=2)

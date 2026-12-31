@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Zero-patch upstream plugin registry for ``ariax-formers``.
 
 Every upstream integration (ColabDesign, ColabFold, AlphaFold 2, AlphaFold 3,
@@ -223,6 +223,10 @@ class _LazyMpnnPlugin(UpstreamPlugin):
     trigger_modules = (
         "protein_mpnn_utils",
         "LigandMPNN.model_utils",
+        "pxdbench.tools.protmpnn.protein_mpnn_utils",
+        "rfantibody.proteinmpnn.model.protein_mpnn_utils",
+        "protpardelle.integrations.protein_mpnn",
+        "protein_mpnn.protein_mpnn_utils",
     )
 
     def _real_plugin(self) -> UpstreamPlugin | None:
@@ -274,13 +278,12 @@ class _LazyIpaModelsPlugin(UpstreamPlugin):
     layer = 2
     trigger_modules = (
         "openfold.model.structure_module",
-        "rfdiffusion.Attention_module",
-        "rfdiffusion.SE3_network",
         "genie.model.modules.invariant_point_attention",
-        "bioemu.denoiser",
-        "ImmuneBuilder.util",
-        "igfold.model.components.invariant_point_attention",
-        "frame2seq.models.ipa",
+        "genie3.generation.model.module.invariant_point_attention",
+        "bioemu.structure_module",
+        "ImmuneBuilder.models",
+        "igfold.model.components.IPABlock",
+        "frame2seq.openfold.model.structure_module",
     )
 
     def _real_plugin(self) -> UpstreamPlugin | None:
@@ -329,13 +332,7 @@ class _LazySparseModelsPlugin(UpstreamPlugin):
 
     name = "sparse_models"
     layer = 2
-    trigger_modules = (
-        "rf3.models.attention",
-        "rfd3.models.attention",
-        "promera.models.attention",
-        "proteina.models.attention",
-        "antifold.models.attention",
-    )
+    trigger_modules = ()
 
     def _real_plugin(self) -> UpstreamPlugin | None:
         current = _REGISTRY.get(self.name)
@@ -440,48 +437,46 @@ for _eco_name, _eco_mod, _eco_triggers in (
         "rf3_rfd3",
         "ariax_formers.plugins.rf3_rfd3",
         (
-            "rf3.model.rf3",
             "rf3.model.RF3",
+            "rf3.model.RF3_structure",
             "rf3.model.layers.pairformer_layers",
-            "rf3.model.layers.diffusion_module",
             "rf3.model.layers.af3_diffusion_transformer",
-            "rfd3.model.rfd3",
             "rfd3.model.RFD3",
+            "rfd3.model.RFD3_diffusion_module",
             "rfd3.model.layers.pairformer_layers",
-            "rfd3.model.layers.diffusion_module",
-            "rfd3.model.layers.af3_diffusion_transformer",
-            "rfd3na.model.rfd3na",
+            "rfd3.model.layers.blocks",
+            "rfd3na.model.RFD3",
+            "rfd3na.model.RFD3_diffusion_module",
+            "rfd3na.model.layers.pairformer_layers",
+            "rfd3na.model.layers.blocks",
         ),
     ),
     (
         "rfd4_proteina",
         "ariax_formers.plugins.rfd4_proteina",
         (
-            "rfd4.model.trunk",
-            "rfd4.model.dit",
             "rfproteina.nn.local_latents_transformer",
-            "proteina.models.proteina",
-            "proteina.models.transformer",
-            "proteina_complexa.models.transformer",
+            "proteinfoundation.nn.protein_transformer",
+            "proteinfoundation.nn.local_latents_transformer",
+            "proteinfoundation.nn.local_latents_transformer_v2",
         ),
     ),
     (
         "mol1",
         "ariax_formers.plugins.mol1",
         (
-            "mol1.model.trunk",
-            "mol1.model.pairformer",
-            "molence.model.mol1",
+            "mol.model.modules.pairformer",
+            "mol.model.mol",
         ),
     ),
     (
         "promera2",
         "ariax_formers.plugins.promera2",
         (
-            "promera2.model.promera2",
+            "promera2.model.model",
+            "promera2.model.trunk",
             "promera2.model.transformers",
-            "promera2.model.pairformer",
-            "promera2.model.atom_attention",
+            "promera.model.trunk",
             "promera.model.transformers",
         ),
     ),
@@ -489,21 +484,16 @@ for _eco_name, _eco_mod, _eco_triggers in (
         "bioemu2",
         "ariax_formers.plugins.bioemu2",
         (
-            "bioemu2.model.bioemu2",
-            "bioemu2.model.pairmixer",
-            "bioemu2.model.msa",
-            "bioemu2.model.denoiser",
-            "bioemu2.model.dual_stream",
+            "bioemu2.biomoa.modules.pairmixer",
+            "bioemu2.biomoa.modules.diffusion",
+            "bioemu2.biomoa.modules.transformer",
         ),
     ),
     (
         "chai1_eager",
         "ariax_formers.plugins.chai1_eager",
         (
-            "chai_lab.model.chai1",
-            "chai_lab.models.trunk",
-            "chai_lab.models.diffusion",
-            "chai_lab.models.esm",
+            "chai_lab.chai1",
         ),
     ),
 ):

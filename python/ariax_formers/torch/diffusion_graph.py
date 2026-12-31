@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Per-fold bias hoisting cache & leak-free, negative-cached CUDA Graph runner.
 
 Fixes the two core runtime issues behind slow eager denoising loops:

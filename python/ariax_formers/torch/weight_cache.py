@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Weak-keyed immutable packed weight-slab cache for PyTorch modules.
 
 Keyed by ``(id(module), tuple((p.data_ptr(), p._version if not is_inf else 0,
@@ -166,6 +166,41 @@ def pop_capture_guard() -> None:
     _CAPTURE_GUARD.pop()
 
 
+def _register_module_hooks_locked(cache: Any, module: nn.Module) -> None:
+    """Register GC eviction and ``load_state_dict`` invalidation hooks once per module."""
+    if module in cache._hooked:
+        return
+    cache._hooked.add(module)
+    cache_ref = weakref.ref(cache)
+    mod_ref = weakref.ref(module)
+    mod_id = id(module)
+    cache._alive_refs.add(mod_id)
+
+    def _on_finalize(_mid: int = mod_id) -> None:
+        c = cache_ref()
+        if c is None:
+            return
+        with c._lock:
+            c._alive_refs.discard(_mid)
+            c.evictions += 1
+
+    weakref.finalize(module, _on_finalize)
+
+    register_post = getattr(module, "register_load_state_dict_post_hook", None)
+    if callable(register_post):
+        def _on_load_state_dict(_mod: nn.Module, _incompatible: Any) -> None:
+            c = cache_ref()
+            m = mod_ref()
+            if m is not None:
+                _bump_module_weight_epoch(m)
+            if c is not None and m is not None:
+                c.invalidate(m, reason="load_state_dict")
+
+        handle = register_post(_on_load_state_dict)
+        if handle is not None:
+            cache._hook_handles[module] = handle
+
+
 class TorchWeightSlabCache:
     """Thread-safe weak-keyed cache mapping ``nn.Module`` snapshots to immutable slabs."""
 
@@ -186,39 +221,6 @@ class TorchWeightSlabCache:
         self.evictions = 0
         self._generation = 0
         self._alive_refs: set[int] = set()
-
-    def _register_hooks_locked(self, module: nn.Module) -> None:
-        if module in self._hooked:
-            return
-        self._hooked.add(module)
-        cache_ref = weakref.ref(self)
-        mod_ref = weakref.ref(module)
-        mod_id = id(module)
-        self._alive_refs.add(mod_id)
-
-        def _on_finalize(_mid: int = mod_id) -> None:
-            c = cache_ref()
-            if c is None:
-                return
-            with c._lock:
-                c._alive_refs.discard(_mid)
-                c.evictions += 1
-
-        weakref.finalize(module, _on_finalize)
-
-        register_post = getattr(module, "register_load_state_dict_post_hook", None)
-        if callable(register_post):
-            def _on_load_state_dict(_mod: nn.Module, _incompatible: Any) -> None:
-                c = cache_ref()
-                m = mod_ref()
-                if m is not None:
-                    _bump_module_weight_epoch(m)
-                if c is not None and m is not None:
-                    c.invalidate(m, reason="load_state_dict")
-
-            handle = register_post(_on_load_state_dict)
-            if handle is not None:
-                self._hook_handles[module] = handle
 
     def make_key(
         self,
@@ -366,7 +368,7 @@ class TorchWeightSlabCache:
             self.misses += 1
             self.packs += 1
             if not bypass_cache and self._generation == pub_gen:
-                self._register_hooks_locked(module)
+                _register_module_hooks_locked(self, module)
                 bucket = self._store.get(module)
                 if bucket is None:
                     bucket = {}
@@ -380,7 +382,7 @@ class TorchWeightSlabCache:
     def ensure_epoch_hook(self, module: nn.Module) -> None:
         """Ensure ``load_state_dict`` post-hook is registered on *module*."""
         with self._lock:
-            self._register_hooks_locked(module)
+            _register_module_hooks_locked(self, module)
 
     def record_frozen_local_hit(self) -> None:
         """Record a module-local frozen slab cache hit."""
@@ -519,39 +521,6 @@ class TorchTensorDictCache:
         self._generation = 0
         self._alive_refs: set[int] = set()
 
-    def _register_hooks_locked(self, module: nn.Module) -> None:
-        if module in self._hooked:
-            return
-        self._hooked.add(module)
-        cache_ref = weakref.ref(self)
-        mod_ref = weakref.ref(module)
-        mod_id = id(module)
-        self._alive_refs.add(mod_id)
-
-        def _on_finalize(_mid: int = mod_id) -> None:
-            c = cache_ref()
-            if c is None:
-                return
-            with c._lock:
-                c._alive_refs.discard(_mid)
-                c.evictions += 1
-
-        weakref.finalize(module, _on_finalize)
-
-        register_post = getattr(module, "register_load_state_dict_post_hook", None)
-        if callable(register_post):
-            def _on_load_state_dict(_mod: nn.Module, _incompatible: Any) -> None:
-                c = cache_ref()
-                m = mod_ref()
-                if m is not None:
-                    _bump_module_weight_epoch(m)
-                if c is not None and m is not None:
-                    c.invalidate(m, reason="load_state_dict")
-
-            handle = register_post(_on_load_state_dict)
-            if handle is not None:
-                self._hook_handles[module] = handle
-
     def get_or_build(
         self,
         module: nn.Module,
@@ -569,12 +538,16 @@ class TorchTensorDictCache:
         bypass_cache = has_inf and not allow_inf
         if not bypass_cache:
             with self._lock:
+                pub_gen = self._generation
                 bucket = self._store.get(module)
                 if bucket is not None:
                     hit = bucket.get(key)
                     if hit is not None:
                         self.hits += 1
                         return hit[1]
+        else:
+            with self._lock:
+                pub_gen = self._generation
 
         if is_in_graph_capture():
             raise RuntimeError(
@@ -593,8 +566,8 @@ class TorchTensorDictCache:
 
         with self._lock:
             self.misses += 1
-            if not bypass_cache:
-                self._register_hooks_locked(module)
+            if not bypass_cache and self._generation == pub_gen:
+                _register_module_hooks_locked(self, module)
                 bucket = self._store.get(module)
                 if bucket is None:
                     bucket = {}
@@ -605,22 +578,38 @@ class TorchTensorDictCache:
                 bucket[key] = (has_inf, safe_dict)
         return safe_dict
 
-    def invalidate(self, module: nn.Module) -> int:
+    def _record_invalidation_reason_locked(self, reason: str, count: int) -> None:
+        if count <= 0:
+            return
+        r = str(reason or "manual")
+        self.invalidation_reasons[r] = self.invalidation_reasons.get(r, 0) + count
+
+    def invalidate(self, module: nn.Module, reason: str = "manual") -> int:
         with self._lock:
+            self._generation += 1
             bucket = self._store.pop(module, None)
             if not bucket:
                 return 0
             count = len(bucket)
             self.invalidations += count
+            self._record_invalidation_reason_locked(reason, count)
             return count
 
-    def evict_module(self, module: nn.Module, *, remove_hook: bool = False) -> int:
+    def evict_module(
+        self,
+        module: nn.Module,
+        *,
+        remove_hook: bool = False,
+        reason: str = "evict_module",
+    ) -> int:
         with self._lock:
+            self._generation += 1
             count = 0
             bucket = self._store.pop(module, None)
             if bucket:
                 count = len(bucket)
                 self.invalidations += count
+                self._record_invalidation_reason_locked(reason, count)
             if remove_hook:
                 handle = self._hook_handles.pop(module, None)
                 if handle is not None:
@@ -640,9 +629,13 @@ class TorchTensorDictCache:
 
     def clear(self) -> None:
         with self._lock:
+            self._generation += 1
+            dropped = sum(len(b) for b in self._store.values())
             self._store.clear()
+            if dropped:
+                self._record_invalidation_reason_locked("clear", dropped)
 
-    def stats(self) -> dict[str, int]:
+    def stats(self) -> dict[str, Any]:
         with self._lock:
             live_entries = sum(len(b) for b in self._store.values())
             inf_entries = sum(
@@ -655,6 +648,7 @@ class TorchTensorDictCache:
                 "hits": self.hits,
                 "misses": self.misses,
                 "invalidations": self.invalidations,
+                "invalidation_reasons": dict(self.invalidation_reasons),
                 "evictions": self.evictions,
             }
 

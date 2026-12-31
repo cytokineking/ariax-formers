@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 // Isolated device TU for Hopper sm_90a compact short-L TriangleAttention (L in [64, 256], L % 8 == 0).
 // Conforms to frozen Tc2TriAttnFwdArgs / Tc2TriAttnBwdArgs ABI (zero cudaMalloc, CMDBUF=1 capture-safe).
 #include "triattn_sm90a_short.cuh"

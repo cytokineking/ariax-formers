@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Exact dual-RNG vectorized JAX PRNG dropout packer for the native CUDA trunk.
 
 Preserves BOTH:
@@ -633,9 +633,10 @@ def pack_pass_dropouts(
         and _key_is_threefry2x32(monomer_tmpl_keys)
     )
     if gpu_threefry_enabled() and keys_ok and L > 0 and L <= 2048 and num_main_blocks > 0 and num_extra_blocks > 0:
+        from ariax_formers.core import env as _afm_env
         from ariax_formers.jax import trunk_ops
 
-        cmdbuf = os.environ.get("BC2_CUDA_FOLDJET_CMDBUF", "1").strip() != "0"
+        cmdbuf = _afm_env.cmdbuf_enabled()
         _, arch_tag, dev_ord = trunk_ops.ensure_trunk_registered(cmdbuf=cmdbuf)
         tname = trunk_ops._target_name(
             "tc2_trunk_gen_all_masks_threefry", arch_tag=arch_tag, dev_ord=dev_ord, cmdbuf=cmdbuf

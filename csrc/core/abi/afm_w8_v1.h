@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Ariax Bio, LLC. All rights reserved. */
-/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 */
 /*
  * Pure-C standalone additive C-ABI header for opt-in W8A16 weight-only
  * quantization and fused in-register decode GEMMs (INT8 group-128 & FP8 E4M3FN

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Descriptor-safe instance & class-level patch ownership manager.
 
 Pure standard-library at import time: ZERO eager ``jax``, ``torch``, or ``numpy``

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Persistent auto-tuner, weight-stationary B>1 multi-binder batcher, and
 L=2048..4096 big-mode streaming VRAM planner for ``ariax-formers``.
 

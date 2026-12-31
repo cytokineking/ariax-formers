@@ -1,5 +1,8 @@
 include LICENSE
 include AGENTS.md
+include CLAUDE.md
+include CONTRIBUTING.md
+include CHANGELOG.md
 include README.md
 include pyproject.toml
 include setup.py
@@ -7,7 +10,8 @@ graft csrc
 graft LICENSES
 prune tests
 prune results
+prune logs
 prune .worktrees
 prune dist
 prune build
-global-exclude __pycache__ *.py[cod] *.o *.so *.so.* *.dylib *.lock *.ref *.err *.raw *.log .DS_Store
+global-exclude __pycache__ *.py[cod] *.o *.so *.so.* *.dylib *.lock *.ref *.err *.raw *.log *.bak *.orig *.air *.metallib *.ptx *.cubin *.fatbin *.out .env .env.* .DS_Store

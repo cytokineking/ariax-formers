@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 AND MIT
 //
 // W14-1: Exact 16-Bit BF16 Hopper sm_90a TriAttn B2 Accelerated Pipeline
 //   (C=128, NH=4, D=32, FP32 dBias, BC2_CUDA_FP8=0, zero cluster=4, zero cudaMalloc, kMaxL=2048).
@@ -107,19 +107,23 @@ __device__ __forceinline__ void store_dkdv_full(
     bf* __restrict__ DK, bf* __restrict__ DV,
     int L, int n, int h, int kt, int k_base_t, int t4, int lane,
     const float (&dk)[16], const float (&dv)[16]) {
-  const int k0 = kt * 64 + k_base_t;
-  const long rbase = static_cast<long>(n) * L + k0;
+  const int row0 = kt * 64 + k_base_t;
+  const long base_row = static_cast<long>(n) * L + row0;
+  const long col_base = static_cast<long>(h) * D + 8 * t4;
+  uint32_t pk_k[2][4];
+  uint32_t pk_v[2][4];
 #pragma unroll
-  for (int hf = 0; hf < 2; ++hf) {
-    uint32_t ink[4], inv[4];
+  for (int i = 0; i < 4; ++i) {
+    pk_k[0][i] = pack2(dk[4 * i + 0], dk[4 * i + 1]);
+    pk_v[0][i] = pack2(dv[4 * i + 0], dv[4 * i + 1]);
+    pk_k[1][i] = pack2(dk[4 * i + 2], dk[4 * i + 3]);
+    pk_v[1][i] = pack2(dv[4 * i + 2], dv[4 * i + 3]);
+  }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      ink[i] = pack2(dk[4 * i + 2 * hf], dk[4 * i + 2 * hf + 1]);
-      inv[i] = pack2(dv[4 * i + 2 * hf], dv[4 * i + 2 * hf + 1]);
-    }
-    const long off = (rbase + 8 * hf) * C + h * D + 8 * t4;
-    *reinterpret_cast<uint4*>(DK + off) = quad_transpose_m(ink, lane);
-    *reinterpret_cast<uint4*>(DV + off) = quad_transpose_m(inv, lane);
+  for (int pair = 0; pair < 2; ++pair) {
+    const long elem_off = (base_row + 8 * pair) * C + col_base;
+    *reinterpret_cast<uint4*>(DK + elem_off) = quad_transpose_m(pk_k[pair], lane);
+    *reinterpret_cast<uint4*>(DV + elem_off) = quad_transpose_m(pk_v[pair], lane);
   }
 }
 
@@ -525,15 +529,7 @@ __global__ void __launch_bounds__(256, 1) kr2_dv4_fast_guarded(
       }
       const uint32_t bt = sB(w, ds), dbb = sDB(w, bs), dsw = sDS(w);
       float st0[32], dp0[32], st1[32], dp1[32], dq_cur[16], b_reg[32];
-#pragma unroll
-      for (int i2 = 0; i2 < 4; ++i2) {
-        const int qr = 16 * i2 + tq;
-        uint32_t r4[4];
-        ldsm_x4_t(bt + qr * 128 + ((tch ^ (qr & 7)) << 4), r4);
-        const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
-        b_reg[8 * i2] = a0.x; b_reg[8 * i2 + 1] = a0.y; b_reg[8 * i2 + 2] = a1.x; b_reg[8 * i2 + 3] = a1.y;
-        b_reg[8 * i2 + 4] = a2.x; b_reg[8 * i2 + 5] = a2.y; b_reg[8 * i2 + 6] = a3.x; b_reg[8 * i2 + 7] = a3.y;
-      }
+      load_bias_tile_transposed_f32(bt, tq, tch, b_reg);
 #pragma unroll
       for (int i = 0; i < 32; ++i) st0[i] = b_reg[i];
       wg_fence();
@@ -690,15 +686,7 @@ __global__ void __launch_bounds__(256, 1) kr2_dv4_fast_guarded(
 #pragma unroll 1
         for (int r = 0; r < 2; ++r) {
           float st_[32], dp[32];
-#pragma unroll
-          for (int i2 = 0; i2 < 4; ++i2) {
-            const int qr = 16 * i2 + tq;
-            uint32_t r4[4];
-            ldsm_x4_t(bt + qr * 128 + ((tch ^ (qr & 7)) << 4), r4);
-            const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
-            st_[8 * i2] = a0.x; st_[8 * i2 + 1] = a0.y; st_[8 * i2 + 2] = a1.x; st_[8 * i2 + 3] = a1.y;
-            st_[8 * i2 + 4] = a2.x; st_[8 * i2 + 5] = a2.y; st_[8 * i2 + 6] = a3.x; st_[8 * i2 + 7] = a3.y;
-          }
+          load_bias_tile_transposed_f32(bt, tq, tch, st_);
           wg_fence();
           mma_ss_n64<0, 0>(st_, desc_k64(sK(r, w)), desc_k64(sQ(ds, r)), 1u);
           mma_ss_n64<0, 0>(st_, desc_k64(sK(r, w) + 32), desc_k64(sQ(ds, r) + 32), 1u);
@@ -1039,15 +1027,7 @@ __global__ void __launch_bounds__(256, 1) kr2_dv4_edge_guarded(
         if (has_k) {
           const uint32_t bt = sB(w, ds), dbb = sDB(w, bs), dsw = sDS(w);
           float st0[32], dp0[32], st1[32], dp1[32], b_reg[32];
-#pragma unroll
-          for (int i2 = 0; i2 < 4; ++i2) {
-            const int qr = 16 * i2 + tq;
-            uint32_t r4[4];
-            ldsm_x4_t(bt + qr * 128 + ((tch ^ (qr & 7)) << 4), r4);
-            const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
-            b_reg[8 * i2] = a0.x; b_reg[8 * i2 + 1] = a0.y; b_reg[8 * i2 + 2] = a1.x; b_reg[8 * i2 + 3] = a1.y;
-            b_reg[8 * i2 + 4] = a2.x; b_reg[8 * i2 + 5] = a2.y; b_reg[8 * i2 + 6] = a3.x; b_reg[8 * i2 + 7] = a3.y;
-          }
+          load_bias_tile_transposed_f32(bt, tq, tch, b_reg);
 #pragma unroll
           for (int i = 0; i < 32; ++i) st0[i] = b_reg[i];
           wg_fence();
@@ -1226,15 +1206,7 @@ __global__ void __launch_bounds__(256, 1) kr2_dv4_edge_guarded(
           const bool rl = r ? rl1 : rl0;
           if (!rl) continue;
           float st_[32], dp[32];
-#pragma unroll
-          for (int i2 = 0; i2 < 4; ++i2) {
-            const int qr = 16 * i2 + tq;
-            uint32_t r4[4];
-            ldsm_x4_t(bt + qr * 128 + ((tch ^ (qr & 7)) << 4), r4);
-            const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
-            st_[8 * i2] = a0.x; st_[8 * i2 + 1] = a0.y; st_[8 * i2 + 2] = a1.x; st_[8 * i2 + 3] = a1.y;
-            st_[8 * i2 + 4] = a2.x; st_[8 * i2 + 5] = a2.y; st_[8 * i2 + 6] = a3.x; st_[8 * i2 + 7] = a3.y;
-          }
+          load_bias_tile_transposed_f32(bt, tq, tch, st_);
           wg_fence();
           mma_ss_n64<0, 0>(st_, desc_k64(sK(r, w)), desc_k64(sQ(ds, r)), 1u);
           mma_ss_n64<0, 0>(st_, desc_k64(sK(r, w) + 32), desc_k64(sQ(ds, r) + 32), 1u);
@@ -1454,13 +1426,13 @@ template <int QT_TAIL, bool HAS_DEAD>
 __global__ void __launch_bounds__(256, 1) kr2_nf_fallback_guarded(
     int L, int lse_ld, int kg_total, int qt_full, int rem_q, int ntasks,
     float scl, float scale,
-    const __grid_constant__ CUtensorMap qmap,
-    const __grid_constant__ CUtensorMap dmap,
-    const __grid_constant__ CUtensorMap kmap,
-    const __grid_constant__ CUtensorMap vmap,
-    const __grid_constant__ CUtensorMap bmap,
-    const __grid_constant__ CUtensorMap dbmap,
-    const __grid_constant__ CUtensorMap dqmap,
+    const __grid_constant__ CUtensorMap tma_q,
+    const __grid_constant__ CUtensorMap tma_d,
+    const __grid_constant__ CUtensorMap tma_k,
+    const __grid_constant__ CUtensorMap tma_v,
+    const __grid_constant__ CUtensorMap tma_b,
+    const __grid_constant__ CUtensorMap tma_db,
+    const __grid_constant__ CUtensorMap tma_dq,
     const float* __restrict__ LSE,
     const float* __restrict__ DELTA,
     const uint8_t* __restrict__ MASK,
@@ -1517,8 +1489,8 @@ __global__ void __launch_bounds__(256, 1) kr2_nf_fallback_guarded(
       expect_tx(qdf(s), static_cast<uint32_t>(KR * (2 * QT + 2 * lb)));
       for (int r = 0; r < KR; ++r) {
         const int n = min(g * KR + r, L - 1);
-        load_3d(&qmap, sQ(s, r), qdf(s), h * D, qt * BQ, n);
-        load_3d(&dmap, sD(s, r), qdf(s), h * D, qt * BQ, n);
+        load_3d(&tma_q, sQ(s, r), qdf(s), h * D, qt * BQ, n);
+        load_3d(&tma_d, sD(s, r), qdf(s), h * D, qt * BQ, n);
         const long li = (static_cast<long>(n) * NH + h) * lse_ld + qt * BQ;
         load_1d_bulk(sL(s, r), LSE + li, lb, qdf(s));
         load_1d_bulk(sDl(s, r), DELTA + li, lb, qdf(s));
@@ -1528,7 +1500,7 @@ __global__ void __launch_bounds__(256, 1) kr2_nf_fallback_guarded(
   auto fire_b = [&](int h, int kt, int qt, int d) {
     if (T == 0 && kt * 64 < L) {
       expect_tx(bfb(w, d), BT);
-      load_3d(&bmap, sB(w, d), bfb(w, d), kt * 64, qt * BQ, h);
+      load_3d(&tma_b, sB(w, d), bfb(w, d), kt * 64, qt * BQ, h);
     }
   };
 
@@ -1569,8 +1541,8 @@ __global__ void __launch_bounds__(256, 1) kr2_nf_fallback_guarded(
         const int n = min(g * KR + r, L - 1);
         for (int ww = 0; ww < 2; ++ww) {
           const int kk = min(kg * 2 + ww, (L - 1) / 64);
-          load_3d(&kmap, sK(r, ww), kvf, h * D, kk * 64, n);
-          load_3d(&vmap, sV(r, ww), kvf, h * D, kk * 64, n);
+          load_3d(&tma_k, sK(r, ww), kvf, h * D, kk * 64, n);
+          load_3d(&tma_v, sV(r, ww), kvf, h * D, kk * 64, n);
         }
       }
     }
@@ -1628,14 +1600,7 @@ __global__ void __launch_bounds__(256, 1) kr2_nf_fallback_guarded(
       float dq_out[2][16];
       if (has_k) {
         float st0[32], dp0[32], st1[32], dp1[32], b_reg[32];
-#pragma unroll
-        for (int i2 = 0; i2 < 4; ++i2) {
-          const int qr = 16 * i2 + tq; uint32_t r4[4];
-          ldsm_x4_t(bt + qr * 128 + ((tch ^ (qr & 7)) << 4), r4);
-          const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
-          b_reg[8 * i2 + 0] = a0.x; b_reg[8 * i2 + 1] = a0.y; b_reg[8 * i2 + 2] = a1.x; b_reg[8 * i2 + 3] = a1.y;
-          b_reg[8 * i2 + 4] = a2.x; b_reg[8 * i2 + 5] = a2.y; b_reg[8 * i2 + 6] = a3.x; b_reg[8 * i2 + 7] = a3.y;
-        }
+        load_bias_tile_transposed_f32(bt, tq, tch, b_reg);
 #pragma unroll
         for (int i = 0; i < 32; ++i) st0[i] = b_reg[i];
         wg_fence();
@@ -1743,8 +1708,8 @@ __global__ void __launch_bounds__(256, 1) kr2_nf_fallback_guarded(
         }
         fence_proxy_async(); named_sync(1 + w, 128);
         if (T == 0) {
-          reduce_add_3d(&dbmap, dbb, kt * 64, qt * BQ, h);
-          if (two_k) reduce_add_3d(&dbmap, dbb + 8192, kt * 64 + 32, qt * BQ, h);
+          reduce_add_3d(&tma_db, dbb, kt * 64, qt * BQ, h);
+          if (two_k) reduce_add_3d(&tma_db, dbb + 8192, kt * 64 + 32, qt * BQ, h);
           bulk_commit();
         }
         if (ds) db_in1 = true; else db_in0 = true;
@@ -1802,8 +1767,8 @@ __global__ void __launch_bounds__(256, 1) kr2_nf_fallback_guarded(
       }
       fence_proxy_async(); __syncthreads();
       if (tid == 0) {
-        if (rl0) reduce_add_3d(&dqmap, sDQ(ds, 0), h * D, qt * BQ, g * KR);
-        if (rl1) reduce_add_3d(&dqmap, sDQ(ds, 1), h * D, qt * BQ, g * KR + 1);
+        if (rl0) reduce_add_3d(&tma_dq, sDQ(ds, 0), h * D, qt * BQ, g * KR);
+        if (rl1) reduce_add_3d(&tma_dq, sDQ(ds, 1), h * D, qt * BQ, g * KR + 1);
         bulk_commit();
       }
       if (ds) dq_in1 = true; else dq_in0 = true;
@@ -1933,8 +1898,8 @@ __global__ void __launch_bounds__(256, 1) kr2_nf_fallback_guarded(
         }
         fence_proxy_async(); named_sync(1 + w, 128);
         if (T == 0) {
-          reduce_add_3d(&dbmap, dbb, kt * 64, qt * BQ, h);
-          if (two_k) reduce_add_3d(&dbmap, dbb + 8192, kt * 64 + 32, qt * BQ, h);
+          reduce_add_3d(&tma_db, dbb, kt * 64, qt * BQ, h);
+          if (two_k) reduce_add_3d(&tma_db, dbb + 8192, kt * 64 + 32, qt * BQ, h);
           bulk_commit();
         }
         if (ds) db_in1 = true; else db_in0 = true;
@@ -1971,8 +1936,8 @@ __global__ void __launch_bounds__(256, 1) kr2_nf_fallback_guarded(
       }
       fence_proxy_async(); __syncthreads();
       if (tid == 0) {
-        if (rl0) reduce_add_3d(&dqmap, sDQ(ds, 0), h * D, qt * BQ, g * KR);
-        if (rl1) reduce_add_3d(&dqmap, sDQ(ds, 1), h * D, qt * BQ, g * KR + 1);
+        if (rl0) reduce_add_3d(&tma_dq, sDQ(ds, 0), h * D, qt * BQ, g * KR);
+        if (rl1) reduce_add_3d(&tma_dq, sDQ(ds, 1), h * D, qt * BQ, g * KR + 1);
         bulk_commit();
       }
       if (ds) dq_in1 = true; else dq_in0 = true;
@@ -2286,15 +2251,7 @@ __global__ void __launch_bounds__(256, 1) kr2_dv4_edge_k64_guarded(
       if (__builtin_expect(wg_fast, 1)) {
         const uint32_t bt = sB(ds), dbb = sDB(w, bs), dsw = sDS(w);
         float st0[32], dp0[32], st1[32], dp1[32], dq_cur[16], b_reg[32];
-#pragma unroll
-        for (int i2 = 0; i2 < 4; ++i2) {
-          const int qr = 16 * i2 + tq;
-          uint32_t r4[4];
-          ldsm_x4_t(bt + qr * 128 + ((tch ^ (qr & 7)) << 4), r4);
-          const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
-          b_reg[8 * i2] = a0.x; b_reg[8 * i2 + 1] = a0.y; b_reg[8 * i2 + 2] = a1.x; b_reg[8 * i2 + 3] = a1.y;
-          b_reg[8 * i2 + 4] = a2.x; b_reg[8 * i2 + 5] = a2.y; b_reg[8 * i2 + 6] = a3.x; b_reg[8 * i2 + 7] = a3.y;
-        }
+        load_bias_tile_transposed_f32(bt, tq, tch, b_reg);
 #pragma unroll
         for (int i = 0; i < 32; ++i) st0[i] = b_reg[i];
         wg_fence();
@@ -2456,15 +2413,7 @@ __global__ void __launch_bounds__(256, 1) kr2_dv4_edge_k64_guarded(
         const int q_valid = is_tail_qt ? s_ctx[11] : BQ;
         const int leff_l = s_ctx[8], hlo_l = s_ctx[9], hhi_l = s_ctx[10];
         float st_[32], dp[32], dq_cur[16];
-#pragma unroll
-        for (int i2 = 0; i2 < 4; ++i2) {
-          const int qr = 16 * i2 + tq;
-          uint32_t r4[4];
-          ldsm_x4_t(bt + qr * 128 + ((tch ^ (qr & 7)) << 4), r4);
-          const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
-          st_[8 * i2] = a0.x; st_[8 * i2 + 1] = a0.y; st_[8 * i2 + 2] = a1.x; st_[8 * i2 + 3] = a1.y;
-          st_[8 * i2 + 4] = a2.x; st_[8 * i2 + 5] = a2.y; st_[8 * i2 + 6] = a3.x; st_[8 * i2 + 7] = a3.y;
-        }
+        load_bias_tile_transposed_f32(bt, tq, tch, st_);
         wg_fence();
         mma_ss_n64<0, 0>(st_, desc_k64(sK(w, r_live)), desc_k64(sQ(ds, w, r_live)), 1u);
         mma_ss_n64<0, 0>(st_, desc_k64(sK(w, r_live) + 32), desc_k64(sQ(ds, w, r_live) + 32), 1u);
@@ -2823,15 +2772,7 @@ __global__ void __launch_bounds__(256, 1) kr2_dv4_edge_v2_guarded(
         if (has_k) {
           const uint32_t bt = sB(w, ds), dbb = sDB(w, bs), dsw = sDS(w);
           float st0[32], dp0[32], st1[32], dp1[32], b_reg[32];
-#pragma unroll
-          for (int i2 = 0; i2 < 4; ++i2) {
-            const int qr = 16 * i2 + tq;
-            uint32_t r4[4];
-            ldsm_x4_t(bt + qr * 128 + ((tch ^ (qr & 7)) << 4), r4);
-            const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
-            b_reg[8 * i2] = a0.x; b_reg[8 * i2 + 1] = a0.y; b_reg[8 * i2 + 2] = a1.x; b_reg[8 * i2 + 3] = a1.y;
-            b_reg[8 * i2 + 4] = a2.x; b_reg[8 * i2 + 5] = a2.y; b_reg[8 * i2 + 6] = a3.x; b_reg[8 * i2 + 7] = a3.y;
-          }
+          load_bias_tile_transposed_f32(bt, tq, tch, b_reg);
 #pragma unroll
           for (int i = 0; i < 32; ++i) st0[i] = b_reg[i];
           wg_fence();
@@ -3005,15 +2946,7 @@ __global__ void __launch_bounds__(256, 1) kr2_dv4_edge_v2_guarded(
         if (has_k) {
           const uint32_t bt = sB(w, ds), dbb = sDB(w, bs), dsw = sDS(w);
           float st0[32], dp0[32], st1[32], dp1[32], b_reg[32];
-#pragma unroll
-          for (int i2 = 0; i2 < 4; ++i2) {
-            const int qr = 16 * i2 + tq;
-            uint32_t r4[4];
-            ldsm_x4_t(bt + qr * 128 + ((tch ^ (qr & 7)) << 4), r4);
-            const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
-            b_reg[8 * i2] = a0.x; b_reg[8 * i2 + 1] = a0.y; b_reg[8 * i2 + 2] = a1.x; b_reg[8 * i2 + 3] = a1.y;
-            b_reg[8 * i2 + 4] = a2.x; b_reg[8 * i2 + 5] = a2.y; b_reg[8 * i2 + 6] = a3.x; b_reg[8 * i2 + 7] = a3.y;
-          }
+          load_bias_tile_transposed_f32(bt, tq, tch, b_reg);
 #pragma unroll
           for (int i = 0; i < 32; ++i) st0[i] = b_reg[i];
           wg_fence();
@@ -3199,15 +3132,7 @@ __global__ void __launch_bounds__(256, 1) kr2_dv4_edge_v2_guarded(
             const bool rl = r ? rl1 : rl0;
             if (!rl) continue;
             float st_[32], dp[32];
-#pragma unroll
-            for (int i2 = 0; i2 < 4; ++i2) {
-              const int qr = 16 * i2 + tq;
-              uint32_t r4[4];
-              ldsm_x4_t(bt + qr * 128 + ((tch ^ (qr & 7)) << 4), r4);
-              const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
-              st_[8 * i2] = a0.x; st_[8 * i2 + 1] = a0.y; st_[8 * i2 + 2] = a1.x; st_[8 * i2 + 3] = a1.y;
-              st_[8 * i2 + 4] = a2.x; st_[8 * i2 + 5] = a2.y; st_[8 * i2 + 6] = a3.x; st_[8 * i2 + 7] = a3.y;
-            }
+            load_bias_tile_transposed_f32(bt, tq, tch, st_);
             wg_fence();
             mma_ss_n64<0, 0>(st_, desc_k64(sK(r, w)), desc_k64(sQ(ds, r)), 1u);
             mma_ss_n64<0, 0>(st_, desc_k64(sK(r, w) + 32), desc_k64(sQ(ds, r) + 32), 1u);

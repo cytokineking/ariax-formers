@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 AND MIT
 //
 // Wave 5-BW-TA: Exact 16-bit BF16 Blackwell sm_120a TriAttn v6 kernels.
 // Private namespace: tc2_ta_v6_sm120 (zero symbol collisions with W4-1B/W3A-2).
@@ -298,6 +298,19 @@ TC2_V6_DI float sigmoid(float g) {
 
 TC2_V6_DI uint32_t gate_pair(uint32_t ov, uint32_t gv) {
   return pack_bf16(bf16lo(ov) * sigmoid(bf16lo(gv)), bf16hi(ov) * sigmoid(bf16hi(gv)));
+}
+
+TC2_V6_DI void eval_gate_bwd_pair(
+    float dact_lo, float dact_hi, float out_lo, float out_hi, uint32_t gate_bf16x2,
+    uint32_t& out_do_bf16x2, uint32_t& out_dg_bf16x2, float& delta_sum) {
+  const float sig_lo = sigmoid(bf16lo(gate_bf16x2));
+  const float sig_hi = sigmoid(bf16hi(gate_bf16x2));
+  const uint32_t do_pk = pack_bf16(dact_lo * sig_lo, dact_hi * sig_hi);
+  const float dsig_lo = sig_lo * (1.0f - sig_lo);
+  const float dsig_hi = sig_hi * (1.0f - sig_hi);
+  out_do_bf16x2 = do_pk;
+  out_dg_bf16x2 = pack_bf16((dact_lo * out_lo) * dsig_lo, (dact_hi * out_hi) * dsig_hi);
+  delta_sum = fmaf(out_lo, bf16lo(do_pk), fmaf(out_hi, bf16hi(do_pk), delta_sum));
 }
 
 TC2_V6_DI uint32_t add_bf16x2(uint32_t x, uint32_t y) {
@@ -1721,7 +1734,11 @@ v6_f2_chunk_kernel(
   constexpr int OFF_KV = 0, OFF_B = NKV * KV_BYTES;
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, q4 = lane & 3;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int q4 = lane & 3;
+  const int g8 = lane >> 2;
   const int h = blockIdx.x, qt = blockIdx.y, row_loc = blockIdx.z * R;
   const int NJ_FULL = L >> 5;
   const int r_rem = row_cnt - row_loc;
@@ -2506,12 +2523,9 @@ v6_b3_chunk_kernel(const B3Params p) {
         const uint32_t gw[4] = {gu.x, gu.y, gu.z, gu.w};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          const float da0 = acc[4 * ogi + j][2 * hh], da1 = acc[4 * ogi + j][2 * hh + 1];
-          const float o0 = bf16lo(ow[j]), o1 = bf16hi(ow[j]);
-          const float s0 = sigmoid(bf16lo(gw[j])), s1 = sigmoid(bf16hi(gw[j]));
-          d_o[j] = pack_bf16(da0 * s0, da1 * s1);
-          d_g[j] = pack_bf16(da0 * o0 * (s0 * (1.f - s0)), da1 * o1 * (s1 * (1.f - s1)));
-          dl[hh] = fmaf(o0, bf16lo(d_o[j]), fmaf(o1, bf16hi(d_o[j]), dl[hh]));
+          eval_gate_bwd_pair(
+              acc[4 * ogi + j][2 * hh], acc[4 * ogi + j][2 * hh + 1],
+              bf16lo(ow[j]), bf16hi(ow[j]), gw[j], d_o[j], d_g[j], dl[hh]);
         }
       }
       const float dsum = qsum(dl[hh]);
@@ -2617,7 +2631,11 @@ v6_dq_r3_kernel(
   constexpr int OFF_KV = 0, OFF_B = NKV * KV_BYTES, OFF_RT = OFF_B + NB * B_BYTES;
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, q4 = lane & 3;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int q4 = lane & 3;
+  const int g8 = lane >> 2;
   const int h = blockIdx.x, qt = blockIdx.y, rl0 = blockIdx.z * R;
   const int NJ_FULL = L >> 5;
   const int NJ = K_TAIL ? ((L + 31) >> 5) : NJ_FULL;
@@ -2857,7 +2875,11 @@ v6_dq_chunk_impl(
   constexpr int OFF_KV = 0, OFF_B = NKV * KV_BYTES, OFF_RT = OFF_B + NB * B_BYTES;
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, q4 = lane & 3;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int q4 = lane & 3;
+  const int g8 = lane >> 2;
   const int h = blockIdx.x, qt = blockIdx.y, rl0 = blockIdx.z * R;
   const int NJ_FULL = L >> 5;
   const int NJ = K_TAIL ? ((L + 31) >> 5) : NJ_FULL;
@@ -3128,7 +3150,11 @@ v6_dkv_chunk_sw2_kernel(
   constexpr int BM = 64, NST = 2, NTHR = 128, KV_BYTES = 4096, QD_BYTES = 2048, RT_BYTES = 256, STAGE = 8448;
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, q4 = lane & 3;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int q4 = lane & 3;
+  const int g8 = lane >> 2;
   const int kt = blockIdx.x, rloc = blockIdx.y, h = blockIdx.z;
   const int NJ_FULL = L >> 5;
   const int NJ = Q_TAIL ? ((L + 31) >> 5) : NJ_FULL;
@@ -4403,13 +4429,13 @@ template <int SWZ, bool DIRECT_DQ, bool PREFETCH_B = false, bool PACKED_ALL = fa
 __global__ void __launch_bounds__(256, 2)
 v6_ta_bwd_1pass_bq32_r2_tma_kernel(
     int L, int row_off, int row_cnt, int q_row_off, int nqt, int nkt,
-    const __grid_constant__ CUtensorMap qmap,
-    const __grid_constant__ CUtensorMap dmap,
-    const __grid_constant__ CUtensorMap kmap,
-    const __grid_constant__ CUtensorMap vmap,
-    const __grid_constant__ CUtensorMap bmap,
-    const __grid_constant__ CUtensorMap dbmap,
-    const __grid_constant__ CUtensorMap dqmap,
+    const __grid_constant__ CUtensorMap tm_q,
+    const __grid_constant__ CUtensorMap tm_do,
+    const __grid_constant__ CUtensorMap tm_k,
+    const __grid_constant__ CUtensorMap tm_v,
+    const __grid_constant__ CUtensorMap tm_b,
+    const __grid_constant__ CUtensorMap tm_db,
+    const __grid_constant__ CUtensorMap tm_dq,
     const float* __restrict__ LSE,
     const float* __restrict__ DELTA,
     bf* __restrict__ DK,
@@ -4471,8 +4497,8 @@ v6_ta_bwd_1pass_bq32_r2_tma_kernel(
       mbar_expect_tx(mb_kv, 16384u);
       for (int ww = 0; ww < 2; ++ww) {
         const int ns_abs = row_off + min(g * 2 + ww, row_cnt - 1);
-        tma_load_4d(&kmap, sK(ww),  mb_kv, 0, kt * 64, ns_abs, h);
-        tma_load_4d(&vmap, sDS(ww), mb_kv, 0, kt * 64, ns_abs, h);
+        tma_load_4d(&tm_k, sK(ww),  mb_kv, 0, kt * 64, ns_abs, h);
+        tma_load_4d(&tm_v, sDS(ww), mb_kv, 0, kt * 64, ns_abs, h);
       }
     }
     mbar_wait_parity(mb_kv, kv_ph); kv_ph ^= 1u;
@@ -4485,15 +4511,15 @@ v6_ta_bwd_1pass_bq32_r2_tma_kernel(
         mbar_expect_tx(mb, 8192u);
         for (int ww = 0; ww < 2; ++ww) {
           const int ns_loc = min(g * 2 + ww, row_cnt - 1);
-          tma_load_4d(&qmap, sQ(d, ww),  mb, 0, qt * 32, q_row_off + ns_loc, h);
-          tma_load_4d(&dmap, sDO(d, ww), mb, 0, qt * 32, ns_loc, h);
+          tma_load_4d(&tm_q, sQ(d, ww),  mb, 0, qt * 32, q_row_off + ns_loc, h);
+          tma_load_4d(&tm_do, sDO(d, ww), mb, 0, qt * 32, ns_loc, h);
         }
       }
     };
     auto fire_b = [&](int qt) {
       if (tid == 0) {
         mbar_expect_tx(mb_b, 4096u);
-        tma_load_3d(&bmap, sB, mb_b, kt * 64, qt * 32, h);
+        tma_load_3d(&tm_b, sB, mb_b, kt * 64, qt * 32, h);
       }
     };
     if constexpr (PREFETCH_B) {
@@ -4646,7 +4672,7 @@ v6_ta_bwd_1pass_bq32_r2_tma_kernel(
       tma_fence_async_sm120();
       __syncthreads();
       if (tid == 0) {
-        tma_reduce_add_3d_sm120(&dbmap, sDB, kt * 64, qt * 32, h);
+        tma_reduce_add_3d_sm120(&tm_db, sDB, kt * 64, qt * 32, h);
         tma_bulk_commit_sm120();
       }
       db_in = true;
@@ -4692,8 +4718,8 @@ v6_ta_bwd_1pass_bq32_r2_tma_kernel(
       tma_fence_async_sm120();
       sync_wg_pair_sm120(w);
       if (T == 0 && rlive) {
-        if constexpr (DIRECT_DQ) tma_store_3d_sm120(&dqmap, sDS(w), 0, qt * 32, h * row_cnt + n0_loc);
-        else                     tma_reduce_add_3d_sm120(&dqmap, sDS(w), 0, qt * 32, h * row_cnt + n0_loc);
+        if constexpr (DIRECT_DQ) tma_store_3d_sm120(&tm_dq, sDS(w), 0, qt * 32, h * row_cnt + n0_loc);
+        else                     tma_reduce_add_3d_sm120(&tm_dq, sDS(w), 0, qt * 32, h * row_cnt + n0_loc);
         tma_bulk_commit_sm120();
       }
       if (rlive) dq_in = true;
@@ -4720,7 +4746,7 @@ v6_ta_bwd_1pass_bq32_r2_tma_kernel(
   }
 #else
   (void)L; (void)row_off; (void)row_cnt; (void)q_row_off; (void)nqt; (void)nkt;
-  (void)qmap; (void)dmap; (void)kmap; (void)vmap; (void)bmap; (void)dbmap; (void)dqmap;
+  (void)tm_q; (void)tm_do; (void)tm_k; (void)tm_v; (void)tm_b; (void)tm_db; (void)tm_dq;
   (void)LSE; (void)DELTA; (void)DK; (void)DV;
   if (g_info != nullptr) {
     if (blockIdx.x == 0 && threadIdx.x == 0) atomicOr(g_info, 1u);
@@ -5936,12 +5962,9 @@ v6_b3_chunk_mxfp8_kernel(const B3Mxfp8Params p) {
         const uint32_t gw[4] = {gu.x, gu.y, gu.z, gu.w};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          const float da0 = acc[4 * ogi + j][2 * hh], da1 = acc[4 * ogi + j][2 * hh + 1];
-          const float o0 = o_f[2 * j], o1 = o_f[2 * j + 1];
-          const float s0 = sigmoid(bf16lo(gw[j])), s1 = sigmoid(bf16hi(gw[j]));
-          d_o[j] = pack_bf16(da0 * s0, da1 * s1);
-          d_g[j] = pack_bf16(da0 * o0 * (s0 * (1.f - s0)), da1 * o1 * (s1 * (1.f - s1)));
-          dl[hh] = fmaf(o0, bf16lo(d_o[j]), fmaf(o1, bf16hi(d_o[j]), dl[hh]));
+          eval_gate_bwd_pair(
+              acc[4 * ogi + j][2 * hh], acc[4 * ogi + j][2 * hh + 1],
+              o_f[2 * j], o_f[2 * j + 1], gw[j], d_o[j], d_g[j], dl[hh]);
         }
       }
       const float dsum = qsum(dl[hh]);

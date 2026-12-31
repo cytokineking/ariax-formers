@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU unit tests for Track W15.1-A:
   - True torch/csrc/stable + Python Limited API (ABI3) bridge
   - Honest multi-Torch wheel packaging & strict fake-ABI3 ELF rejection
@@ -712,3 +712,85 @@ def test_zero_eager_torch_jax_numpy_imports():
     )
     proc = subprocess.run([sys.executable, "-B", "-c", code], env=env, capture_output=True, text=True, check=True)
     assert proc.stdout.strip() == "CLEAN"
+
+
+def test_multiarch_per_arch_bridges_sidecar_normalization_and_core_needed_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from ariax_formers.jax import build as jax_build
+
+    libs_dir = tmp_path / "libs"
+    libs_dir.mkdir()
+    arches = ("sm89", "sm90a")
+    abi_tag = "torch:2.7.1+cu128|cxx11:1|cuda:12.8|py:3.11"
+    for arch in arches:
+        cname = build_wheel.core_so_name(arch)
+        jname = build_wheel.jax_ffi_so_name(arch)
+        tname = build_wheel.torch_bridge_so_name("2_7_1", abi_tag, arch_tag=arch)
+        (libs_dir / cname).write_bytes(_make_minimal_elf64_so(soname=cname, rpath="$ORIGIN", needed=("libc.so.6",)))
+        (libs_dir / jname).write_bytes(_make_minimal_elf64_so(soname=jname, rpath="$ORIGIN", needed=(cname, "libc.so.6")))
+        (libs_dir / tname).write_bytes(_make_minimal_elf64_so(soname=tname, rpath="$ORIGIN", needed=(cname, "libtorch_python.so")))
+        (libs_dir / tname).with_suffix(".manifest.json").write_text(
+            json.dumps({
+                "arch": arch,
+                "torch_ver": "2.7.1+cu128",
+                "short_torch_ver": "2_7_1",
+                "torch_abi_tag": abi_tag,
+                "python_tag": "3.11",
+                "cuda_ver": "12.8",
+            }),
+            encoding="utf-8",
+        )
+
+    manifest = build_wheel.build_wheel(
+        repo_root=REPO_ROOT,
+        libs_dir=libs_dir,
+        output_dir=tmp_path / "dist",
+        arches=arches,
+        python_tag="cp311",
+        abi_tag="cp311",
+        strict_elf=True,
+    )
+    assert manifest["ok"] is True
+    assert manifest["missing_binaries"] == []
+
+    # Extract _lib and verify both JAX and Torch resolvers select the exact arch-matched bridge.
+    unpack_dir = tmp_path / "unpacked"
+    with zipfile.ZipFile(manifest["wheel_path"], "r") as zf:
+        zf.extractall(unpack_dir)
+    pkg_lib = unpack_dir / "ariax_formers" / "_lib"
+    monkeypatch.setattr(jax_build, "_PACKAGED_LIB_DIR", pkg_lib)
+    for arch in arches:
+        pair = jax_build.prebuilt_trunk_libs(arch)
+        assert pair is not None
+        assert pair[0].name == build_wheel.core_so_name(arch)
+        assert pair[1].name == build_wheel.jax_ffi_so_name(arch)
+        cpath, epath = torch_build._find_packaged_wheel_binaries(
+            arch, short_ver="2_7_1", torch_abi_tag=abi_tag, lib_dir=pkg_lib, include_stable_abi3=False
+        )
+        assert cpath is not None and cpath.name == build_wheel.core_so_name(arch)
+        assert epath is not None and epath.name == torch_build.honest_torch_ext_filename("2_7_1", abi_tag, arch_tag=arch)
+
+    # Reject both cross-arch core DT_NEEDED mismatch and digest-suffixed core DT_NEEDED.
+    bad_arch = tmp_path / build_wheel.jax_ffi_so_name("sm89")
+    bad_arch.write_bytes(
+        _make_minimal_elf64_so(soname=bad_arch.name, rpath="$ORIGIN", needed=(build_wheel.core_so_name("sm90a"),))
+    )
+    spec_89 = build_wheel.BinaryArtifactSpec(bad_arch.name, bad_arch.name, "jax_ffi", arch_tag="sm89")
+    audit_bad = build_wheel.audit_elf_hygiene(bad_arch, spec_89, strict_elf=True)
+    assert not audit_bad.ok and any("arch mismatch" in i for i in audit_bad.issues)
+
+    bad_digest = tmp_path / "libariax_formers_jax_ffi_sm89_digest.so"
+    bad_digest.write_bytes(
+        _make_minimal_elf64_so(
+            soname=bad_arch.name, rpath="$ORIGIN", needed=("libariax_formers_core_sm89_deadbeef01234567.so.3",)
+        )
+    )
+    audit_dig = build_wheel.audit_elf_hygiene(bad_digest, spec_89, strict_elf=True)
+    assert not audit_dig.ok and any("Non-canonical core DT_NEEDED" in i for i in audit_dig.issues)
+
+    # Filename-only arch-qualified bridge strips _<arch> from inferred torch_abi_tag.
+    inferred = build_wheel._normalize_torch_bridge_entry(
+        {"filename": "libariax_formers_torch_ext_torch2_7_1_cu128_cp311_sm89.so"}
+    )
+    assert inferred.arch_tag == "sm89" and inferred.torch_abi_tag == "cu128_cp311"

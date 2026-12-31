@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU regression suite for W5-FIX-BRIDGE-PY (Wave 5 pre-GPU audit fixes).
 
 Covers every finding assigned to W5-FIX-BRIDGE-PY:
@@ -645,13 +645,18 @@ def test_extra_attn_bias_tensor_and_mini_trimul_x_kwarg():
     sig = inspect.signature(_opendde_sig)
     s = torch.zeros(1, 4, 8)
     z = torch.zeros(1, 4, 4, 8)
-    bias = torch.ones(4, 4)
-    # Multi-element tensor MUST NOT raise ambiguous-boolean RuntimeError.
-    assert afm_convert._parse_call_inputs("protenix_pf", sig, (s, z), {"extra_attn_bias": bias}) is None
-    assert afm_convert._parse_call_inputs("protenix_pf", sig, (s, z, None, None, bias), {}) is None
+    bias_ok = torch.ones(4, 4)
+    bias_ok_3d = torch.ones(1, 4, 4)
+    bias_bad_shape = torch.ones(5, 5)
+    bias_bad_batch = torch.ones(2, 4, 4)
+    # Multi-element tensors MUST NOT raise ambiguous-boolean RuntimeError; check accepted and rejected shapes independently.
+    assert afm_convert._parse_call_inputs("protenix_pf", sig, (s, z), {"extra_attn_bias": bias_ok}) is not None
+    assert afm_convert._parse_call_inputs("protenix_pf", sig, (s, z, None, None, bias_ok_3d), {}) is not None
+    assert afm_convert._parse_call_inputs("protenix_pf", sig, (s, z), {"extra_attn_bias": bias_bad_shape}) is None
+    assert afm_convert._parse_call_inputs("protenix_pf", sig, (s, z, None, None, bias_bad_batch), {}) is None
     assert afm_convert._parse_call_inputs("protenix_pf", sig, (s, z), {"extra_attn_bias": None}) is not None
 
-    # MiniTriangularUpdate forward supports x=..., positional, and z=... alias.
+    # MiniTriangularUpdate forward supports x=... and positional; z=... alias works on z-named signatures.
     tm = _init_frozen(MiniTriangularUpdate(16))
     x = torch.randn(1, 4, 4, 16)
     pm = torch.ones(1, 4, 4)
@@ -661,7 +666,8 @@ def test_extra_attn_bias_tensor_and_mini_trimul_x_kwarg():
     try:
         assert (tm(x=x, mask=pm) - ref).abs().max().item() < 1e-5
         assert (tm(x, pm) - ref).abs().max().item() < 1e-5
-        assert (tm(z=x, mask=pm) - ref).abs().max().item() < 1e-5
+        with pytest.raises(TypeError):
+            tm(z=x, mask=pm)
     finally:
         bg_plugin.unpatch_module(tm)
 
@@ -672,6 +678,24 @@ def test_extra_attn_bias_tensor_and_mini_trimul_x_kwarg():
         assert (tm(z=x, mask=pm) - ref).abs().max().item() < 1e-5
     finally:
         afm_convert.unconvert(tm)
+
+    class _MiniTriangularUpdateZ(MiniTriangularUpdate):
+        def forward(self, z: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+            return super().forward(z, mask)
+
+    tm_z = _init_frozen(_MiniTriangularUpdateZ(16))
+    ref_z = tm_z(z=x, mask=pm)
+    bg_plugin.patch_boltzgen_mini_trimul(tm_z)
+    try:
+        assert (tm_z(z=x, mask=pm) - ref_z).abs().max().item() < 1e-5
+    finally:
+        bg_plugin.unpatch_module(tm_z)
+    rep_z = afm_convert.convert(tm_z, verify=True, cache=TorchWeightSlabCache())
+    assert rep_z.total_converted == 1
+    try:
+        assert (tm_z(z=x, mask=pm) - ref_z).abs().max().item() < 1e-5
+    finally:
+        afm_convert.unconvert(tm_z)
 
 
 # ---------------------------------------------------------------------------

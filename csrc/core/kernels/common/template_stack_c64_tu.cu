@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Translation unit for native C=64 TemplatePairStack + empty-Extra-MSA helpers.
 // Compiles cleanly with -std=c++17 on sm_80, sm_86, sm_89, sm_90a, and sm_120a.
@@ -12,7 +12,7 @@
 #include <type_traits>
 
 #include "../../engine/aux_evo_engine.hpp"
-#include "tc2_fj_capture_safe.cuh"
+#include "../../core/afm_cuda_runtime.cuh"
 #include "template_stack_c64.cuh"
 
 #if defined(TC2_HAS_CUDA) && (TC2_ARCH_ID == 90)
@@ -576,7 +576,7 @@ TC2_EXPORT Tc2Status tc2_trunk_tmpl64_warmup(
   touch((const void*)ta64_attn_fwd_f2f3_bq32_kernel<true, true, true, true, true>);
 
   if (e == cudaSuccess) {
-    e = tc2_fj_runtime::ScopedCublasHandle::warmup(dev);
+    e = afm::cuda::ScopedCublasHandle::warmup(dev);
   }
 #if defined(TC2_HAS_CUDA) && (TC2_ARCH_ID == 90)
   if (e == cudaSuccess) {
@@ -625,7 +625,7 @@ Tc2Status tc2_t64_launch_tm_fwd(
   if (e != cudaSuccess) return map_err(e);
 
   {
-    tc2_fj_runtime::ScopedCublasHandle blas(dev, stream, cublas_ws);
+    afm::cuda::ScopedCublasHandle blas(dev, stream, cublas_ws);
     cublasHandle_t h = blas.get();
     if (!h) return TC2_ERR_CUDA;
     const bf* a_pl = static_cast<const bf*>(planes);
@@ -731,7 +731,7 @@ Tc2Status tc2_t64_launch_tm_bwd(
   if ((e = cudaGetLastError()) != cudaSuccess) return map_err(e);
 
   {
-    tc2_fj_runtime::ScopedCublasHandle blas(dev, stream, cublas_ws);
+    afm::cuda::ScopedCublasHandle blas(dev, stream, cublas_ws);
     cublasHandle_t h = blas.get();
     if (!h) return TC2_ERR_CUDA;
     const bf* a_pl = static_cast<const bf*>(planes_san);
@@ -1117,7 +1117,7 @@ Tc2Status tc2_t64_launch_tail_fwd(
   const auto* w_lin = reinterpret_cast<const bf*>(wt + Tmpl64TailWeightLayout::kOutW);
   const auto* b_lin = reinterpret_cast<const float*>(wt + Tmpl64TailWeightLayout::kOutB);
   {
-    tc2_fj_runtime::ScopedCublasHandle blas(dev, stream, cublas_ws);
+    afm::cuda::ScopedCublasHandle blas(dev, stream, cublas_ws);
     cublasHandle_t h = blas.get();
     if (!h) return TC2_ERR_CUDA;
     if (cublas_rm_gemm_bf16(h, false, false, static_cast<int>(T), kCz, kCt,
@@ -1142,7 +1142,7 @@ Tc2Status tc2_t64_launch_tail_bwd(
   const auto* wt = static_cast<const uint8_t*>(w_tail_ptr);
   const auto* w_lin = reinterpret_cast<const bf*>(wt + Tmpl64TailWeightLayout::kOutW);
   {
-    tc2_fj_runtime::ScopedCublasHandle blas(dev, stream, cublas_ws);
+    afm::cuda::ScopedCublasHandle blas(dev, stream, cublas_ws);
     cublasHandle_t h = blas.get();
     if (!h) return TC2_ERR_CUDA;
     // d_relu[T, 64] = dout_128[T, 128] @ w_lin[64, 128]^T
@@ -1370,7 +1370,7 @@ Tc2Status tc2_t64_launch_tm_fwd_batch(
   }
 
   {
-    tc2_fj_runtime::ScopedCublasHandle blas(dev, stream, cublas_ws);
+    afm::cuda::ScopedCublasHandle blas(dev, stream, cublas_ws);
     cublasHandle_t h = blas.get();
     if (!h) return TC2_ERR_CUDA;
     cublasStatus_t cs = CUBLAS_STATUS_SUCCESS;
@@ -1565,7 +1565,7 @@ Tc2Status tc2_t64_launch_tm_bwd_batch(
   }
 
   {
-    tc2_fj_runtime::ScopedCublasHandle blas(dev, stream, cublas_ws);
+    afm::cuda::ScopedCublasHandle blas(dev, stream, cublas_ws);
     cublasHandle_t h = blas.get();
     if (!h) return TC2_ERR_CUDA;
     const bf* a_pl = static_cast<const bf*>(san_ptr);
@@ -2428,7 +2428,7 @@ Tc2Status tc2_t64_launch_tail_fwd_batch(
   const auto* w_lin = reinterpret_cast<const bf*>(wt + Tmpl64TailWeightLayout::kOutW);
   const auto* b_lin = reinterpret_cast<const float*>(wt + Tmpl64TailWeightLayout::kOutB);
   {
-    tc2_fj_runtime::ScopedCublasHandle blas(dev, stream, cublas_ws);
+    afm::cuda::ScopedCublasHandle blas(dev, stream, cublas_ws);
     cublasHandle_t h = blas.get();
     if (!h) return TC2_ERR_CUDA;
     if (cublas_rm_gemm_bf16(h, false, false, static_cast<int>(T), kCz, kCt,

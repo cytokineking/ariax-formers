@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave 10-A CPU unit tests: AtomWindowAttn bridge/op, DiffusionTransformer convert(), ProteinHunter hooks."""
 from __future__ import annotations
 
@@ -986,8 +986,8 @@ def test_convert_diffusion_verify_extras_keys_and_tuple_rejection():
     import importlib
     conv_mod = importlib.import_module("ariax_formers.torch.convert")
 
-    # 1) Unconsumed non-None kwargs (e.g. pair_bias_cache, use_kernels) and extra positional args
-    # MUST fail open BEFORE verification-cache lookup.
+    # 1) Unconsumed non-None kwargs (e.g. pair_bias_cache, custom_flag) and extra positional args
+    # MUST fail open BEFORE verification-cache lookup. (use_kernels is explicitly an allowed noop in diffusion.)
     class _CacheAwareDiff(_DiffTransformerBase):
         def forward(
             self,
@@ -996,11 +996,13 @@ def test_convert_diffusion_verify_extras_keys_and_tuple_rejection():
             bias: torch.Tensor,
             mask: torch.Tensor | None = None,
             pair_bias_cache: dict | None = None,
-            use_kernels: bool | None = None,
+            custom_flag: bool | None = None,
+            use_kernels: bool = False,
         ) -> torch.Tensor:
+            _ = use_kernels
             if pair_bias_cache is not None:
                 return a + 7.0
-            if use_kernels is not None:
+            if custom_flag is not None:
                 return a - 3.0
             for i, blk in enumerate(self.layers):
                 blk_b = bias[i] if (bias.ndim == 4 and bias.shape[0] == len(self.layers)) else bias
@@ -1026,11 +1028,11 @@ def test_convert_diffusion_verify_extras_keys_and_tuple_rejection():
     assert len(state.verified_keys) == 1
     hits_after_0 = rep.stats()["native_hits"]
 
-    # Passing non-None pair_bias_cache or use_kernels MUST fail open and return orig semantics.
+    # Passing non-None pair_bias_cache or custom_flag MUST fail open and return orig semantics.
     got_cache = mod(a, s, b_shared_3d, pair_bias_cache={"k": b_shared_3d})
     assert torch.equal(got_cache, a + 7.0)
-    got_uk = mod(a, s, b_shared_3d, use_kernels=True)
-    assert torch.equal(got_uk, a - 3.0)
+    got_cf = mod(a, s, b_shared_3d, custom_flag=True)
+    assert torch.equal(got_cf, a - 3.0)
     assert rep.stats()["native_hits"] == hits_after_0
     assert rep.stats()["fallback_hits"] == 2
 
@@ -1038,6 +1040,11 @@ def test_convert_diffusion_verify_extras_keys_and_tuple_rejection():
     got_none = mod(a, s, b_shared_3d, pair_bias_cache=None)
     assert torch.allclose(got_none, got0, atol=1e-5)
     assert rep.stats()["native_hits"] > hits_after_0
+    # Allowed noop use_kernels=True also succeeds natively.
+    hits_before_uk = rep.stats()["native_hits"]
+    got_uk = mod(a, s, b_shared_3d, use_kernels=True)
+    assert torch.allclose(got_uk, got0, atol=1e-5)
+    assert rep.stats()["native_hits"] > hits_before_uk
 
     # Verify cache key separation across bias layouts & s_cond broadcast modes.
     # (explicit pair_bias_cache=None has its own verified key under strict contract keying.)

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Unified declarative diffusion & atom-stack adapters for ``ariax-formers``.
 
 Single source of truth shared by ``ariax_formers.torch.convert`` and all

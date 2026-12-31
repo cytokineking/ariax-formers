@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // W3B-4 fast-path kernels for shallow-MSA (S <= 8, especially S == 2) & OPM.
 // Included inside namespace tc2::trunk { namespace { ... } } of msa_opm_tu.cu.

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Regression tests for Wave 5 pre-GPU P1 fixes (ESMC & esmfold2-pipeline):
   - P1-04: T1_RESIDENT stores normalized BF16 xh + exact FP32 rstd (no 317x blowup on 1023/1025)
   - P1-11: esmc_pack_slab & esmc_pack_layers_cuda fail closed on active CUDA stream capture
@@ -16,6 +16,7 @@ import sys
 import types
 
 import pytest
+from _cuda_mock_helpers import find_cxx, find_cxx_compilers
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -491,9 +492,7 @@ def test_p1_04_t1_tape_layout_and_centered_variance_static_invariants():
 
 
 def test_p1_04_t1_tape_offsets_disjoint_and_aligned_cpp_probe(tmp_path: Path):
-    cxx = shutil.which("clang++") or shutil.which("g++-16") or shutil.which("g++")
-    if cxx is None:
-        pytest.skip("No C++ compiler available")
+    cxx = find_cxx()
 
     probe = tmp_path / "t1_layout_probe.cpp"
     probe.write_text(
@@ -574,9 +573,7 @@ int main() {
 
 
 def test_p1_11_and_p1_12_mock_cuda_capture_arch_and_slab_mismatch(tmp_path: Path):
-    cxx = shutil.which("clang++") or shutil.which("g++-16") or shutil.which("g++")
-    if cxx is None:
-        pytest.skip("No C++ compiler available")
+    cxx = find_cxx()
 
     inc_dir = tmp_path / "mock_cuda"
     inc_dir.mkdir()
@@ -870,7 +867,7 @@ int main() {
     exe = tmp_path / "w5_mock_harness"
     r = subprocess.run(
         [
-            cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-const-variable", "-DTC2_HAS_CUDA=1",
+            cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-const-variable", "-Wno-unused-function", "-DTC2_HAS_CUDA=1",
             f"-I{inc_dir}", f"-I{ESMC_CU.parent}", f"-I{ESMC_ENGINE_HPP.parent}", f"-I{ESMC_HEADER.parent}",
             str(ESMC_ENGINE_CPP), str(tu_host), str(harness), "-o", str(exe),
         ],
@@ -888,9 +885,7 @@ def test_p1_12_mxfp8_mma_traps_below_sm120_and_five_arch_two_compiler_mock_cuda(
     assert "#elif defined(__CUDA_ARCH__)" in mma_body
     assert "__trap();" in mma_body
 
-    compilers = [c for c in ("clang++", "g++-16") if shutil.which(c) is not None]
-    if not compilers:
-        pytest.skip("No C++ compiler available")
+    compilers = find_cxx_compilers()
 
     inc_dir = tmp_path / "mock_cuda"
     inc_dir.mkdir()
@@ -901,8 +896,13 @@ def test_p1_12_mxfp8_mma_traps_below_sm120_and_five_arch_two_compiler_mock_cuda(
     for cxx in compilers:
         for arch in (80, 86, 89, 90, 120):
             for src, extra, out in (
-                (ESMC_ENGINE_CPP, [], tmp_path / f"eng_mock_{cxx}_{arch}.o"),
-                (tu_host, ["-Wno-unused-const-variable"], tmp_path / f"tu_mock_{cxx}_{arch}.o"),
+                (ESMC_ENGINE_CPP, [], tmp_path / f"eng_mock_{Path(cxx).name}_{arch}.o"),
+                (
+                    tu_host,
+                    ["-Wno-unused-const-variable", "-Wno-unused-function"]
+                    + (["-Wno-error=extra"] if "g++" in Path(cxx).name else []),
+                    tmp_path / f"tu_mock_{Path(cxx).name}_{arch}.o",
+                ),
             ):
                 r = subprocess.run(
                     [
@@ -917,55 +917,4 @@ def test_p1_12_mxfp8_mma_traps_below_sm120_and_five_arch_two_compiler_mock_cuda(
                     text=True,
                 )
                 assert r.returncode == 0, f"{cxx} mock-CUDA sm_{arch} failed on {src.name}:\n{r.stderr}"
-
-
-# ---------------------------------------------------------------------------
-# 3. P1-13: esmfold2_pipeline inference_mode() + subsequent enable_grad()
-# ---------------------------------------------------------------------------
-
-
-class _MockEsmcBlock(nn.Module):
-    def __init__(self, d: int = 64, ff: int = 128, dtype: torch.dtype = torch.float32) -> None:
-        super().__init__()
-        self.residue_scaling_factor = math.sqrt(2.0 / 36.0)
-        self.attn = nn.Module()
-        self.attn.layernorm_qkv = nn.LayerNorm(d, dtype=dtype)
-        self.attn.qkv_proj = nn.Linear(d, 3 * d, bias=False, dtype=dtype)
-        self.attn.q_ln = nn.LayerNorm(d, bias=False, dtype=dtype)
-        self.attn.k_ln = nn.LayerNorm(d, bias=False, dtype=dtype)
-        self.attn.out_proj = nn.Linear(d, d, bias=False, dtype=dtype)
-        self.ffn = nn.Module()
-        self.ffn.layer_norm_weight = nn.Parameter(torch.ones(d, dtype=dtype), requires_grad=False)
-        self.ffn.layer_norm_bias = nn.Parameter(torch.zeros(d, dtype=dtype), requires_grad=False)
-        self.ffn.fc1_weight = nn.Parameter(torch.randn(2 * ff, d, dtype=dtype) * 0.05, requires_grad=False)
-        self.ffn.fc2_weight = nn.Parameter(torch.randn(d, ff, dtype=dtype) * 0.05, requires_grad=False)
-        self.geom_attn = None
-
-
-class _MockEsmcStack(nn.Module):
-    def __init__(self, n_layers: int = 2, d: int = 64, ff: int = 128, dtype: torch.dtype = torch.float32) -> None:
-        super().__init__()
-        self.blocks = nn.ModuleList([_MockEsmcBlock(d, ff, dtype=dtype) for _ in range(n_layers)])
-        self.norm = nn.LayerNorm(d, bias=False, dtype=dtype)
-        self._afm_return_style = "pair"
-
-    def forward(self, x: torch.Tensor, sequence_id: torch.Tensor | None = None, **kwargs):
-        h = self.norm(x)
-        return h, [x] * (len(self.blocks) + 1)
-
-
-def _install_mock_module(monkeypatch: pytest.MonkeyPatch, name: str, attrs: dict[str, object]) -> types.ModuleType:
-    parts = name.split(".")
-    for i in range(1, len(parts)):
-        parent = ".".join(parts[:i])
-        if parent not in sys.modules:
-            pkg = types.ModuleType(parent)
-            pkg.__path__ = []  # type: ignore[attr-defined]
-            monkeypatch.setitem(sys.modules, parent, pkg)
-    mod = types.ModuleType(name)
-    for k, v in attrs.items():
-        setattr(mod, k, v)
-    monkeypatch.setitem(sys.modules, name, mod)
-    return mod
-
 

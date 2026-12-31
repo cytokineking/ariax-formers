@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Wave 5 Strictly Opt-In FP8 E4M3 TriMul V2 Translation Unit (sm_120a / sm_89).
 // Unique private namespace tc2_fp8_v2_tm_sm120a (zero duplicate symbols in single DSO).

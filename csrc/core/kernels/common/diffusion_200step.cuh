@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Whole-Denoiser 200-Step Persistent Multi-Sample (B=1..64) Diffusion Primitives:
 //   1. pf_diff_precompute_all_biases_launch:

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification suite for Track W16-A:
   1. SPDX headers & zero atomicAdd/cudaMalloc/cudaFree/device std::min audit
   2. Pure C99 & C++20 ABI static_asserts + compiled host API/engine smoke test
@@ -46,7 +46,7 @@ def test_spdx_headers_and_clean_kernels() -> None:
     for p in new_files:
         head = "\n".join(p.read_text().splitlines()[:3])
         assert "Copyright (c) 2026 Ariax Bio, LLC. All rights reserved." in head, str(p)
-        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1" in head, str(p)
+        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2" in head, str(p)
 
     for p in (PF_BWD_TU, MDA_TU, IPA_TU):
         txt = p.read_text()

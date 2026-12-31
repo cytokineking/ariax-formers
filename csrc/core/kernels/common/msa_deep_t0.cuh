@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Phase 2A standalone Deep-MSA T0 CUDA kernels (9 <= S <= 512, C_m=256, C_z=128, L <= 2048).
 // Portable across sm_80/86/89/90a/120a (mma.sync.m16n8k16 + ldmatrix + cp.async only;

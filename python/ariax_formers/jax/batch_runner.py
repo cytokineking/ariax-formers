@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Multi-trajectory (B=1..4) exact-BF16 native trunk runner and VRAM budget planner.
 
 Empirical findings on 96 GB RTX PRO 6000 Blackwell (600 W, 188 SMs, 128 MiB L2):
@@ -10,7 +10,7 @@ Empirical findings on 96 GB RTX PRO 6000 Blackwell (600 W, 188 SMs, 128 MiB L2):
     under ``CMDBUF=1`` at T4 (``CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE``).
   - Multi-process workers WITHOUT CUDA MPS time-slice and regress (0.91-0.93x).
   - Multi-process workers WITH CUDA MPS (``nvidia-cuda-mps-control -d``) and
-    eager kernel interleaving (``BC2_CUDA_FOLDJET_CMDBUF=0``) overlap cleanly
+    eager kernel interleaving (``AFM_CMDBUF=0``) overlap cleanly
     across clients, beat ``CMDBUF=1`` under MPS (+5% at L=195 T4, +22 W), match
     or exceed the direct C-level 48-block Evoformer ceiling, preserve bitwise
     identical forward ``loss``/``pts``, match ``B=1`` self-repeat backward atomic
@@ -18,7 +18,7 @@ Empirical findings on 96 GB RTX PRO 6000 Blackwell (600 W, 188 SMs, 128 MiB L2):
 
 Safety guarantees:
   - Worker environment variables (including ``CUDA_MPS_PIPE_DIRECTORY``,
-    ``BC2_CUDA_FOLDJET_CMDBUF``, explicit ``BC2_CUDA_NATIVE_TRUNK_TAPE_TIER``,
+    ``AFM_CMDBUF``, explicit ``BC2_CUDA_NATIVE_TRUNK_TAPE_TIER``,
     normalized VRAM caps, and ``CUDA_MPS_PINNED_DEVICE_MEM_LIMIT``) are passed
     to ``subprocess.Popen(..., env=child_env)`` BEFORE Python starts.
   - Batch-invariant 64-bit / TwoFry PRNG keys (no 32-bit hash truncation, no
@@ -785,7 +785,7 @@ def build_worker_env(
     env["AFM_NATIVE_AUX"] = env["BC2_CUDA_NATIVE_AUX"] = "1"
     env["AFM_NATIVE_SM"] = env["BC2_CUDA_NATIVE_SM"] = "1"
     env["BC2_CUDA_STATIC_EMBED_CACHE"] = "1"
-    env["AFM_CMDBUF"] = env["BC2_CUDA_FOLDJET_CMDBUF"] = "1" if plan.cmdbuf else "0"
+    env["AFM_CMDBUF"] = "1" if plan.cmdbuf else "0"
     env["AFM_TAPE_TIER"] = env["BC2_CUDA_NATIVE_TRUNK_TAPE_TIER"] = str(int(plan.tape_tier))
     # Remove conflicting legacy XLA memory cap variable before setting Python-client caps.
     env.pop("XLA_CLIENT_MEM_FRACTION", None)

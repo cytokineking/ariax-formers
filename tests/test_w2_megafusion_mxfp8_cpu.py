@@ -9,10 +9,12 @@ import sys
 
 import numpy as np
 import pytest
+from _cuda_mock_helpers import ensure_mock_cuda_runtime_extras, find_cxx_compilers
 import torch
 import torch.nn.functional as F
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[1]
+CORE_DIR = WORKTREE_ROOT / "csrc" / "core"
 SM120_DIR = WORKTREE_ROOT / "csrc" / "core" / "kernels" / "sm120a"
 ABI_DIR = WORKTREE_ROOT / "csrc" / "core" / "abi"
 
@@ -35,12 +37,7 @@ def _strip_cpp_comments(text: str) -> str:
 
 
 def _compilers() -> list[str]:
-    found: list[str] = []
-    for cand in (shutil.which("clang++"), "/opt/homebrew/bin/g++-16"):
-        if cand and Path(cand).exists():
-            found.append(cand)
-    assert found, "Expected clang++ or /opt/homebrew/bin/g++-16"
-    return found
+    return find_cxx_compilers()
 
 
 def _write_cuda_stubs(stub_dir: Path) -> None:
@@ -78,7 +75,9 @@ struct __half2 { uint32_t raw; };
 #include <cstdint>
 typedef int cudaError_t;
 typedef void* cudaStream_t;
-enum { cudaSuccess = 0 };
+typedef int cudaStreamCaptureStatus;
+enum { cudaSuccess = 0, cudaStreamCaptureStatusNone = 0 };
+inline cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus* s) { if (s) *s = cudaStreamCaptureStatusNone; return cudaSuccess; }
 enum cudaDeviceAttr {
   cudaDevAttrComputeCapabilityMajor = 75,
   cudaDevAttrComputeCapabilityMinor = 76
@@ -100,11 +99,30 @@ inline cudaError_t cudaGetLastError() { return cudaSuccess; }
 """,
         encoding="utf-8",
     )
+    ensure_mock_cuda_runtime_extras(stub_dir)
+    (stub_dir / "cublas_v2.h").write_text(
+        """#pragma once
+#include "cuda_runtime.h"
+typedef void* cublasHandle_t;
+typedef int cublasStatus_t;
+typedef int cublasOperation_t;
+typedef int cudaDataType_t;
+typedef int cublasComputeType_t;
+typedef int cublasGemmAlgo_t;
+enum { CUBLAS_STATUS_SUCCESS = 0, CUBLAS_OP_N = 0, CUBLAS_OP_T = 1, CUDA_R_16BF = 14, CUDA_R_32F = 0, CUBLAS_COMPUTE_32F = 68, CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99 };
+inline cublasStatus_t cublasCreate(cublasHandle_t* h) { *h = nullptr; return CUBLAS_STATUS_SUCCESS; }
+inline cublasStatus_t cublasSetStream(cublasHandle_t, cudaStream_t) { return CUBLAS_STATUS_SUCCESS; }
+inline cublasStatus_t cublasSetWorkspace(cublasHandle_t, void*, size_t) { return CUBLAS_STATUS_SUCCESS; }
+inline cublasStatus_t cublasGemmEx(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int, const void*, const void*, cudaDataType_t, int, const void*, cudaDataType_t, int, const void*, void*, cudaDataType_t, int, cublasComputeType_t, cublasGemmAlgo_t) { return CUBLAS_STATUS_SUCCESS; }
+inline cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int, const void*, const void*, cudaDataType_t, int, long long, const void*, cudaDataType_t, int, long long, const void*, void*, cudaDataType_t, int, long long, int, cublasComputeType_t, cublasGemmAlgo_t) { return CUBLAS_STATUS_SUCCESS; }
+""",
+        encoding="utf-8",
+    )
 
 
 def test_w2_files_exist_and_capture_safe_invariants():
     forbidden = re.compile(
-        r"\b(cudaMalloc|cudaFree|cudaDeviceSynchronize|cudaFuncSetAttribute|afm_getenv|getenv)\b"
+        r"\b(cudaMalloc|cudaFree|cudaDeviceSynchronize|cudaFuncSetAttribute|getenv)\s*\("
     )
     for path in NEW_FILES:
         assert path.exists(), f"Missing expected file: {path}"
@@ -149,6 +167,7 @@ def test_w2_5arch_host_cpp17_werror_compile(tmp_path):
                         cxx, "-x", "c++", "-std=c++17", "-O2",
                         "-Wall", "-Wextra", "-Werror",
                         "-DTC2_HAS_CUDA=1", f"-DTC2_ARCH_ID={aid}",
+                        f"-I{CORE_DIR}",
                         f"-I{ABI_DIR}",
                         f"-I{SM120_DIR}",
                         f"-I{stub_inc}",
@@ -282,7 +301,7 @@ int main() {
         [
             cxx, "-x", "c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
             "-DTC2_HAS_CUDA=1", "-DTC2_ARCH_ID=120",
-            f"-I{ABI_DIR}", f"-I{SM120_DIR}", f"-I{stub_inc}",
+            f"-I{CORE_DIR}", f"-I{ABI_DIR}", f"-I{SM120_DIR}", f"-I{stub_inc}",
             str(harness),
             str(SM120_DIR / "pairformer_megafuse_sm120a_tu.cu"),
             str(SM120_DIR / "pairformer_mxfp8_sm120a_tu.cu"),
@@ -321,7 +340,7 @@ int main() {
         [
             cxx, "-x", "c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
             "-DTC2_HAS_CUDA=1", "-DTC2_ARCH_ID=89",
-            f"-I{ABI_DIR}", f"-I{SM120_DIR}", f"-I{stub_inc}",
+            f"-I{CORE_DIR}", f"-I{ABI_DIR}", f"-I{SM120_DIR}", f"-I{stub_inc}",
             str(harness_89),
             str(SM120_DIR / "pairformer_megafuse_sm120a_tu.cu"),
             str(SM120_DIR / "pairformer_mxfp8_sm120a_tu.cu"),

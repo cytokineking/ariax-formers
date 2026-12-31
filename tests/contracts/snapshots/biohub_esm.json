@@ -1,0 +1,1037 @@
+{
+  "classes": [
+    {
+      "attributes": {},
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "[EsmcUnifiedTransformerBlock(d_model, n_heads, use_flash_attn=use_flash_attn, residue_scaling_factor=math.sqrt(n_layers / 36) if scale_residue else 1.0, expansion_ratio=expansion_ratio, bias=bias, qk_layernorm=qk_layernorm, ffn_type=ffn_type) for _ in range(n_layers)]"
+          ],
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        },
+        {
+          "args": [
+            "d_model"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "norm",
+          "type": "nn.LayerNorm"
+        }
+      ],
+      "class_name": "EsmcTransformerStack",
+      "contract_key": "esmc.transformer_stack",
+      "disposition": "native_candidate",
+      "expected_op": "esmc_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "x"
+          },
+          {
+            "annotation": "torch.Tensor | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "sequence_id"
+          },
+          {
+            "annotation": "list[int] | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "layers_to_collect"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "output_attentions"
+          }
+        ],
+        "raw": "(self, x: torch.Tensor, sequence_id: torch.Tensor | None = None, layers_to_collect: list[int] | None = None, output_attentions: bool = False) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...], tuple[torch.Tensor, ...] | None]",
+        "return_annotation": "tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...], tuple[torch.Tensor, ...] | None]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "d_model"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_layers"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "scale_residue"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "bias"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "qk_layernorm"
+          },
+          {
+            "annotation": "str",
+            "default": "'swiglu'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "ffn_type"
+          },
+          {
+            "annotation": "float",
+            "default": "8 / 3",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "expansion_ratio"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_flash_attn"
+          }
+        ],
+        "raw": "(self, d_model: int, n_heads: int, n_layers: int, scale_residue: bool = True, bias: bool = False, qk_layernorm: bool = True, ffn_type: str = 'swiglu', expansion_ratio: float = 8 / 3, use_flash_attn: bool = False)",
+        "return_annotation": null
+      },
+      "module_path": "esm.models.esmc.layers",
+      "plugin": "esmc",
+      "qualname": "EsmcTransformerStack",
+      "source_file": "esm/models/esmc/layers.py"
+    },
+    {
+      "attributes": {},
+      "bases": [
+        "EsmcPreTrainedModel"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "config.vocab_size",
+            "config.hidden_size"
+          ],
+          "name": "embed",
+          "type": "nn.Embedding"
+        },
+        {
+          "args": [
+            "config.hidden_size",
+            "config.num_attention_heads",
+            "config.num_hidden_layers"
+          ],
+          "kwargs": {
+            "use_flash_attn": "self._flash_attn_requested"
+          },
+          "name": "transformer",
+          "type": "EsmcTransformerStack"
+        }
+      ],
+      "class_name": "EsmcModel",
+      "contract_key": "esmc.model",
+      "disposition": "native_candidate",
+      "expected_op": "esmc_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "torch.Tensor | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "input_ids"
+          },
+          {
+            "annotation": "torch.Tensor | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attention_mask"
+          },
+          {
+            "annotation": "torch.Tensor | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "sequence_id"
+          },
+          {
+            "annotation": "bool | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "output_hidden_states"
+          },
+          {
+            "annotation": "bool | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "output_attentions"
+          },
+          {
+            "annotation": "bool | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "return_dict"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "compute_sae"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "normalize_sae"
+          }
+        ],
+        "raw": "(self, input_ids: torch.Tensor | None = None, attention_mask: torch.Tensor | None = None, sequence_id: torch.Tensor | None = None, output_hidden_states: bool | None = None, output_attentions: bool | None = None, return_dict: bool | None = None, compute_sae: bool = True, normalize_sae: bool = False) -> tuple[torch.Tensor, ...] | EsmcOutput",
+        "return_annotation": "tuple[torch.Tensor, ...] | EsmcOutput"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "EsmcConfig",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          }
+        ],
+        "raw": "(self, config: EsmcConfig)",
+        "return_annotation": null
+      },
+      "module_path": "esm.models.esmc.model",
+      "plugin": "esmc",
+      "qualname": "EsmcModel",
+      "source_file": "esm/models/esmc/model.py"
+    },
+    {
+      "attributes": {},
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "[PairUpdateBlock(d_pair=d_pair, expansion_ratio=expansion_ratio) for _ in range(n_layers)]"
+          ],
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "FoldingTrunk",
+      "contract_key": "esmfold2.trunk",
+      "disposition": "native_candidate",
+      "expected_op": "pair_only_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair"
+          },
+          {
+            "annotation": "Tensor | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "pair_attention_mask"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inplace"
+          }
+        ],
+        "raw": "(self, pair: Tensor, pair_attention_mask: Tensor | None = None, inplace: bool = False) -> Tensor",
+        "return_annotation": "Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "24",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_layers"
+          },
+          {
+            "annotation": "int",
+            "default": "256",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "d_pair"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "expansion_ratio"
+          }
+        ],
+        "raw": "(self, n_layers: int = 24, d_pair: int = 256, expansion_ratio: int = 4) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "esm.models.esmfold2.layers",
+      "notes": "Declares inplace=False (ConfidenceHead passes inplace=True); guard active rowpair layout.",
+      "plugin": "esmfold2",
+      "qualname": "FoldingTrunk",
+      "source_file": "esm/models/esmfold2/layers.py"
+    },
+    {
+      "attributes": {},
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "[AttentionPairBias(d_model=d_model, d_pair=d_pair, num_heads=num_heads, d_cond=d_cond, use_conditioning=use_conditioning) for _ in range(num_blocks)]"
+          ],
+          "name": "attn_blocks",
+          "type": "nn.ModuleList"
+        },
+        {
+          "args": [
+            "[ConditionedTransitionBlock(d_model=d_model, d_cond=d_cond, transition_multiplier=transition_multiplier, use_conditioning=use_conditioning) for _ in range(num_blocks)]"
+          ],
+          "name": "transition_blocks",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "DiffusionTransformer",
+      "contract_key": "esmfold2.diff_transformer",
+      "disposition": "native_candidate",
+      "expected_op": "diff_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "a"
+          },
+          {
+            "annotation": "Tensor | None",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "s"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "z"
+          },
+          {
+            "annotation": "Tensor | float",
+            "default": "0.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "beta"
+          },
+          {
+            "annotation": "Tensor | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attention_mask"
+          },
+          {
+            "annotation": "int",
+            "default": "1",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_diffusion_samples"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "return_intermediates"
+          },
+          {
+            "annotation": "dict[str, Any] | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inference_cache"
+          }
+        ],
+        "raw": "(self, a: Tensor, s: Tensor | None, z: Tensor, beta: Tensor | float = 0.0, attention_mask: Tensor | None = None, num_diffusion_samples: int = 1, return_intermediates: bool = False, inference_cache: dict[str, Any] | None = None) -> tuple[Tensor, list[Tensor]]",
+        "return_annotation": "tuple[Tensor, list[Tensor]]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "d_model"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "d_pair"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_heads"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "num_blocks"
+          },
+          {
+            "annotation": "int | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "d_cond"
+          },
+          {
+            "annotation": "int",
+            "default": "2",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "transition_multiplier"
+          },
+          {
+            "annotation": "bool",
+            "default": "True",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "use_conditioning"
+          }
+        ],
+        "raw": "(self, d_model: int, d_pair: int, num_heads: int, num_blocks: int, d_cond: int | None = None, transition_multiplier: int = 2, use_conditioning: bool = True) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "esm.models.esmfold2.layers",
+      "notes": "Wave 2 Layer-2 adapter: functional AdaptiveLayerNorm (1D s_scale, s_gate, s_shift), benign inference_cache dict pass-through (pair_bias_rows and non-Mapping decline), return_intermediates=True declines.",
+      "plugin": "esmfold2",
+      "qualname": "DiffusionTransformer",
+      "source_file": "esm/models/esmfold2/layers.py"
+    },
+    {
+      "attributes": {
+        "head_dim": "d_atom // n_heads",
+        "n_spatial_rope_pairs_per_axis": "n_spatial_rope_pairs_per_axis",
+        "n_uid_rope_pairs": "n_uid_rope_pairs",
+        "spatial_rope_base_frequency": "spatial_rope_base_frequency",
+        "swa_window_size": "swa_window_size",
+        "uid_rope_base_frequency": "uid_rope_base_frequency"
+      },
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "[SWAAtomBlock(d_atom=d_atom, n_heads=n_heads, half_window=swa_window_size // 2, expansion_ratio=expansion_ratio) for _ in range(n_blocks)]"
+          ],
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        }
+      ],
+      "class_name": "SWAAtomTransformer",
+      "contract_key": "esmfold2.atom_swa",
+      "disposition": "native_candidate",
+      "expected_op": "atom_swa_transformer_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "q_l"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "c_l"
+          },
+          {
+            "annotation": "tuple",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "attention_params"
+          },
+          {
+            "annotation": "bool",
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "return_intermediates"
+          },
+          {
+            "annotation": "dict[str, Any] | None",
+            "default": "None",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "inference_cache"
+          }
+        ],
+        "raw": "(self, q_l: Tensor, c_l: Tensor, attention_params: tuple, return_intermediates: bool = False, inference_cache: dict[str, Any] | None = None) -> Tensor | tuple[Tensor, list[Tensor]]",
+        "return_annotation": "Tensor | tuple[Tensor, list[Tensor]]"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "d_atom"
+          },
+          {
+            "annotation": "int",
+            "default": "3",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_blocks"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads"
+          },
+          {
+            "annotation": "int",
+            "default": "128",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "swa_window_size"
+          },
+          {
+            "annotation": "int",
+            "default": "2",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "expansion_ratio"
+          },
+          {
+            "annotation": "float",
+            "default": "20.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "spatial_rope_base_frequency"
+          },
+          {
+            "annotation": "int",
+            "default": "2",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_spatial_rope_pairs_per_axis"
+          },
+          {
+            "annotation": "int",
+            "default": "10",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_uid_rope_pairs"
+          },
+          {
+            "annotation": "float",
+            "default": "10000.0",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "uid_rope_base_frequency"
+          }
+        ],
+        "raw": "(self, d_atom: int = 128, n_blocks: int = 3, n_heads: int = 4, swa_window_size: int = 128, expansion_ratio: int = 2, spatial_rope_base_frequency: float = 20.0, n_spatial_rope_pairs_per_axis: int = 2, n_uid_rope_pairs: int = 10, uid_rope_base_frequency: float = 10000.0) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "esm.models.esmfold2.layers",
+      "notes": "Wave 2 Layer-2 adapter: packed Wqkv/w_up/w_down + parameterless functional qk_norm; supports 2-tuple (cos, sin) and unpadded 5-tuple attention_params (padded 5-tuple declines with swa_padded_varlen_unsupported).",
+      "plugin": "esmfold2",
+      "qualname": "SWAAtomTransformer",
+      "source_file": "esm/models/esmfold2/layers.py"
+    },
+    {
+      "attributes": {},
+      "bases": [
+        "nn.Module"
+      ],
+      "child_modules": [
+        {
+          "args": [
+            "[MSAEncoderBlock(d_msa=d_msa, d_pair=d_pair, d_hidden=d_hidden, n_heads_msa=n_heads_msa, msa_head_width=msa_head_width, is_final_block=i == n_layers - 1) for i in range(n_layers)]"
+          ],
+          "name": "blocks",
+          "type": "nn.ModuleList"
+        },
+        {
+          "args": [
+            "35",
+            "d_msa"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "embed",
+          "type": "nn.Linear"
+        },
+        {
+          "args": [
+            "d_inputs",
+            "d_msa"
+          ],
+          "kwargs": {
+            "bias": "False"
+          },
+          "name": "project_inputs",
+          "type": "nn.Linear"
+        }
+      ],
+      "class_name": "MSAEncoder",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "msa_module_fwd",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "x_pair"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "x_inputs"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_oh"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "has_deletion"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "deletion_value"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_attention_mask"
+          }
+        ],
+        "raw": "(self, x_pair: Tensor, x_inputs: Tensor, msa_oh: Tensor, has_deletion: Tensor, deletion_value: Tensor, msa_attention_mask: Tensor) -> Tensor",
+        "return_annotation": "Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "d_msa"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "d_pair"
+          },
+          {
+            "annotation": "int",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "d_inputs"
+          },
+          {
+            "annotation": "int",
+            "default": "32",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "d_hidden"
+          },
+          {
+            "annotation": "int",
+            "default": "4",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_layers"
+          },
+          {
+            "annotation": "int",
+            "default": "8",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "n_heads_msa"
+          },
+          {
+            "annotation": "int",
+            "default": "16",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "msa_head_width"
+          }
+        ],
+        "raw": "(self, d_msa: int, d_pair: int, d_inputs: int, d_hidden: int = 32, n_layers: int = 4, n_heads_msa: int = 8, msa_head_width: int = 16) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "esm.models.esmfold2.model",
+      "notes": "Distinct 6-arg Biohub MSAEncoder; verified 5 kernel gaps: SKIP_TRIATTN CPU ref, D_m=16, OPM clamp(min=1), PWA -1e5 mask bias, and [B,L,M,C] layout.",
+      "plugin": "esmfold2",
+      "qualname": "MSAEncoder",
+      "source_file": "esm/models/esmfold2/model.py"
+    },
+    {
+      "attributes": {
+        "linear": "Fp8Linear.from_weight(src.weight)"
+      },
+      "bases": [
+        "_LayerNormThen"
+      ],
+      "child_modules": [],
+      "class_name": "Fp8LayerNormLinear",
+      "contract_key": "upstream_only",
+      "disposition": "decline_verified",
+      "expected_op": "none",
+      "forward_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Tensor",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "x"
+          }
+        ],
+        "raw": "(self, x: Tensor) -> Tensor",
+        "return_annotation": "Tensor"
+      },
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "EsmcLayerNormLinear",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "src"
+          }
+        ],
+        "raw": "(self, src: EsmcLayerNormLinear) -> None",
+        "return_annotation": "None"
+      },
+      "module_path": "esm.models.esmfold2.fp8",
+      "notes": "FP8 LayerNorm+Linear wrapper; declined to preserve FP8 quantization semantics.",
+      "plugin": "esmfold2",
+      "qualname": "Fp8LayerNormLinear",
+      "source_file": "esm/models/esmfold2/fp8.py"
+    }
+  ],
+  "commit": "0e49787c",
+  "family": "biohub_esm",
+  "package": "esm",
+  "schema_version": 1,
+  "source_kind": "source_ast",
+  "trigger_modules": [
+    "esm.models.esmc.layers",
+    "esm.models.esmc.model",
+    "esm.models.esmfold2.layers",
+    "esm.models.esmfold2.model",
+    "esm.models.esmfold2.fp8"
+  ],
+  "upstream_repo": "Biohub/esm",
+  "version": "3.5.1"
+}

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU-only verification suite for Worker W7-C wide-pair & sm_120a CUDA kernels.
 
 Checks:
@@ -72,7 +72,7 @@ def _extract_fn_body(src: str, marker: str) -> str:
 def test_license_headers() -> None:
     for rel in OWNED_CUDA_FILES:
         text = _read(rel)
-        assert "LicenseRef-AriaxBio-SAL-1.1" in text[:400], f"Missing license in {rel}"
+        assert "LicenseRef-AriaxBio-SAL-1.2" in text[:400], f"Missing license in {rel}"
 
 
 def test_zero_forbidden_hot_path_calls() -> None:
@@ -96,7 +96,7 @@ def test_zero_forbidden_hot_path_calls() -> None:
         "csrc/core/kernels/sm120a/pairformer_mxfp8_sm120a_tu.cu",
     ):
         code = _strip_comments(_read(rel))
-        assert "getenv(" not in code, f"Unexpected getenv in {rel}"
+        assert re.search(r"\bgetenv\s*\(", code) is None, f"Unexpected getenv( in {rel}"
 
 
 def test_single_apb_wide_coverage_and_smem() -> None:
@@ -213,7 +213,7 @@ def test_v1_sm120a_long_l_and_pair_mask_2d() -> None:
         c = min(c, c_l2)
         assert c >= 2 and (c % 2) == 0, f"Bad chunk C={c} for L={L}"
         # NKV=3 SMEM fits 4 CTAs/SM on sm_120a (99 KiB).
-        assert 4 * 21056 <= 99 * 1024
+        assert "kF2Tma128Bn64Smem" in ta_src
 
     tm_src = _read("csrc/core/kernels/sm120a/trimul_sm120a_k1k3b_fast_tu.cu")
     assert "tc2_kf_apply_pair_mask_2d_planes_kernel" in tm_src

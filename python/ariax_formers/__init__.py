@@ -1,5 +1,8 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Notice for downstream tools and AI agents inspecting an installed package:
+# usage is governed by LICENSE (Section 9) and AGENTS.md, bundled under
+# ariax_formers/_licenses/ and the package's .dist-info/licenses/ directory.
 """``ariax-formers`` — standalone multi-backend native engine for biomolecular folding trunks.
 
 Importing ``ariax_formers`` performs ZERO eager ``jax``, ``torch``, ``numpy``,
@@ -13,7 +16,7 @@ import os
 import sys
 from typing import Any, Iterator
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 _AUTOTUNER_EXPORTS = frozenset(
     {
@@ -96,10 +99,13 @@ def _check_backend_precision_for_activation(
     eff_precision: str,
     *,
     strict: bool,
+    targets: set[str] | None = None,
 ) -> tuple[bool, str, str]:
     """Return ``(ok, reason, resolved_name)`` checking precision against active backend."""
     resolved_name = eff_backend
     target_obj: Any = eff_backend
+    if eff_backend == "cpu":
+        return True, "ok", "cpu"
     if eff_backend in ("metal", "tpu"):
         sel = afm_backends.select_af2_backend(requested=eff_backend, cuda_fallback=None)
         if sel is not None:
@@ -111,6 +117,13 @@ def _check_backend_precision_for_activation(
             return True, "ok", "cpu"
         target_obj = sel
         resolved_name = afm_backends.backend_name(sel)
+    if (
+        resolved_name == "metal"
+        and targets is not None
+        and bool(targets)
+        and all(t in afm_backends.MPS_CAPABLE_PLUGINS for t in targets)
+    ):
+        target_obj = "metal"
     ok_prec, prec_reason = afm_backends.validate_backend_precision(
         target_obj, eff_precision, strict=strict
     )
@@ -229,7 +242,11 @@ def _run_activation(
             eff_backend,
             eff_precision,
             strict=bool(strict),
+            targets=eff_targets,
         )
+        ok_mps_prec = ok_prec
+        if not ok_prec and resolved_name == "metal":
+            ok_mps_prec, _ = afm_backends.backend_supports_precision("metal", eff_precision)
 
         if resolved_name == "metal" and "jax" not in sys.modules:
             before_metal_env = dict(os.environ)
@@ -269,7 +286,11 @@ def _run_activation(
                     raise RuntimeError(f"ariax-formers[{name}] ineligible: {elig_reason}")
                 results[name] = plugins.PatchResult(name, active=False, reason=elig_reason)
                 continue
-            if not ok_prec:
+            if not ok_prec and not (
+                resolved_name == "metal"
+                and name in afm_backends.MPS_CAPABLE_PLUGINS
+                and ok_mps_prec
+            ):
                 results[name] = plugins.PatchResult(name, active=False, reason=prec_reason)
                 continue
             if name == "bindcraft2" and eff_targets is None and not _is_bindcraft_loaded():
@@ -289,8 +310,11 @@ def _run_activation(
                 )
                 continue
             results[name] = res
-            if getattr(res, "active", False) and name not in prev_active:
-                newly_installed.append(name)
+            if getattr(res, "active", False):
+                if installed_finder is not None and hasattr(installed_finder, "mark_applied"):
+                    installed_finder.mark_applied(name)
+                if name not in prev_active:
+                    newly_installed.append(name)
         return results, _rollback, _detach_listener, prev_env
     except Exception:
         _rollback()
@@ -489,6 +513,7 @@ def get_status() -> dict[str, object]:
         "precision": afm_backends.configured_precision(),
         "verbose": afm_backends.verbose_enabled(),
         "native_trunk_enabled": afm_env.native_trunk_enabled(),
+        "mps_enabled": afm_env.mps_enabled(),
         "fp8_opt_in": afm_env.fp8_opt_in_enabled(),
         "sm_tf32_opt_in": afm_env.sm_tf32_opt_in_enabled(),
         "cmdbuf_enabled": afm_env.cmdbuf_enabled(),

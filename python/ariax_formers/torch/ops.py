@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """PyTorch ``torch.library.custom_op`` bindings & pure-PyTorch reference fallback.
 
 Single registration authority:
@@ -612,6 +612,7 @@ def _str_to_dtype(name: str) -> torch.dtype:
 
 
 def _tensor_to_bytes(t: torch.Tensor) -> bytes:
+    _reject_mps_ref_slab(t.device)
     tc = t.detach().cpu().contiguous()
     if tc.dtype == torch.bfloat16:
         return tc.view(torch.uint16).numpy().tobytes()
@@ -633,6 +634,26 @@ def _bytes_to_tensor(raw: bytes, shape: Sequence[int], dtype: torch.dtype, devic
     return t.to(device=device)
 
 
+_MPS_REF_SLAB_ERROR = (
+    "ariax_formers reference slab fallback is disabled on MPS; "
+    "use native Metal dispatch or fail open"
+)
+
+
+def _is_mps_device(device: Any) -> bool:
+    if device is None:
+        return False
+    dev_type = getattr(device, "type", None)
+    if dev_type is not None:
+        return dev_type == "mps"
+    return torch.device(device).type == "mps"
+
+
+def _reject_mps_ref_slab(device: Any) -> None:
+    if _is_mps_device(device):
+        raise RuntimeError(_MPS_REF_SLAB_ERROR)
+
+
 def pack_ref_slab(
     tensors: Mapping[str, torch.Tensor],
     *,
@@ -642,6 +663,10 @@ def pack_ref_slab(
     device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     """Pack named weight tensors into a deterministic 256B-aligned ``uint8`` slab."""
+    _reject_mps_ref_slab(device)
+    for t in tensors.values():
+        if isinstance(t, torch.Tensor):
+            _reject_mps_ref_slab(t.device)
     entries: list[dict[str, Any]] = []
     payload_chunks: list[bytes] = []
     cursor = 0
@@ -690,6 +715,8 @@ def pack_ref_slab(
 
 def unpack_ref_slab(weight_slab: torch.Tensor, *, device: torch.device | None = None) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
     """Unpack a self-contained ``uint8`` slab produced by :func:`pack_ref_slab`."""
+    _reject_mps_ref_slab(weight_slab.device)
+    _reject_mps_ref_slab(device)
     raw_bytes = weight_slab.detach().cpu().contiguous().numpy().tobytes()
     if len(raw_bytes) < _REF_SLAB_HEADER_SIZE:
         raise ValueError("weight_slab shorter than header size")
@@ -1887,6 +1914,7 @@ def pack_pairformer_slab(
                 )
             return slab
 
+    _reject_mps_ref_slab(dev)
     return pack_ref_slab(
         weights_dict,
         model_kind=int(model_kind),
@@ -2264,6 +2292,9 @@ def pairformer_fwd(
             )
         _record_native_pf_hit("pairformer_fwd", ext)
         return out
+    _reject_mps_ref_slab(z.device)
+    if s.numel() > 0:
+        _reject_mps_ref_slab(s.device)
     _, weights = unpack_ref_slab(weight_slab, device=z.device)
     s_out, z_out = _run_pairformer_ref(
         s, z, seq_mask, pair_mask, weights,
@@ -2372,6 +2403,7 @@ def pair_only_fwd(
         )
         _record_native_pf_hit("pair_only_fwd", ext)
         return out
+    _reject_mps_ref_slab(z.device)
     _, weights = unpack_ref_slab(weight_slab, device=z.device)
     empty_s = torch.empty((0,), dtype=z.dtype, device=z.device)
     empty_sm = torch.empty((0,), dtype=z.dtype, device=z.device)
@@ -2468,6 +2500,8 @@ def msa_module_fwd(
         )
         _record_native_pf_hit("msa_module_fwd", ext)
         return out
+    _reject_mps_ref_slab(z.device)
+    _reject_mps_ref_slab(m.device)
     _, weights = unpack_ref_slab(weight_slab, device=z.device)
     m_out, z_out = _run_msa_module_ref(
         m, z, msa_mask, pair_mask, weights,
@@ -2574,6 +2608,7 @@ def diff_transformer_fwd(
             )
         _record_native_pf_hit("diff_transformer_fwd", ext)
         return out
+    _reject_mps_ref_slab(a.device)
     _, weights = unpack_ref_slab(weight_slab, device=a.device)
     a_out = _run_diff_transformer_ref(
         a, s_cond, eff_z_bias, seq_mask, weights,
@@ -3028,6 +3063,11 @@ def pack_esmc_slab(
             )
             return slab
 
+    _reject_mps_ref_slab(dev)
+    for ld in layers:
+        for v in ld.values():
+            if isinstance(v, torch.Tensor):
+                _reject_mps_ref_slab(v.device)
     flat: dict[str, torch.Tensor] = {}
     for i, ld in enumerate(layers):
         for k, v in ld.items():
@@ -3249,6 +3289,7 @@ def esmc_fwd(
         )
         _record_native_pf_hit("esmc_fwd", ext)
         return out
+    _reject_mps_ref_slab(x.device)
     _, weights = unpack_ref_slab(weight_slab, device=x.device)
     x_out, all_hidden = _run_esmc_ref(
         x, sequence_id, weights,
@@ -4757,6 +4798,12 @@ def bias_projection_pack_v2(
             _record_native_pf_hit("bias_projection_pack_v2", ext)
             return slab
 
+    _reject_mps_ref_slab(dev)
+    for d in w_list:
+        for k in ("z_proj_w", "z_proj_b", "ln_z_s", "ln_z_b"):
+            v = d.get(k)
+            if isinstance(v, torch.Tensor):
+                _reject_mps_ref_slab(v.device)
     flat: dict[str, torch.Tensor] = {}
     for i, d in enumerate(w_list):
         if "z_proj_w" in d and d["z_proj_w"] is not None:
@@ -5192,6 +5239,7 @@ def _atom_transformer_fwd_op(
         )
         _record_native_pf_hit("atom_transformer_fwd", ext)
         return out
+    _reject_mps_ref_slab(a.device)
     _, weights = unpack_ref_slab(weight_slab, device=a.device)
     return _atom_transformer_ref(
         a, s_cond, pair_bias_or_z, atom_mask, weights,
@@ -5448,6 +5496,7 @@ def _atom_swa_transformer_fwd_op(
             )
         _record_native_pf_hit("atom_swa_transformer_fwd", ext)
         return out
+    _reject_mps_ref_slab(a.device)
     _, weights = unpack_ref_slab(weight_slab, device=a.device)
     return _atom_swa_transformer_ref(
         a, mod_6way, rope_cos, rope_sin, atom_mask, weights,
@@ -7977,6 +8026,18 @@ def _check_w8_precision_firewall(*, requires_grad: bool = False, role: int = 0) 
         raise RuntimeError(f"W8A16 precision firewall: role={role_i} incompatible with AFM_W8={scope!r}")
 
 
+def _is_mps_device_arg(device: Any) -> bool:
+    if device is None:
+        return False
+    if isinstance(device, torch.Tensor):
+        return device.device.type == "mps"
+    if isinstance(device, torch.device):
+        return device.type == "mps"
+    if isinstance(device, str):
+        return device.strip().lower().split(":", 1)[0] == "mps"
+    return getattr(device, "type", None) == "mps"
+
+
 def w8_query_v1(
     format_id: int,
     flags: int,
@@ -7987,14 +8048,32 @@ def w8_query_v1(
     scale_dtype: int = 0,
     m_tokens: int = 0,
     arch_id: int = 0,
+    device: Any = None,
 ) -> dict[str, int] | None:
-    """Query W8A16 slab sizing via native bridge (None if bridge absent)."""
+    """Query W8A16 slab sizing via native CUDA or MPS bridge (None if bridge absent)."""
+    if _is_mps_device_arg(device):
+        from ariax_formers.metal import _mps_dispatch
+
+        return _mps_dispatch.w8_query(
+            int(out_features), int(in_features), int(format_id),
+            int(scale_dtype), int(flags), int(role),
+        )
     arch_tag = _arch_tag_from_id(int(arch_id))
     ext = load_torch_ext(arch_tag=arch_tag, allow_build=False) if arch_tag is not None else None
     if ext is None:
         ext = _call_w16_torch_ext()
     fn = getattr(ext, "afm_torch_w8_query_v1", None) if ext is not None else None
     if not callable(fn):
+        if device is None and int(arch_id) == 0:
+            from ariax_formers.core import backends as afm_backends
+
+            if afm_backends.is_mps_torch_routing_enabled(auto_build=False):
+                from ariax_formers.metal import _mps_dispatch
+
+                return _mps_dispatch.w8_query(
+                    int(out_features), int(in_features), int(format_id),
+                    int(scale_dtype), int(flags), int(role),
+                )
         return None
     return dict(
         fn(int(format_id), int(flags), int(out_features), int(in_features),
@@ -8012,7 +8091,7 @@ def w8_pack_v1(
     scale_dtype: int = 1,
     arch_id: int = 0,
 ) -> torch.Tensor:
-    """Pack a raw BF16/FP32 weight matrix into an opt-in W8A16 slab."""
+    """Pack a raw BF16/FP16/FP32 weight matrix into an opt-in W8A16 slab."""
     bias_rg = src_bias is not None and bool(src_bias.requires_grad)
     _check_w8_precision_firewall(
         requires_grad=bool(src_w.requires_grad) or bias_rg,
@@ -8022,11 +8101,23 @@ def w8_pack_v1(
         raise RuntimeError("W8A16 precision firewall: AFM_W8_FLAG_REQUIRES_GRAD rejected")
     has_bias = src_bias is not None and src_bias.numel() > 0
     eff_flags = (int(flags) | _W8_FLAG_HAS_BIAS) if has_bias else (int(flags) & ~_W8_FLAG_HAS_BIAS)
-    ext = _call_w16_torch_ext(_first_cuda_or_tensor(src_w, src_bias))
-    fn = getattr(ext, "afm_torch_w8_pack_v1", None) if ext is not None else None
-    if not callable(fn):
-        raise RuntimeError("afm_torch_w8_pack_v1 unavailable in active torch bridge")
-    slab = fn(src_w, src_bias, int(format_id), eff_flags, int(role), int(scale_dtype), int(arch_id))
+    if src_w.device.type == "mps":
+        from ariax_formers.metal import _mps_dispatch
+
+        slab = _mps_dispatch.w8_pack(
+            src_w,
+            src_bias=src_bias,
+            format_id=int(format_id),
+            scale_dtype=int(scale_dtype),
+            flags=eff_flags,
+            role=int(role),
+        )
+    else:
+        ext = _call_w16_torch_ext(_first_cuda_or_tensor(src_w, src_bias))
+        fn = getattr(ext, "afm_torch_w8_pack_v1", None) if ext is not None else None
+        if not callable(fn):
+            raise RuntimeError("afm_torch_w8_pack_v1 unavailable in active torch bridge")
+        slab = fn(src_w, src_bias, int(format_id), eff_flags, int(role), int(scale_dtype), int(arch_id))
     _record_w8_slab_meta(
         slab,
         (
@@ -8055,7 +8146,10 @@ def w8_fwd_v1(
     arch_id: int = 0,
 ) -> torch.Tensor:
     """Execute opt-in W8A16 linear / fused-SwiGLU forward GEMM."""
-    _check_w8_precision_firewall(requires_grad=bool(x_in.requires_grad), role=role)
+    _check_w8_precision_firewall(
+        requires_grad=bool(x_in.requires_grad) or bool(slab.requires_grad),
+        role=role,
+    )
     meta = _lookup_w8_slab_meta(slab)
     if meta is not None:
         m_fmt, m_flags, m_out, m_in, m_role, m_sd, m_nbytes = meta
@@ -8084,6 +8178,7 @@ def w8_fwd_v1(
         q = w8_query_v1(
             format_id, eff_flags, out_features, in_features,
             role=role, scale_dtype=scale_dtype, arch_id=arch_id,
+            device=slab.device if slab.device.type == "mps" else None,
         )
         if isinstance(q, dict) and "slab_bytes" in q and int(slab.numel()) != int(q["slab_bytes"]):
             raise ValueError(
@@ -8091,6 +8186,14 @@ def w8_fwd_v1(
             )
     if eff_flags & _W8_FLAG_REQUIRES_GRAD:
         raise RuntimeError("W8A16 precision firewall: AFM_W8_FLAG_REQUIRES_GRAD rejected")
+    if x_in.device.type == "mps":
+        from ariax_formers.metal import _mps_dispatch
+
+        return _mps_dispatch.w8_fwd(
+            x_in, slab, int(out_features), int(in_features),
+            format_id=int(format_id), scale_dtype=int(scale_dtype),
+            flags=int(eff_flags), role=int(role),
+        )
     ext = _call_w16_torch_ext(_first_cuda_or_tensor(x_in, slab))
     fn = getattr(ext, "afm_torch_w8_fwd_v1", None) if ext is not None else None
     if not callable(fn):

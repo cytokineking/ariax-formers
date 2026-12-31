@@ -1,7 +1,12 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 // Strict RAII C++20 1-block & 48-block Evoformer trunk driver.
 // Zero raw CUDA allocations; all buffers come from XLA-owned FFI operands.
+
+// Core headers use #ifdef TC2_HAS_CUDA, so normalize an explicit host-only build first.
+#if defined(TC2_HAS_CUDA) && (TC2_HAS_CUDA == 0)
+#undef TC2_HAS_CUDA
+#endif
 
 #include "../core/tc2_tape_planner.hpp"
 #include "afm_env.hpp"
@@ -88,7 +93,6 @@ int tc2_sm90_tm_persist_k3(
     const void* bo_bias, const void* bgo_bias,
     const void* keep_u8, const void* keep_rate_ptr,
     void* g_out_cache, void* y_proj_cache, void* z_out, void* stream);
-__attribute__((weak)) int tc2_sm90_tm_k2_tma_enabled(void);
 __attribute__((weak)) int tc2_sm90_tm_k2_tma_warmup(int dev);
 int tc2_w10_sm90_ta_f1_warmup(void* stream_v);
 int tc2_w10_sm90_ta_f1_only(
@@ -1275,8 +1279,7 @@ Tc2Status ensure_w4_warmed_once(int dev, Tc2StreamHandle stream) noexcept {
       const int rc5 = (rc4 == 0) ? static_cast<int>(tc2_tm_c4_sm90::warmup_v5(dev)) : rc4;
       const int rc5b = (rc5 == 0) ? tc2_sm90_tm_persist_warmup(dev) : rc5;
       // Pass dev=-1: caller already set/restores device, avoiding CUDA 13 cuCtxGetCurrent (cr=801) in k2_tma warmup.
-      const int rc5c = (rc5b == 0 && tc2_sm90_tm_k2_tma_enabled != nullptr &&
-                        tc2_sm90_tm_k2_tma_enabled() != 0 && tc2_sm90_tm_k2_tma_warmup != nullptr)
+      const int rc5c = (rc5b == 0 && tc2_sm90_tm_k2_tma_warmup != nullptr)
                            ? tc2_sm90_tm_k2_tma_warmup(-1)
                            : rc5b;
       const int rc6 = (rc5c == 0) ? tc2_w8_ta_warmup() : rc5c;
@@ -1294,7 +1297,8 @@ Tc2Status ensure_w4_warmed_once(int dev, Tc2StreamHandle stream) noexcept {
                            ? tc2_w5_fuse_sm120_seam1_bwd_warmup(stream)
                            : rc4;
       const int rc5 = (rc4b == 0) ? static_cast<int>(tc2_trunk_mxfp8_tape_warmup(dev)) : rc4b;
-      const int rc_all = rc5;
+      const int rc6 = (rc5 == 0) ? tc2_sm120a_triattn_opt_warmup(stream) : rc5;
+      const int rc_all = rc6;
 #endif
       const cudaError_t rest = (dev != orig_dev) ? cudaSetDevice(orig_dev) : cudaSuccess;
       if (rc_all != 0 || rest != cudaSuccess) return TC2_ERR_CUDA;
@@ -1755,16 +1759,25 @@ inline uint64_t compute_sa_fwd_pair_scratch_bytes(
     }
     return std::max(tm_need, ta_need);
   }
-  // sm_90a: W4-2B/tm_v6 (L<=512) & W4-1A (L<=256) or FoldJet TA (L>256).
+  // sm_90a: W4-2B/tm_v6 (L<=512) & W4-1A (L<=256) or W8 TriAttn (L>256).
   uint64_t tm_need = 0;
-  if (include_tm && !save_tm) {
-    const uint64_t def_pad = (L <= 208u) ? ((L + 15u) & ~15u) : ((L + 63u) & ~63u);
-    const uint64_t ls_pad = static_cast<uint64_t>((tm_l_pad >= L) ? tm_l_pad : def_pad);
-    const uint64_t t_pad = static_cast<uint64_t>(L) * ls_pad;
-    tm_need = align256(t_pad * 256ULL * 2ULL) + align256(t_pad * 128ULL * 2ULL);
+  if (include_tm) {
+    const uint64_t l_eff = (L < 64u) ? 64ULL : static_cast<uint64_t>(L);
+    if (!save_tm) {
+      const uint64_t def_pad = (L <= 208u) ? ((L + 15u) & ~15u) : ((L + 63u) & ~63u);
+      const uint64_t ls_pad = static_cast<uint64_t>((tm_l_pad >= l_eff) ? tm_l_pad : def_pad);
+      const uint64_t t_pad = l_eff * ls_pad;
+      tm_need = align256(t_pad * 256ULL * 2ULL) + align256(t_pad * 128ULL * 2ULL);
+    }
+    if (L < 64u) {
+      // Standalone persist fallback pads L < 64 to 64x64 (reuses dead planes as o_pad when !save_tm).
+      const uint64_t pad_pair = align256(64ULL * 64ULL * 128ULL * 2ULL);
+      tm_need += (save_tm ? 2ULL : 1ULL) * pad_pair + align256(64ULL) +
+                 (has_drop ? align256(64ULL * 128ULL) : 0ULL);
+    }
   }
   if (L > 256u) {
-    // Mirrors adapters/foldjet_adapters_sm90_tu.cu:525-570 & dropout wrapper line 869.
+    // Mirrors SM90A TriAttn dispatch & W8 scratch sizing.
     const uint64_t s_pad = static_cast<uint64_t>((ta_s_pad >= L) ? ta_s_pad : ((L + 63u) & ~63u));
     const uint64_t t_dim = static_cast<uint64_t>(L) * s_pad;
     const uint64_t ntasks = 4ULL * static_cast<uint64_t>((L + 1u) / 2u) * (s_pad / 64ULL);
@@ -1821,8 +1834,10 @@ inline uint64_t compute_sa_bwd_ta_scratch_bytes(
     if (db_atomic) {
       need += align256(Tp * 4ULL * 4ULL);
     } else {
-      const uint64_t groups = (static_cast<uint64_t>(L) + 3ULL) / 4ULL;
-      need += align256(groups * Tp * 4ULL * 2ULL) + align256(T_orig * 4ULL * 2ULL);
+      const uint64_t rows = onchip_short ? static_cast<uint64_t>(L) : Lp;
+      const uint64_t groups = (rows + 3ULL) / 4ULL;
+      const uint64_t db_T = onchip_short ? T_orig : Tp;
+      need += align256(groups * Tp * 4ULL * 2ULL) + align256(db_T * 4ULL * 2ULL);
     }
     return need;
   }
@@ -1830,7 +1845,7 @@ inline uint64_t compute_sa_bwd_ta_scratch_bytes(
   const uint64_t pair_a = align256(t_elems * 128ULL * 2ULL);
   const uint64_t pad_res = ((L & 7u) != 0u) ? compute_adapter_reserve_bytes(arch_id, L, 1u) : 0ULL;
   if (L > 256u) {
-    // Mirrors adapters/foldjet_adapters_sm90_tu.cu:626-638 & dropout wrapper dsub_ws (pair_a).
+    // Mirrors SM90A TriAttn backward scratch sizing & dropout dsub_ws (pair_a).
     const uint64_t s_pad = static_cast<uint64_t>((ta_s_pad >= L) ? ta_s_pad : ((L + 63u) & ~63u));
     const uint64_t t_dim = static_cast<uint64_t>(L) * s_pad;
     const uint64_t s_sq4 = 4ULL * s_pad * s_pad;
@@ -1844,14 +1859,19 @@ inline uint64_t compute_sa_bwd_ta_scratch_bytes(
 
 #if TC2_ARCH_ID == 90 || TC2_ARCH_ID == 100
 inline uint64_t compute_sa_bwd_tm_sm90_scratch_bytes(uint32_t L, uint32_t tm_l_pad) noexcept {
-  // W4-2B / tm_v6 (trimul_sm90a_v6_tu.cu:694): dg + 3*ws_pad; honors compact tm_l_pad.
-  const bool use_pad = (tm_l_pad > L);
-  const uint64_t ls_pad = use_pad ? static_cast<uint64_t>(tm_l_pad) : static_cast<uint64_t>(L);
-  const uint64_t tri_min = align256(static_cast<uint64_t>(L) * L * 128ULL * 2ULL);
+  // W4-2B / tm_v6 (trimul_sm90a_v6_tu.cu:694) & standalone persist fallback:
+  // dxg (L_eff^2) + dt/dl/dr (3 * L_eff * Ls), plus 64x64 pad buffers when L < 64.
+  const uint64_t l_eff = (L < 64u) ? 64ULL : static_cast<uint64_t>(L);
+  const bool use_pad = (tm_l_pad > l_eff);
+  const uint64_t ls_pad = use_pad ? static_cast<uint64_t>(tm_l_pad) : l_eff;
+  const uint64_t tri_min = align256(l_eff * l_eff * 128ULL * 2ULL);
   const uint64_t ws_pad = use_pad
-                              ? align256(static_cast<uint64_t>(L) * ls_pad * 128ULL * 2ULL)
+                              ? align256(l_eff * ls_pad * 128ULL * 2ULL)
                               : tri_min;
-  return tri_min + 3ULL * ws_pad;
+  const uint64_t small_pad = (L < 64u)
+                                 ? (3ULL * tri_min + align256(64ULL) + align256(64ULL * 128ULL))
+                                 : 0ULL;
+  return tri_min + 3ULL * ws_pad + small_pad;
 }
 #else
 inline uint64_t compute_sa_bwd_tm_sm120_scratch_bytes(
@@ -9675,7 +9695,7 @@ Tc2Status tc2_w5_sm90a_trimul_fwd(const Tc2TriMulFwdArgs* args) {
   if (L >= 128u && L <= 256u && (L & 7u) == 0u) {
     return tc2::sm90a_k1k3b::tc2_sm90a_trimul_k1k3b_fwd(args);
   }
-  return tc2_sm90a_trimul_dispatch_fwd(args);
+  return tc2_sm90a_trimul_persist_fwd(args);
 }
 
 Tc2Status tc2_w5_sm90a_trimul_bwd(const Tc2TriMulBwdArgs* args) {
@@ -9698,15 +9718,18 @@ Tc2Status tc2_w5_sm90a_trimul_bwd(const Tc2TriMulBwdArgs* args) {
   if (L >= 128u && L <= 256u && (L & 7u) == 0u) {
     return tc2::sm90a_k1k3b::tc2_sm90a_trimul_k1k3b_bwd(args);
   }
-  return tc2_sm90a_trimul_dispatch_bwd(args);
+  return tc2_sm90a_trimul_persist_bwd(args);
 }
 
 Tc2Status tc2_w5_sm90a_triattn_fwd(const Tc2TriAttnFwdArgs* args) {
   if (!args || !args->ctx || !args->dims) return TC2_ERR_INVALID_ARG;
+  if (args->tape && args->tape->ta_y_cols != 0u && args->tape->ta_y_cols != 512u) {
+    return TC2_ERR_INVALID_ARG;
+  }
   const Tc2Status ws = ensure_w4_warmed_once(static_cast<int>(args->ctx->device_ordinal), args->ctx->stream);
   if (ws != TC2_OK) return ws;
   const uint32_t L = args->dims->L;
-  if (L >= 128u && L <= 2048u && sm90_ta_w8_enabled() &&
+  if (L >= 128u && L <= 4096u && sm90_ta_w8_enabled() &&
       (L != 208u || sm90_ta_w8_208_enabled())) {
     const uint64_t bias_b = 4ULL * static_cast<uint64_t>(L) * ((L + 7u) & ~7u) * 2ULL;
     const uint64_t lse_b = 4ULL * static_cast<uint64_t>(L) * ((L + 3u) & ~3u) * 4ULL;
@@ -9728,10 +9751,13 @@ Tc2Status tc2_w5_sm90a_triattn_fwd(const Tc2TriAttnFwdArgs* args) {
 
 Tc2Status tc2_w5_sm90a_triattn_bwd(const Tc2TriAttnBwdArgs* args) {
   if (!args || !args->ctx || !args->dims) return TC2_ERR_INVALID_ARG;
+  if (args->tape && args->tape->ta_y_cols != 0u && args->tape->ta_y_cols != 512u) {
+    return TC2_ERR_INVALID_ARG;
+  }
   const Tc2Status ws = ensure_w4_warmed_once(static_cast<int>(args->ctx->device_ordinal), args->ctx->stream);
   if (ws != TC2_OK) return ws;
   const uint32_t L = args->dims->L;
-  if (L >= 128u && L <= 2048u && sm90_ta_w8_enabled() &&
+  if (L >= 128u && L <= 4096u && sm90_ta_w8_enabled() &&
       (L != 208u || sm90_ta_w8_208_enabled())) {
     const uint64_t bias_b = 4ULL * static_cast<uint64_t>(L) * ((L + 7u) & ~7u) * 2ULL;
     const uint64_t lse_b = 4ULL * static_cast<uint64_t>(L) * ((L + 3u) & ~3u) * 4ULL;
@@ -9775,10 +9801,13 @@ inline bool ta_v6_ebnt_eligible(uint32_t L, bool cols_512, bool db_atomic_ok) no
 
 Tc2Status tc2_w5_sm120a_triattn_fwd(const Tc2TriAttnFwdArgs* args) {
   if (!args || !args->ctx || !args->dims) return TC2_ERR_INVALID_ARG;
+  if (args->tape && args->tape->ta_y_cols != 0u && args->tape->ta_y_cols != 512u) {
+    return TC2_ERR_INVALID_ARG;
+  }
   const Tc2Status ws = ensure_w4_warmed_once(static_cast<int>(args->ctx->device_ordinal), args->ctx->stream);
   if (ws != TC2_OK) return ws;
   const uint32_t L = args->dims->L;
-  const bool cols_512 = (!args->tape || args->tape->ta_y_cols != 520u);
+  constexpr bool cols_512 = true;
   // ta_v6 backward always uses FP32 atomic dB; gate both fwd and bwd on db_atomic != 0.
   const bool db_atomic_ok = (!args->tape || args->tape->db_atomic != 0u);
   // OpenFold3 end_bias_no_transpose (0x11) is ONLY implemented by ta_v6; bypass both
@@ -9805,10 +9834,13 @@ Tc2Status tc2_w5_sm120a_triattn_fwd(const Tc2TriAttnFwdArgs* args) {
 
 Tc2Status tc2_w5_sm120a_triattn_bwd(const Tc2TriAttnBwdArgs* args) {
   if (!args || !args->ctx || !args->dims) return TC2_ERR_INVALID_ARG;
+  if (args->tape && args->tape->ta_y_cols != 0u && args->tape->ta_y_cols != 512u) {
+    return TC2_ERR_INVALID_ARG;
+  }
   const Tc2Status ws = ensure_w4_warmed_once(static_cast<int>(args->ctx->device_ordinal), args->ctx->stream);
   if (ws != TC2_OK) return ws;
   const uint32_t L = args->dims->L;
-  const bool cols_512 = (!args->tape || args->tape->ta_y_cols != 520u);
+  constexpr bool cols_512 = true;
   const bool db_atomic_ok = (args->tape != nullptr && args->tape->db_atomic != 0u);
   const bool ebnt = (args->ending != 0u) && ((args->reserved[0] & 0x11u) == 0x11u);
   if (ebnt) {
@@ -9831,10 +9863,13 @@ Tc2Status tc2_w5_sm120a_triattn_bwd(const Tc2TriAttnBwdArgs* args) {
 
 Tc2Status tc2_v7_sm80_triattn_fwd(const Tc2TriAttnFwdArgs* args) {
   if (!args || !args->ctx || !args->dims) return TC2_ERR_INVALID_ARG;
+  if (args->tape && args->tape->ta_y_cols != 0u && args->tape->ta_y_cols != 512u) {
+    return TC2_ERR_INVALID_ARG;
+  }
   const Tc2Status ws = ensure_w4_warmed_once(static_cast<int>(args->ctx->device_ordinal), args->ctx->stream);
   if (ws != TC2_OK) return ws;
   const uint32_t L = args->dims->L;
-  const bool cols_512 = (!args->tape || args->tape->ta_y_cols != 520u);
+  constexpr bool cols_512 = true;
   const bool db_atomic_ok = (!args->tape || args->tape->db_atomic != 0u);
   if (db_atomic_ok && !v7_bw_ta_legacy_enabled() && cols_512 && L >= 64u && L <= 1920u &&
       (L > 256u || v7_bw_ta_v6_small_enabled())) {
@@ -9848,10 +9883,13 @@ Tc2Status tc2_v7_sm80_triattn_fwd(const Tc2TriAttnFwdArgs* args) {
 
 Tc2Status tc2_v7_sm80_triattn_bwd(const Tc2TriAttnBwdArgs* args) {
   if (!args || !args->ctx || !args->dims) return TC2_ERR_INVALID_ARG;
+  if (args->tape && args->tape->ta_y_cols != 0u && args->tape->ta_y_cols != 512u) {
+    return TC2_ERR_INVALID_ARG;
+  }
   const Tc2Status ws = ensure_w4_warmed_once(static_cast<int>(args->ctx->device_ordinal), args->ctx->stream);
   if (ws != TC2_OK) return ws;
   const uint32_t L = args->dims->L;
-  const bool cols_512 = (!args->tape || args->tape->ta_y_cols != 520u);
+  constexpr bool cols_512 = true;
   const bool db_atomic_ok = (args->tape != nullptr && args->tape->db_atomic != 0u);
   if (db_atomic_ok && !v7_bw_ta_legacy_enabled() && cols_512 && L >= 64u && L <= 1920u &&
       (L > 256u || v7_bw_ta_v6_small_enabled())) {

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Automated zero-GPU contract fuzzer, AST patch-inventory gate & mutation proof.
 
 Covers BOTH PyTorch and JAX/Haiku/Metal/TPU virtualenvs,
@@ -1437,14 +1437,16 @@ def test_layer_c_jax_metal_tpu_af3_contract_fuzzer(monkeypatch: pytest.MonkeyPat
     # 5. AF3 plugin & _tpu_af3_dispatch unknown kwargs + masks + coarse _af2_common check.
     afm_contract.reset_dispatch_stats()
 
-    class _Af3PF(hk.Module):
-        def __call__(self, single: Any, pair: Any, single_mask: Any = None, pair_mask: Any = None, is_training: bool = False) -> Any:
-            _ = (single_mask, pair_mask, is_training)
-            return single, pair
+    class _Af3PFI(hk.Module):
+        with_single = True
 
-    fake_evo = types.ModuleType("alphafold3.model.network.evoformer")
-    fake_evo.PairformerStack = _Af3PF
-    monkeypatch.setitem(sys.modules, "alphafold3.model.network.evoformer", fake_evo)
+        def __call__(self, act: Any, pair_mask: Any, single_act: Any = None, seq_mask: Any = None, is_training: bool = False) -> Any:
+            _ = (pair_mask, seq_mask, is_training)
+            return act, single_act
+
+    fake_modules = types.ModuleType("alphafold3.model.network.modules")
+    fake_modules.PairFormerIteration = _Af3PFI
+    monkeypatch.setitem(sys.modules, "alphafold3.model.network.modules", fake_modules)
     monkeypatch.setenv("AFM_BACKEND", "tpu")
     af3_dispatches: list[tuple[str, dict[str, Any]]] = []
 
@@ -1471,9 +1473,9 @@ def test_layer_c_jax_metal_tpu_af3_contract_fuzzer(monkeypatch: pytest.MonkeyPat
         z_af3 = jnp.ones((4, 4, 16), dtype=jnp.bfloat16)
         sm_af3 = jnp.ones((4,), dtype=jnp.float32)
         pm_af3 = jnp.ones((4, 4), dtype=jnp.float32)
-        t_af3 = hk.transform(lambda: _Af3PF()(s_af3, z_af3, single_mask=sm_af3, pair_mask=pm_af3, _afm_fuzz=1))
+        t_af3 = hk.transform(lambda: _Af3PFI()(z_af3, pm_af3, single_act=s_af3, seq_mask=sm_af3, _afm_fuzz=1))
         with pytest.raises(TypeError):
-            # Stock _Af3PF rejects _afm_fuzz cleanly after wrapper declines instead of swallowing it.
+            # Stock _Af3PFI rejects _afm_fuzz cleanly after wrapper declines instead of swallowing it.
             t_af3.apply(t_af3.init(jax.random.PRNGKey(0)), None)
         assert af3_dispatches == []
 

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 #pragma once
 
 #include <cstdint>
@@ -240,7 +240,7 @@ constexpr Tc2BlockWeightOffsets wl_compute_raw_block_offsets(uint32_t arch_id) n
 }
 
 // Per-block device pointer views passed via Tc2PackBlockArgs::raw_params_ptr.
-// Raw weights follow FoldJet's [out, in] layout (transposed from Haiku [in, out]).
+// Raw TriMul and TriAttn weights use [out, in], transposed from Haiku [in, out].
 // TriMul incoming halves are in ORIGINAL AF2 order; weight_pack_tu swaps them!
 struct RawTriMulViews {
   const void* wp;    // [256, 128] BF16

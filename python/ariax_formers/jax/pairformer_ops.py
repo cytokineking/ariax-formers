@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """AlphaFold 3 / Pairformer C-ABI v2.1 JAX XLA FFI bindings and pure-JAX fallback.
 
 Registers the 5 thin XLA FFI handlers exported by ``csrc/jax_ffi/pairformer_ffi.cpp``:
@@ -82,6 +82,8 @@ AFM_PF_OP_SINGLE_TRANS_FP32 = 1 << 25
 AFM_PF_OP_DIFF_WINDOWED_COND = 1 << 26
 AFM_PF_OP_BOLTZGEN_DOUBLE_GATE = 1 << 27
 AFM_PF_OP_BOLTZGEN_MINIFORMER = 1 << 28
+AFM_PF_OP_DIFF_SCOND_BROADCAST_B = 1 << 30
+AFM_PF_OP_DIFF_POST_LNORM = 1 << 33
 AFM_PF_OP_SINGLE_SEQ_FP32 = 1 << 38
 _UNSUPPORTED_JAX_FP32_FLAGS = AFM_PF_OP_SINGLE_TRANS_FP32 | AFM_PF_OP_SINGLE_SEQ_FP32
 
@@ -143,6 +145,28 @@ def afm_pf_set_vram_budget_bytes(cfg: Any, bytes_: int) -> None:
 def afm_pf_get_vram_budget_bytes(cfg: Any) -> int:
     """Read u64 backward-tape VRAM budget from ``AfmPfConfig.reserved[0..1]``."""
     return int(cfg.reserved[0]) | (int(cfg.reserved[1]) << 32)
+
+
+def afm_pf_set_c_s_cond(cfg: Any, c_s_cond: int) -> None:
+    """Store asymmetric Diffusion AdaLN conditioning width in ``AfmPfConfig.reserved[2]``."""
+    cfg.reserved[2] = int(c_s_cond) & 0xFFFFFFFF
+
+
+def afm_pf_get_c_s_cond(cfg: Any) -> int:
+    """Read asymmetric Diffusion AdaLN conditioning width from ``AfmPfConfig.reserved[2]``."""
+    val = int(cfg.reserved[2])
+    return val if val != 0 else int(cfg.C_s)
+
+
+def afm_pf_set_single_trans_factor(cfg: Any, factor: int) -> None:
+    """Store asymmetric single/diffusion transition factor in ``AfmPfConfig.reserved[3]``."""
+    cfg.reserved[3] = int(factor) & 0xFFFFFFFF
+
+
+def afm_pf_get_single_trans_factor(cfg: Any) -> int:
+    """Read asymmetric single/diffusion transition factor from ``AfmPfConfig.reserved[3]``."""
+    val = int(cfg.reserved[3])
+    return val if val != 0 else int(cfg.trans_factor)
 
 _PF_OPM_C = 32
 _PF_TRANS_CHUNK_TOKENS = 32768
@@ -518,6 +542,8 @@ def _build_c_pf_config(cfg: Mapping[str, Any]) -> CAfmPfConfig:
     c_cfg.norm_single = CAfmPfNormDesc(nk, has_scale, has_off, is_adaln, eps)
     c_cfg.norm_msa = CAfmPfNormDesc(nk, has_scale, has_off, 0, eps)
     afm_pf_set_vram_budget_bytes(c_cfg, int(norm_cfg["vram_budget_bytes"]))
+    afm_pf_set_c_s_cond(c_cfg, int(norm_cfg.get("c_s_cond", 0)))
+    afm_pf_set_single_trans_factor(c_cfg, int(norm_cfg.get("single_trans_factor", 0)))
     return c_cfg
 
 
@@ -618,6 +644,10 @@ def _compute_pairformer_sizes_analytical(cfg: Mapping[str, Any]) -> dict[str, in
     opm_out_bias = bool(op_flags & AFM_PF_OP_OPM_HAS_OUT_BIAS)
     has_q_bias = bool(op_flags & AFM_PF_OP_SINGLE_Q_BIAS)
     has_go_bias = bool(op_flags & AFM_PF_OP_SINGLE_GO_BIAS)
+    c_s_cond = (int(nc.get("c_s_cond", 0)) or C_s) if is_diff else C_s
+    st_tf = int(nc.get("single_trans_factor", 0)) or tf
+    is_double_gate = is_diff and bool(op_flags & AFM_PF_OP_BOLTZGEN_DOUBLE_GATE)
+    has_post_ln = is_diff and bool(op_flags & AFM_PF_OP_DIFF_POST_LNORM)
 
     has_tm = (not is_diff) and C_z > 0 and (not skip_tm)
     has_ta = (not is_diff) and C_z > 0 and (not skip_ta)
@@ -687,10 +717,22 @@ def _compute_pairformer_sizes_analytical(cfg: Mapping[str, Any]) -> dict[str, in
     if has_v1_pair_c128:
         cur = _alloc_field(cur, _align256(_wl_block_bytes(arch_id)))
 
-    def _layout_trans_cur(c_cur: int, C: int, adaln: bool) -> tuple[int, int]:
-        H = C * tf
+    def _layout_trans_cur(
+        c_cur: int,
+        C: int,
+        adaln: bool,
+        *,
+        factor: int = tf,
+        c_cond: int = 0,
+        double_gate: bool = False,
+        post_ln: bool = False,
+    ) -> tuple[int, int]:
+        H = C * factor
+        cc = c_cond if c_cond > 0 else C
+        eff_double_gate = is_swiglu and double_gate
+        eff_post_ln = adaln and post_ln
         c_cur = _align256(c_cur)
-        w_ab_b = (2 if is_swiglu else 1) * H * C * 2
+        w_ab_b = ((3 if eff_double_gate else 2) if is_swiglu else 1) * H * C * 2
         for nb in (
             0 if adaln else C * 4,
             0 if adaln else C * 4,
@@ -698,12 +740,14 @@ def _compute_pairformer_sizes_analytical(cfg: Mapping[str, Any]) -> dict[str, in
             C * H * 2,
             0 if is_swiglu else H * 4,
             0 if is_swiglu else C * 4,
+            cc * 4 if adaln else 0,
+            C * cc * 2 if adaln else 0,
             C * 4 if adaln else 0,
-            C * C * 2 if adaln else 0,
+            C * cc * 2 if adaln else 0,
+            C * cc * 2 if adaln else 0,
             C * 4 if adaln else 0,
-            C * C * 2 if adaln else 0,
-            C * C * 2 if adaln else 0,
-            C * 4 if adaln else 0,
+            C * 4 if eff_post_ln else 0,
+            C * 4 if eff_post_ln else 0,
         ):
             c_cur = _alloc_field(c_cur, nb)
         return c_cur, H
@@ -725,7 +769,7 @@ def _compute_pairformer_sizes_analytical(cfg: Mapping[str, Any]) -> dict[str, in
             for nb in (hc, hc, hc, hc >> 5, hc >> 5, hc >> 5):
                 cur = _alloc_field(cur, nb)
 
-    st_H = C_s * tf
+    st_H = C_s * st_tf
     if has_single:
         has_z_proj = C_z > 0 and (not precomp_bias)
         hd_s = H_s * D_s
@@ -741,15 +785,23 @@ def _compute_pairformer_sizes_analytical(cfg: Mapping[str, Any]) -> dict[str, in
             hd_s * 4 if has_go_bias else 0,
             C_s * hd_s * 2,
             C_s * 4 if has_go_bias else 0,
+            c_s_cond * 4 if has_adaln else 0,
+            C_s * c_s_cond * 2 if has_adaln else 0,
             C_s * 4 if has_adaln else 0,
-            C_s * C_s * 2 if has_adaln else 0,
-            C_s * 4 if has_adaln else 0,
-            C_s * C_s * 2 if has_adaln else 0,
-            C_s * C_s * 2 if has_adaln else 0,
+            C_s * c_s_cond * 2 if has_adaln else 0,
+            C_s * c_s_cond * 2 if has_adaln else 0,
             C_s * 4 if has_adaln else 0,
         ):
             cur = _alloc_field(cur, nb)
-        cur, st_H = _layout_trans_cur(cur, C_s, has_adaln)
+        cur, st_H = _layout_trans_cur(
+            cur,
+            C_s,
+            has_adaln,
+            factor=st_tf,
+            c_cond=c_s_cond,
+            double_gate=is_double_gate,
+            post_ln=has_post_ln,
+        )
         want_diff_ffw_mxfp8 = (
             is_diff
             and arch_id == 120
@@ -763,7 +815,12 @@ def _compute_pairformer_sizes_analytical(cfg: Mapping[str, Any]) -> dict[str, in
         )
         if want_diff_ffw_mxfp8:
             hc = st_H * C_s
-            for nb in (hc, hc, hc, hc >> 5, hc >> 5, hc >> 5):
+            q_fields = (
+                (hc, hc, hc, hc, hc >> 5, hc >> 5, hc >> 5, hc >> 5)
+                if is_double_gate
+                else (hc, hc, hc, hc >> 5, hc >> 5, hc >> 5)
+            )
+            for nb in q_fields:
                 cur = _alloc_field(cur, nb)
 
     if has_msa:
@@ -841,16 +898,16 @@ def _compute_pairformer_sizes_analytical(cfg: Mapping[str, Any]) -> dict[str, in
             ta_ws = max(ta_ws, 5 * z_b + 2 * b_pad + st_b + z_live_extra)
         max_sub_ws = max(max_sub_ws, ta_ws)
 
-    def _trans_ws(C: int, max_tokens: int, adaln: bool, extra_live: int) -> int:
+    def _trans_ws(C: int, factor: int, max_tokens: int, adaln: bool, extra_live: int) -> int:
         T = min(max_tokens, _PF_TRANS_CHUNK_TOKENS)
-        H = C * tf
+        H = C * factor
         xn_b = _align256(T * C * 2)
         ab_b = _align256(T * 2 * H * 2)
         h_b = _align256(T * H * 2)
         return xn_b * (4 if adaln else 2) + ab_b + h_b + extra_live
 
     if has_pair_trans:
-        max_sub_ws = max(max_sub_ws, _trans_ws(C_z, L2, False, z_live_extra))
+        max_sub_ws = max(max_sub_ws, _trans_ws(C_z, tf, L2, False, z_live_extra))
     diff_e4m3_bias = (
         is_diff
         and bool(op_flags & AFM_PF_OP_COMP_HBM_STORAGE)
@@ -866,23 +923,32 @@ def _compute_pairformer_sizes_analytical(cfg: Mapping[str, Any]) -> dict[str, in
             and (not bool(op_flags & AFM_PF_OP_SINGLE_TRANS_FP32))
             and (
                 single_trans_has_mxfp8
-                or (is_swiglu and C_s == 768 and ((C_s * tf) & 31) == 0)
+                or (
+                    is_swiglu
+                    and (
+                        ((C_s & 7) == 0 and ((C_s * st_tf) & 7) == 0)
+                        if (is_double_gate or c_s_cond != C_s or has_post_ln)
+                        else (C_s == 768 and ((C_s * st_tf) & 31) == 0)
+                    )
+                )
             )
         )
         if not diff_ffw_fast:
-            max_sub_ws = max(max_sub_ws, _trans_ws(C_s, B * L, has_adaln, 0))
+            max_sub_ws = max(max_sub_ws, _trans_ws(C_s, st_tf, B * L, has_adaln, 0))
         bias_b = _align256(H_s * L2 * 2)
         sn_b = _align256(B * L * C_s * 2)
+        shat_b = _align256(B * L * c_s_cond * 2)
         qkvg_b = _align256(B * L * 4 * C_s * 2)
         o_b = _align256(B * L * C_s * 2)
         eff_bias_b = bias_b
         if is_diff and diff_e4m3_bias:
             eff_bias_b = _align256(H_s * L2) + _align256(H_s * 4)
-        max_sub_ws = max(max_sub_ws, eff_bias_b + sn_b * (3 if has_adaln else 1) + qkvg_b + o_b)
+        attn_cond_b = (sn_b * 2 + shat_b) if has_adaln else sn_b
+        max_sub_ws = max(max_sub_ws, eff_bias_b + attn_cond_b + qkvg_b + o_b)
         if is_diff and has_adaln:
-            H_s_ff = C_s * tf
+            H_s_ff = C_s * st_tf
             if single_trans_has_mxfp8 and (not bool(op_flags & AFM_PF_OP_SINGLE_TRANS_FP32)):
-                T_ffw = min(B * L, 32768 if tf <= 4 else 1024)
+                T_ffw = min(B * L, 32768 if st_tf <= 4 else 1024)
                 ffw_ws = (
                     _align256(T_ffw * C_s)
                     + _align256(T_ffw * (C_s >> 5))
@@ -890,12 +956,19 @@ def _compute_pairformer_sizes_analytical(cfg: Mapping[str, Any]) -> dict[str, in
                     + _align256(T_ffw * (H_s_ff >> 5))
                 )
             else:
-                T_ffw = min(B * L, 32768 if tf <= 2 else 1024)
-                ffw_ws = _align256(T_ffw * 2 * H_s_ff * 2)
-            cond_ws = sn_b * 4 + ffw_ws
+                T_ffw = min(B * L, 32768 if st_tf <= 2 else 1024)
+                up_mult = 3 if is_double_gate else 2
+                ffw_ws = _align256(T_ffw * up_mult * H_s_ff * 2)
+            cond_ws = max(sn_b, shat_b) + sn_b * 3 + ffw_ws
             max_sub_ws = max(max_sub_ws, cond_ws)
+            # Account for 2-site broadcast/B=1 conditioning: 4*csn + max(6*sn, max(sn, shat) + ffw_ws).
+            cond_m_ws = L if bool(op_flags & AFM_PF_OP_DIFF_SCOND_BROADCAST_B) else (B * L)
+            csn_b = _align256(cond_m_ws * C_s * 2)
+            cshat_b = _align256(cond_m_ws * c_s_cond * 2)
+            two_site_ws = 4 * csn_b + max(6 * sn_b, max(sn_b, cshat_b) + ffw_ws)
+            max_sub_ws = max(max_sub_ws, two_site_ws)
     if has_msa and C_m > 0:
-        max_sub_ws = max(max_sub_ws, _trans_ws(C_m, N * L, False, 0))
+        max_sub_ws = max(max_sub_ws, _trans_ws(C_m, tf, N * L, False, 0))
         N16 = (N + 15) & ~15
         tile_i = min(L, _PF_OPM_TILE_I)
         tile_j = min(L, _PF_OPM_TILE_J)
@@ -948,7 +1021,7 @@ def _compute_pairformer_sizes_analytical(cfg: Mapping[str, Any]) -> dict[str, in
         ta_o_bytes = (L2 * H_tri * D_tri * 2) if has_ta else 0
 
         allow_t1_ta_olse = False
-        allow_t1_apb_olse = False
+        allow_t1_apb_olse = True
         allow_t1_apb_bias = True
         v1_skip_tcll = (
             has_v1_pair_c128
@@ -1270,11 +1343,11 @@ def _should_use_ffi(use_ffi: bool | None) -> bool:
 # Config normalization & slab packing
 # ---------------------------------------------------------------------------
 
-def _validate_vram_budget(val: Any) -> int:
-    b = int(val)
-    if b < 0 or b > 0xFFFFFFFFFFFFFFFF:
-        raise ValueError(f"vram_budget_bytes out of uint64 range: {b}")
-    return b
+def _validate_u32_override(name: str, val: Any) -> int:
+    iv = int(val)
+    if iv < 0 or iv > 0xFFFFFFFF:
+        raise ValueError(f"{name} out of uint32 range: {iv}")
+    return iv
 
 
 def _normalize_cfg(cfg: Mapping[str, Any]) -> dict[str, Any]:
@@ -1328,6 +1401,28 @@ def _normalize_cfg(cfg: Mapping[str, Any]) -> dict[str, Any]:
         arch_id = int(raw_arch)
         if arch_id == 0:
             arch_id = _resolve_default_arch_id()
+    raw_res = cfg.get("reserved")
+    res_vals = (
+        [int(raw_res[i]) for i in range(len(raw_res))]
+        if raw_res is not None and not isinstance(raw_res, (str, bytes)) and hasattr(raw_res, "__len__") and hasattr(raw_res, "__getitem__")
+        else []
+    )
+
+    def _res_at(idx: int) -> int:
+        return res_vals[idx] if idx < len(res_vals) else 0
+
+    raw_vram = cfg.get("vram_budget_bytes")
+    if raw_vram is None:
+        raw_vram = _res_at(0) | (_res_at(1) << 32)
+    raw_c_s_cond = cfg.get("c_s_cond", cfg.get("C_s_cond"))
+    if raw_c_s_cond is None:
+        raw_c_s_cond = _res_at(2)
+    raw_st_tf = cfg.get("single_trans_factor")
+    if raw_st_tf is None:
+        raw_st_tf = _res_at(3)
+    vram_budget = int(raw_vram)
+    if vram_budget < 0 or vram_budget > 0xFFFFFFFFFFFFFFFF:
+        raise ValueError(f"vram_budget_bytes out of uint64 range: {vram_budget}")
     return {
         "arch_id": arch_id,
         "model_kind": model_kind,
@@ -1347,12 +1442,14 @@ def _normalize_cfg(cfg: Mapping[str, Any]) -> dict[str, Any]:
         "H_m": int(cfg.get("H_m", cfg.get("H_msa", 0))) if c_m > 0 else 0,
         "D_m": int(cfg.get("D_m", cfg.get("D_msa", 0))) if c_m > 0 else 0,
         "trans_factor": tf,
+        "c_s_cond": _validate_u32_override("c_s_cond", raw_c_s_cond),
+        "single_trans_factor": _validate_u32_override("single_trans_factor", raw_st_tf),
         "ln_eps_f32": eps,
         "opm_eps": float(cfg.get("opm_eps", 1e-3)),
         "attn_mask_bias": float(cfg.get("attn_mask_bias", -1e9)),
         "norm_kind": norm_kind,
         "norm_has_offset": norm_has_offset,
-        "vram_budget_bytes": _validate_vram_budget(cfg.get("vram_budget_bytes", 0)),
+        "vram_budget_bytes": vram_budget,
     }
 
 
@@ -1695,6 +1792,8 @@ _SLAB_LAYOUT_FIELDS: tuple[str, ...] = (
     "H_m",
     "D_m",
     "trans_factor",
+    "c_s_cond",
+    "single_trans_factor",
     "norm_kind",
     "norm_has_offset",
 )
@@ -1708,6 +1807,17 @@ _SLAB_SIZING_FIELDS: tuple[str, ...] = (
 )
 
 
+def _effective_slab_field(cfg: Mapping[str, Any], field: str) -> Any:
+    if field == "c_s_cond":
+        c_s = int(cfg.get("C_s", 0))
+        is_diff = int(cfg.get("model_kind", AFM_PF_MODEL_AF3)) == AFM_PF_MODEL_DIFFUSION
+        return (int(cfg.get("c_s_cond", 0)) or c_s) if is_diff else c_s
+    if field == "single_trans_factor":
+        tf = int(cfg.get("trans_factor", 0))
+        return int(cfg.get("single_trans_factor", 0)) or tf
+    return cfg.get(field)
+
+
 def _unpack_slab_and_cfg(
     slab: PackedPairformerSlab | Any,
     cfg: Mapping[str, Any] | None,
@@ -1717,10 +1827,12 @@ def _unpack_slab_and_cfg(
         eff_cfg = _normalize_cfg(cfg if cfg is not None else slab.cfg)
         if cfg is not None:
             for field in _SLAB_LAYOUT_FIELDS:
-                if base_cfg.get(field) != eff_cfg.get(field):
+                packed_val = _effective_slab_field(base_cfg, field)
+                override_val = _effective_slab_field(eff_cfg, field)
+                if packed_val != override_val:
                     raise ValueError(
                         f"Incompatible cfg override for PackedPairformerSlab: {field!r} "
-                        f"mismatch (packed={base_cfg.get(field)!r}, override={eff_cfg.get(field)!r})"
+                        f"mismatch (packed={packed_val!r}, override={override_val!r})"
                     )
             if bool(slab.using_native_slab) and base_cfg.get("arch_id") != eff_cfg.get("arch_id"):
                 raise ValueError(

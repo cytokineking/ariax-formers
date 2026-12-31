@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Tests for the Apple Silicon Metal backend (``ariax_formers.metal``).
 
@@ -100,7 +100,7 @@ def test_zero_bindcraft_imports_in_metal_package() -> None:
 def test_spdx_license_headers_present() -> None:
     for path in sorted(METAL_DIR.glob("*.py")):
         head = "\n".join(path.read_text(encoding="utf-8").splitlines()[:5])
-        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1" in head, f"Missing SAL header in {path.name}"
+        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2" in head, f"Missing SAL header in {path.name}"
 
 
 def test_zero_eager_jax_or_metal_import_in_fresh_subprocess() -> None:
@@ -126,6 +126,7 @@ from ariax_formers.metal import (
     _metal_ipa,
     _accel_metal,
     _metal_post_op,
+    _metal_af3,
     get_metal_af2_backend,
 )
 b = get_metal_af2_backend()
@@ -135,9 +136,13 @@ sub = b.get_sublayer_ops()
 af3 = b.get_af3_ops()
 assert hw["backend"] == "metal"
 assert hw["supported_precisions"] == ["exact"]
-assert b.supports_af3_ops is False
+expected_af3 = _metal_af3.is_af3_metal_supported()
+assert b.supports_af3_ops is expected_af3
 assert set(sub) == {"triangle_multiplication", "triangle_attention", "transition", "outer_product_mean", "invariant_point_attention"}
-assert af3 == {}
+if expected_af3:
+    assert set(af3) == {"PairformerStack", "PairformerIteration", "MsaModule", "DiffusionTransformer", "dispatch"}
+else:
+    assert af3 == {}
 for forbidden in ("jax", "jaxlib", "metaljax", "ml_dtypes"):
     assert forbidden not in sys.modules, f"{forbidden} was eagerly imported!"
 print("LAZY_IMPORT_CLEAN")
@@ -379,11 +384,19 @@ def test_metal_backend_protocol_and_describe_hardware(monkeypatch: pytest.Monkey
     assert b1 is b2
     assert b1.name == "metal"
     assert b1.backend_name == "metal"
-    assert b1.supports_coarse_trunk is False
+    from ariax_formers.metal import backend as _metal_backend_mod
+
+    caps_v1, _, _, _ = _metal_backend_mod._probe_caps_pair(probe_device=False)
+    assert b1.supports_coarse_trunk is b1._supports_coarse_for_caps(caps_v1)
+    assert b1._supports_coarse_for_caps(0x03FF) is False
+    assert b1._supports_coarse_for_caps(0x4000) is True
+    assert b1._supports_coarse_for_caps(0x8000) is True
     assert b1.supports_fine_ops is True
     assert b1.supported_precisions == ("exact",)
     assert b1.is_native_enabled() is True
-    assert b1.is_aux_enabled() is False
+    assert b1.is_aux_enabled() is b1.is_aux_enabled(caps=caps_v1)
+    assert b1.is_aux_enabled(caps=0x03FF) is False
+    assert b1.is_aux_enabled(caps=0x40000000) is True
     assert b1.is_sm_enabled() is False
     assert b1.arch_id() == 0
     sup_ok, sup_reason = b1.is_device_supported()
@@ -400,9 +413,26 @@ def test_metal_backend_protocol_and_describe_hardware(monkeypatch: pytest.Monkey
     assert set(sub) == expected_sub
     assert all(callable(v) for v in sub.values())
 
-    assert b1.supports_af3_ops is False
+    from ariax_formers.metal import _metal_af3
+
+    expected_af3 = _metal_af3.is_af3_metal_supported()
+    assert b1.supports_af3_ops is expected_af3
     af3 = b1.get_af3_ops()
-    assert af3 == {}
+    if expected_af3:
+        assert set(af3) == {
+            "PairformerStack",
+            "PairformerIteration",
+            "MsaModule",
+            "DiffusionTransformer",
+            "dispatch",
+        }
+        assert all(callable(v) for v in af3.values())
+    else:
+        assert af3 == {}
+
+    with mock.patch("ariax_formers.metal._metal_af3.has_external_ffi_support", return_value=False):
+        assert b1.supports_af3_ops is False
+        assert b1.get_af3_ops() == {}
 
     # Real adapter call signature checks (Audit #4): zero TypeError on Haiku calls.
     class _DummyMod:

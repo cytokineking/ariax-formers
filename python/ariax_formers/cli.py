@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Command-line entrypoints for ``ariax-formers`` and ``ariax-accel``."""
 from __future__ import annotations
 
@@ -10,10 +10,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import site
 import sys
 import sysconfig
+import tempfile
 from typing import Mapping, Sequence
 
 import ariax_formers as afm
@@ -22,24 +24,29 @@ from ariax_formers.core.paths import hook_dir
 
 AUTOLOAD_PTH_NAME = "ariax_formers_autoload.pth"
 
-AUTOLOAD_PTH_CONTENT = (
-    "# ariax-formers zero-touch lazy autoloader (managed by `ariax-formers activate/deactivate`)\n"
-    "# Deactivate permanently: `ariax-formers deactivate` | Bypass once: AFM_DISABLE=1\n"
-    "# Zero eager jax/torch/accelerator init: registers sys.meta_path hook only.\n"
-    "import os; exec('try:\\n import os, importlib.util\\n if os.environ.get(\"AFM_DISABLE\", \"\").strip().lower() not in (\"1\", \"true\", \"yes\", \"on\"):\\n  _s = importlib.util.find_spec(\"ariax_formers._hook.sitecustomize\") if importlib.util.find_spec(\"ariax_formers\") is not None else None\\n  if _s is not None:\\n   __import__(\"ariax_formers._hook.sitecustomize\", fromlist=[\"install_lazy_hooks\"]).install_lazy_hooks(default_auto=True)\\nexcept Exception:\\n pass', {})\n"
+_AUTOLOAD_PTH_HEADER_LINES: tuple[str, ...] = (
+    "# ariax-formers zero-touch lazy autoloader (managed by `ariax-formers activate/deactivate`)",
+    "# Deactivate permanently: `ariax-formers deactivate` | Bypass once: AFM_DISABLE=1",
+    "# Zero eager jax/torch/accelerator init: registers sys.meta_path hook only.",
 )
 
-_EMBEDDED_PATH_RE = re.compile(r"os\.path\.join\((['\"])([^'\"]+)\1,\s*['\"]ariax_formers['\"]\)")
 
-
-def _build_autoload_pth_content(pkg_parent: Path | None = None) -> str:
-    if pkg_parent is None:
-        return AUTOLOAD_PTH_CONTENT
-    parent_str = str(pkg_parent.resolve())
+def _build_autoload_pth_inner(parent_str: str | None = None) -> str:
+    if parent_str is None:
+        return (
+            "try:\n"
+            " import os, importlib.util\n"
+            ' if os.environ.get("AFM_DISABLE", "").strip().lower() not in ("1", "true", "yes", "on"):\n'
+            '  _s = importlib.util.find_spec("ariax_formers._hook.sitecustomize") if importlib.util.find_spec("ariax_formers") is not None else None\n'
+            "  if _s is not None:\n"
+            '   __import__("ariax_formers._hook.sitecustomize", fromlist=["install_lazy_hooks"]).install_lazy_hooks(default_auto=True)\n'
+            "except Exception:\n"
+            " pass"
+        )
     # Note: keep the .pth entry on a single `import ...` line for CPython
     # site.addpackage, executing inside an isolated dict so PEP 420 / startup
     # issues are safely ignored without crashing Python startup.
-    inner = (
+    return (
         "try:\n"
         " import os, sys, importlib.util\n"
         ' if os.environ.get("AFM_DISABLE", "").strip().lower() not in ("1", "true", "yes", "on"):\n'
@@ -58,12 +65,20 @@ def _build_autoload_pth_content(pkg_parent: Path | None = None) -> str:
         "except Exception:\n"
         " pass"
     )
-    return (
-        "# ariax-formers zero-touch lazy autoloader (managed by `ariax-formers activate/deactivate`)\n"
-        "# Deactivate permanently: `ariax-formers deactivate` | Bypass once: AFM_DISABLE=1\n"
-        "# Zero eager jax/torch/accelerator init: registers sys.meta_path hook only.\n"
-        f"import os; exec({inner!r}, {{}})\n"
-    )
+
+
+AUTOLOAD_PTH_CONTENT = (
+    "\n".join(_AUTOLOAD_PTH_HEADER_LINES)
+    + f"\nimport os; exec({_build_autoload_pth_inner(None)!r}, {{}})\n"
+)
+
+
+def _build_autoload_pth_content(pkg_parent: Path | None = None) -> str:
+    if pkg_parent is None:
+        return AUTOLOAD_PTH_CONTENT
+    parent_str = str(pkg_parent.resolve())
+    inner = _build_autoload_pth_inner(parent_str)
+    return "\n".join(_AUTOLOAD_PTH_HEADER_LINES) + f"\nimport os; exec({inner!r}, {{}})\n"
 
 
 def _resolved_sys_path_set() -> set[Path]:
@@ -94,70 +109,113 @@ def _is_path_in_sys_path(path: Path) -> bool:
     return resolved in _resolved_sys_path_set()
 
 
+def _extract_embedded_parent(inner_src: str) -> str | None:
+    try:
+        inner_tree = ast.parse(inner_src, mode="exec")
+    except SyntaxError:
+        return None
+    for node in ast.walk(inner_tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "join"
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "path"
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "os"
+            and len(node.args) == 2
+            and not node.keywords
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "ariax_formers"
+        ):
+            return node.args[0].value
+    return None
+
+
+def _extract_managed_pth_exec(line: str, *, filename: str = "<pth>") -> tuple[bool, str | None, bool]:
+    """Validate a single managed ``import os; exec(<template>, {})`` line.
+
+    Returns ``(is_valid, embedded_parent, syntax_failed)``.
+    """
+    try:
+        tree = ast.parse(line, filename=filename, mode="exec")
+    except SyntaxError:
+        return False, None, True
+    if len(tree.body) != 2:
+        return False, None, False
+    first, second = tree.body
+    if not (
+        isinstance(first, ast.Import)
+        and len(first.names) == 1
+        and first.names[0].name == "os"
+        and first.names[0].asname is None
+    ):
+        return False, None, False
+    if not (
+        isinstance(second, ast.Expr)
+        and isinstance(second.value, ast.Call)
+        and isinstance(second.value.func, ast.Name)
+        and second.value.func.id == "exec"
+        and len(second.value.args) == 2
+        and not second.value.keywords
+        and isinstance(second.value.args[0], ast.Constant)
+        and isinstance(second.value.args[0].value, str)
+        and isinstance(second.value.args[1], ast.Dict)
+        and not second.value.args[1].keys
+        and not second.value.args[1].values
+    ):
+        return False, None, False
+    inner_src = second.value.args[0].value
+    try:
+        ast.parse(inner_src, filename=filename, mode="exec")
+    except SyntaxError:
+        return False, None, True
+    if inner_src == _build_autoload_pth_inner(None):
+        return True, None, False
+    cand_parent = _extract_embedded_parent(inner_src)
+    if cand_parent is not None and inner_src == _build_autoload_pth_inner(cand_parent):
+        return True, cand_parent, False
+    return False, None, False
+
+
+def _parse_managed_autoload_pth(text: str, *, filename: str = "<pth>") -> tuple[bool, str | None, str]:
+    """Validate the complete managed ``.pth`` template and return ``(valid, embedded_parent, reason)``."""
+    exec_lines: list[str] = []
+    unexpected_entry = False
+    for raw_line in text.splitlines():
+        if not raw_line.strip():
+            continue
+        if raw_line in _AUTOLOAD_PTH_HEADER_LINES:
+            continue
+        if raw_line.startswith(("import ", "import\t")):
+            exec_lines.append(raw_line)
+            continue
+        unexpected_entry = True
+    if not exec_lines:
+        return False, None, "hook_missing_or_commented"
+    if unexpected_entry or len(exec_lines) != 1:
+        return False, None, "hook_unexpected_entry"
+    ok, embedded_parent, syntax_failed = _extract_managed_pth_exec(exec_lines[0], filename=filename)
+    if not ok:
+        return False, None, "hook_syntax_error" if syntax_failed else "hook_missing_install_call"
+    return True, embedded_parent, "ok"
+
+
 def _inspect_pth_hook(pth_path: Path) -> tuple[bool, bool, str]:
     """Inspect a ``.pth`` file and return ``(hook_valid, pkg_discoverable, reason)``."""
     try:
         text = pth_path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return False, False, "hook_unreadable"
 
-    exec_lines = [
-        ln
-        for ln in text.splitlines()
-        if ln.strip() and not ln.lstrip().startswith("#") and ln.startswith(("import ", "import\t"))
-    ]
-    if not exec_lines:
-        return False, False, "hook_missing_or_commented"
-
-    hook_valid = False
-    syntax_failed = False
-    matched_line = ""
-    for line in exec_lines:
-        try:
-            tree = ast.parse(line, filename=str(pth_path), mode="exec")
-        except SyntaxError:
-            syntax_failed = True
-            continue
-        trees_to_scan: list[tuple[ast.AST, str]] = [(tree, line)]
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "exec"
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-            ):
-                inner_src = node.args[0].value
-                try:
-                    trees_to_scan.append((ast.parse(inner_src, filename=str(pth_path), mode="exec"), inner_src))
-                except SyntaxError:
-                    syntax_failed = True
-        for scan_tree, scan_src in trees_to_scan:
-            has_hook_mod = False
-            has_install_call = False
-            for node in ast.walk(scan_tree):
-                if isinstance(node, ast.Constant) and node.value == "ariax_formers._hook.sitecustomize":
-                    has_hook_mod = True
-                elif isinstance(node, ast.Call):
-                    fn = node.func
-                    if (isinstance(fn, ast.Attribute) and fn.attr == "install_lazy_hooks") or (
-                        isinstance(fn, ast.Name) and fn.id == "install_lazy_hooks"
-                    ):
-                        has_install_call = True
-            if has_hook_mod and has_install_call:
-                hook_valid = True
-                matched_line = scan_src
-                break
-        if hook_valid:
-            break
-
+    hook_valid, embedded_parent, reason = _parse_managed_autoload_pth(text, filename=str(pth_path))
     if not hook_valid:
-        return False, False, "hook_syntax_error" if syntax_failed else "hook_missing_install_call"
+        return False, False, reason
 
-    m = _EMBEDDED_PATH_RE.search(matched_line)
-    if m:
-        candidate = Path(m.group(2)) / "ariax_formers"
+    if embedded_parent is not None:
+        candidate = Path(embedded_parent) / "ariax_formers"
         if (candidate / "_hook" / "sitecustomize.py").is_file():
             return True, True, "ok"
         # Check if an installed copy is available on an active site directory even if the embedded checkout moved.
@@ -182,9 +240,16 @@ def _inspect_pth_hook(pth_path: Path) -> tuple[bool, bool, str]:
     return True, False, "package_not_discoverable"
 
 
-def _pth_package_discoverable(pth_path: Path) -> bool:
-    hook_valid, pkg_ok, _ = _inspect_pth_hook(pth_path)
-    return bool(hook_valid and pkg_ok)
+def _is_managed_autoload_pth(pth_path: Path) -> bool:
+    """Return True iff *pth_path* is a non-symlink regular file matching our exact managed template."""
+    if pth_path.is_symlink() or not pth_path.is_file():
+        return False
+    try:
+        text = pth_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    valid, _embedded_parent, _reason = _parse_managed_autoload_pth(text, filename=str(pth_path))
+    return bool(valid)
 
 
 def _resolve_site_packages(
@@ -409,7 +474,7 @@ def main_accel(argv: Sequence[str] | None = None) -> int:
         "  AFM_DISABLE=1     Bypass acceleration for a single run\n"
         "  AFM_NO_BANNER=1   Suppress the startup banner\n"
         "\n"
-        "License: LicenseRef-AriaxBio-SAL-1.1 (AI agent policy: AGENTS.md)"
+        "License: LicenseRef-AriaxBio-SAL-1.2 (AI agent policy: AGENTS.md)"
     )
     parser = argparse.ArgumentParser(
         prog="ariax-accel",
@@ -521,11 +586,40 @@ def _cmd_activate(ns: argparse.Namespace) -> int:
         print(f"ariax-formers {invoked} failed: {exc}", file=sys.stderr)
         return 1
     pth_path = target_dir / AUTOLOAD_PTH_NAME
+    existing_mode: int | None = None
+    if pth_path.exists() or pth_path.is_symlink():
+        if not _is_managed_autoload_pth(pth_path):
+            print(
+                f"ariax-formers {invoked} failed: refusing to overwrite unmanaged file {pth_path}.",
+                file=sys.stderr,
+            )
+            return 1
+        existing_mode = os.lstat(pth_path).st_mode & 0o777
     pkg_parent = Path(afm.__file__).resolve().parent.parent
     embed_parent = None if pkg_parent == target_dir.resolve() else pkg_parent
+    content = _build_autoload_pth_content(embed_parent)
+    tmp_path: Path | None = None
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
-        pth_path.write_text(_build_autoload_pth_content(embed_parent), encoding="utf-8")
+        fd, raw_tmp = tempfile.mkstemp(
+            dir=str(target_dir),
+            prefix=f".{AUTOLOAD_PTH_NAME}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(raw_tmp)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if existing_mode is not None:
+            target_mode = existing_mode
+        else:
+            cur_umask = os.umask(0o077)
+            os.umask(cur_umask)
+            target_mode = 0o666 & ~cur_umask
+        os.chmod(tmp_path, target_mode)
+        os.replace(tmp_path, pth_path)
+        tmp_path = None
     except PermissionError:
         print(
             f"ariax-formers {invoked} failed: site-packages is read-only ({target_dir}); "
@@ -533,10 +627,16 @@ def _cmd_activate(ns: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     if ns.user:
         deactivate_cmd = "ariax-formers deactivate --user"
     elif ns.site_packages:
-        deactivate_cmd = f"ariax-formers deactivate --site-packages {target_dir}"
+        deactivate_cmd = f"ariax-formers deactivate --site-packages {shlex.quote(str(target_dir))}"
     else:
         deactivate_cmd = "ariax-formers deactivate"
     if getattr(ns, "json", False):
@@ -578,7 +678,13 @@ def _cmd_deactivate(ns: argparse.Namespace) -> int:
     pth_path = target_dir / AUTOLOAD_PTH_NAME
     removed = False
     try:
-        if pth_path.exists():
+        if pth_path.exists() or pth_path.is_symlink():
+            if not _is_managed_autoload_pth(pth_path):
+                print(
+                    f"ariax-formers {invoked} failed: refusing to remove unmanaged file {pth_path}.",
+                    file=sys.stderr,
+                )
+                return 1
             pth_path.unlink()
             removed = True
     except PermissionError:
@@ -616,9 +722,17 @@ _cmd_disable = _cmd_deactivate
 def _cmd_doctor(ns: argparse.Namespace) -> int:
     probe = afm_backends.probe_accelerators()
     cuda_acc = next((a for a in probe["accelerators"] if a.get("kind") == "cuda"), None)
+    metal_acc = next((a for a in probe["accelerators"] if a.get("kind") == "metal"), None)
+    metal_caps = metal_acc.get("capabilities") if isinstance(metal_acc, dict) else None
+    torch_mps_ready = (
+        bool(metal_caps.get("mps_enabled"))
+        if isinstance(metal_caps, dict) and "mps_enabled" in metal_caps
+        else None
+    )
     tools = afm_backends.discover_tools(
         str(probe["active_backend"]),
         cuda_arch=cuda_acc.get("arch") if isinstance(cuda_acc, dict) else None,
+        torch_mps_ready=torch_mps_ready,
     )
     autoload = _autoloader_status(site_packages=ns.site_packages)
     report: dict[str, object] = {
@@ -845,7 +959,7 @@ def _cmd_status(ns: argparse.Namespace) -> int:
     status = dict(afm.get_status())
     autoload = _autoloader_status()
     status["autoloader"] = autoload
-    status["license"] = "LicenseRef-AriaxBio-SAL-1.1"
+    status["license"] = "LicenseRef-AriaxBio-SAL-1.2"
     status["agent_policy"] = "AGENTS.md"
     if ns.json:
         print(json.dumps(status, indent=2, sort_keys=True))
@@ -856,6 +970,7 @@ def _cmd_status(ns: argparse.Namespace) -> int:
         print(f"  precision            : {status['precision']}")
         print(f"  verbose              : {status['verbose']}")
         print(f"  native_trunk_enabled : {status['native_trunk_enabled']}")
+        print(f"  mps_enabled          : {status['mps_enabled']}")
         print(f"  fp8_opt_in           : {status['fp8_opt_in']}")
         print(f"  sm_tf32_opt_in       : {status['sm_tf32_opt_in']}")
         print(f"  cmdbuf_enabled       : {status['cmdbuf_enabled']}")
@@ -882,6 +997,8 @@ _KERNEL_CACHE_SUBDIRS: tuple[str, ...] = (
     "cuda_trunk_planner",
     "torch_ext",
     "metal_mps",
+    "jax_metal_ffi",
+    "metal_archives",
     "obj",
 )
 _OWNED_LIB_PREFIXES: tuple[str, ...] = (
@@ -896,44 +1013,126 @@ _METAL_MPS_OWNED_NAMES: frozenset[str] = frozenset(
         "afm_metal_kernels.metal",
         "afm_metal_kernels.air",
         "build_manifest.json",
-        ".build.lock",
+        "build_manifest.json.tmp",
     }
 )
+_METAL_ARCHIVE_RE = re.compile(r"[0-9a-f]{64}\.metalarchive(?:\.tmp\.[0-9]+\.[0-9]+)?")
+_JAX_METAL_FFI_DIR_RE = re.compile(r"(?:[0-9a-f]{16}|\.build-[0-9a-f]{16}-[^/]+)")
+_JAX_METAL_FFI_OWNED_FILES: frozenset[str] = frozenset(
+    {
+        "libariax_formers_core_metal.dylib",
+        "libariax_formers_jax_metal_ffi.dylib",
+    }
+)
+_METAL_MPS_BUILD_DIR_RE = re.compile(r"m[0-9]+_[0-9a-f]+")
 
 
 def _is_owned_kernel_cache_file(subdir_name: str, path: Path) -> bool:
+    """Check a path relative to its cache subdirectory against actual build outputs."""
+    parts = path.parts
+    if not parts:
+        return False
     name = path.name
+    # Never delete lockfiles (.so.lock, .build.lock, .o.lock, .<hex>.lock) that may back active flock() guards.
+    if name.endswith(".lock"):
+        return False
     if subdir_name == "obj":
-        return path.suffix == ".o" or name.endswith((".o.lock", ".o.tmp"))
+        return path.suffix == ".o" or name.endswith(".o.tmp")
+    if subdir_name == "metal_archives":
+        return len(parts) == 1 and _METAL_ARCHIVE_RE.fullmatch(parts[0]) is not None
+    if subdir_name == "jax_metal_ffi":
+        return (
+            len(parts) == 2
+            and _JAX_METAL_FFI_DIR_RE.fullmatch(parts[0]) is not None
+            and parts[1] in _JAX_METAL_FFI_OWNED_FILES
+        )
+    if subdir_name == "metal_mps":
+        # Lockfiles are preserved above; nested .metal files are scoped to m<abi>_<hex>/kernels/.
+        if len(parts) == 1:
+            return parts[0] in _METAL_MPS_OWNED_NAMES or parts[0].startswith(_OWNED_LIB_PREFIXES)
+        if _METAL_MPS_BUILD_DIR_RE.fullmatch(parts[0]) is None:
+            return False
+        if len(parts) == 2:
+            return parts[1] in _METAL_MPS_OWNED_NAMES or parts[1].startswith(_OWNED_LIB_PREFIXES)
+        return parts[1] == "kernels" and path.suffix == ".metal"
     if name.startswith(_OWNED_LIB_PREFIXES):
-        return True
-    if subdir_name == "metal_mps" and name in _METAL_MPS_OWNED_NAMES:
         return True
     return False
 
 
-def _kernel_cache_stats() -> dict[str, object]:
+def _kernel_cache_targets() -> tuple[Path, list[tuple[str, Path, Path | None]]]:
+    """Return ``(cache_root, [(subdir_name, dir_path, guard_parent), ...])``."""
     root = Path(afm_env.cache_root())
+    targets: list[tuple[str, Path, Path | None]] = []
+    seen_dirs: set[Path] = set()
+
+    def _add(label: str, path: Path, guard_parent: Path | None) -> None:
+        key = Path(os.path.abspath(str(path)))
+        if key in seen_dirs:
+            return
+        seen_dirs.add(key)
+        targets.append((label, path, guard_parent))
+
+    for name in _KERNEL_CACHE_SUBDIRS:
+        if name == "jax_metal_ffi":
+            override = os.environ.get("AFM_METAL_JAX_FFI_CACHE_DIR", "").strip()
+            if override:
+                _add(name, Path(override).expanduser(), None)
+            else:
+                _add(name, root / name, root)
+        elif name == "metal_archives":
+            override = os.environ.get("AFM_METAL_ARCHIVE_DIR", "").strip()
+            if override:
+                _add(name, Path(override).expanduser(), None)
+            else:
+                _add(name, root / name, root)
+        else:
+            _add(name, root / name, root)
+    return root, targets
+
+
+def _iter_owned_kernel_cache_files(subdir_name: str, entry: Path) -> list[Path]:
+    owned: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(entry, topdown=True, followlinks=False):
+        dir_p = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if not (dir_p / d).is_symlink()]
+        for fname in filenames:
+            fpath = dir_p / fname
+            if _is_owned_kernel_cache_file(subdir_name, fpath.relative_to(entry)):
+                owned.append(fpath)
+    return owned
+
+
+def _kernel_cache_dir_usable(entry: Path, guard_parent: Path | None) -> bool:
+    if guard_parent is not None and (guard_parent.is_symlink() or not guard_parent.is_dir()):
+        return False
+    return not entry.is_symlink() and entry.is_dir()
+
+
+def _kernel_cache_stats() -> dict[str, object]:
+    root, targets = _kernel_cache_targets()
     subdirs: dict[str, dict[str, int]] = {}
     total_files = 0
     total_bytes = 0
-    if root.is_dir():
-        for name in _KERNEL_CACHE_SUBDIRS:
-            entry = root / name
-            if not entry.is_dir():
-                continue
-            files = 0
-            nbytes = 0
-            for p in entry.rglob("*"):
-                if (p.is_symlink() or p.is_file()) and _is_owned_kernel_cache_file(name, p):
-                    try:
-                        nbytes += 0 if p.is_symlink() else int(p.lstat().st_size)
-                        files += 1
-                    except OSError:
-                        pass
+    for name, entry, guard_parent in targets:
+        if not _kernel_cache_dir_usable(entry, guard_parent):
+            continue
+        files = 0
+        nbytes = 0
+        for p in _iter_owned_kernel_cache_files(name, entry):
+            try:
+                nbytes += 0 if p.is_symlink() else int(p.lstat().st_size)
+                files += 1
+            except OSError:
+                pass
+        prev = subdirs.get(name)
+        if prev is None:
             subdirs[name] = {"files": files, "bytes": nbytes}
-            total_files += files
-            total_bytes += nbytes
+        else:
+            prev["files"] += files
+            prev["bytes"] += nbytes
+        total_files += files
+        total_bytes += nbytes
     return {
         "cache_root": str(root),
         "total_files": total_files,
@@ -943,30 +1142,33 @@ def _kernel_cache_stats() -> dict[str, object]:
 
 
 def _clear_kernel_cache() -> dict[str, int]:
-    root = Path(afm_env.cache_root())
+    _root, targets = _kernel_cache_targets()
     removed_files = 0
     freed_bytes = 0
-    if not root.is_dir():
-        return {"removed_files": 0, "freed_bytes": 0}
-    for name in _KERNEL_CACHE_SUBDIRS:
-        entry = root / name
-        if not entry.is_dir():
+    for name, entry, guard_parent in targets:
+        if not _kernel_cache_dir_usable(entry, guard_parent):
             continue
-        for p in list(entry.rglob("*")):
-            if not (p.is_symlink() or p.is_file()) or not _is_owned_kernel_cache_file(name, p):
-                continue
+        touched_dirs: set[Path] = set()
+        for p in _iter_owned_kernel_cache_files(name, entry):
             try:
                 is_link = p.is_symlink()
                 if not is_link:
                     freed_bytes += int(p.lstat().st_size)
                 p.unlink()
                 removed_files += 1
+                parent = p.parent
+                while parent != entry and entry in parent.parents:
+                    if parent.is_symlink():
+                        break
+                    touched_dirs.add(parent)
+                    parent = parent.parent
             except OSError:
                 pass
-        for sub in sorted((d for d in entry.rglob("*") if d.is_dir()), key=lambda d: len(d.parts), reverse=True):
+        for sub in sorted(touched_dirs, key=lambda d: len(d.parts), reverse=True):
             try:
-                if not any(sub.iterdir()):
-                    sub.rmdir()
+                if sub.is_symlink() or not sub.is_dir():
+                    continue
+                sub.rmdir()
             except OSError:
                 pass
     return {"removed_files": removed_files, "freed_bytes": freed_bytes}
@@ -1087,7 +1289,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "\n"
         f"Auto-acceleration persists site-packages/{AUTOLOAD_PTH_NAME} in the active\n"
         "environment. Aliases: `enable` -> `activate`, `disable` -> `deactivate`.\n"
-        "License: LicenseRef-AriaxBio-SAL-1.1 (AI agent policy: AGENTS.md)"
+        "License: LicenseRef-AriaxBio-SAL-1.2 (AI agent policy: AGENTS.md)"
     )
     # Preserve bare `ariax-formers` and `ariax-formers --json` status invocations.
     if not raw_argv:
@@ -1114,8 +1316,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         aliases=["enable"],
         help="Install persistent lazy ariax_formers_autoload.pth hook.",
     )
-    p_act.add_argument("--user", action="store_true", help="Install into user site-packages.")
-    p_act.add_argument("--site-packages", default=None, help="Explicit target site-packages directory.")
+    act_dest = p_act.add_mutually_exclusive_group()
+    act_dest.add_argument("--user", action="store_true", help="Install into user site-packages.")
+    act_dest.add_argument("--site-packages", default=None, help="Explicit target site-packages directory.")
     p_act.add_argument("--json", action="store_true", help="Emit JSON activation result.")
 
     p_deact = sub.add_parser(
@@ -1123,8 +1326,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         aliases=["disable"],
         help="Remove persistent ariax_formers_autoload.pth hook.",
     )
-    p_deact.add_argument("--user", action="store_true", help="Remove from user site-packages.")
-    p_deact.add_argument("--site-packages", default=None, help="Explicit target site-packages directory.")
+    deact_dest = p_deact.add_mutually_exclusive_group()
+    deact_dest.add_argument("--user", action="store_true", help="Remove from user site-packages.")
+    deact_dest.add_argument("--site-packages", default=None, help="Explicit target site-packages directory.")
     p_deact.add_argument("--json", action="store_true", help="Emit JSON deactivation result.")
 
     p_doc = sub.add_parser("doctor", help="Inspect accelerators, tools, and autoloader status.")

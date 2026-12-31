@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU regression tests for Wave 5 pre-GPU kernel fixes (W5-FIX-KERNELS).
 
 Covers all 9 P0/P1 kernel audit items without requiring a CUDA device or nvcc:
@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 
 import pytest
+from _cuda_mock_helpers import find_cxx
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 KERN_COMMON = REPO / "csrc" / "core" / "kernels" / "common"
@@ -212,7 +213,8 @@ def _compile_and_run(tmp_path: pathlib.Path, cpp_src: str, extra_flags: list[str
     bin_path = tmp_path / "test_bin"
     src_path.write_text(cpp_src, encoding="utf-8")
     cmd = [
-        "g++-16", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", "-O1",
+        find_cxx(), "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas",
+        "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-uninitialized", "-O1",
         f"-I{ABI_DIR}", f"-I{CORE_DIR}", f"-I{stub_dir}",
         *(extra_flags or []),
         str(src_path), "-o", str(bin_path),
@@ -229,8 +231,8 @@ def test_p0_01_trimul_bwd_transpose_direction_and_p1_09_wide_saved_tcll(tmp_path
     bwd_src = (KERN_COMMON / "pairformer_bwd_tu.cu").read_text(encoding="utf-8")
 
     # Extract exact lines for algebraic TriMul bwd, from-saved TriMul bwd, and wide fallback.
-    assert "launch_transpose_2d(u_buf, mb4, L2, p.C_mid, stream);" in bwd_src
-    assert "launch_transpose_2d(u_buf, mb4, p.C_mid, L2, stream);" not in bwd_src
+    assert "launch_transpose_2d(tmp_g, dst_cll, L2, p.C_mid, stream);" in bwd_src
+    assert "launch_transpose_2d(tmp_g, dst_cll, p.C_mid, L2, stream);" not in bwd_src
     assert "launch_transpose_2d(dT_llc_buf, dT_cll_buf, L2, p.C_mid, stream);" in bwd_src
     assert "launch_transpose_2d(dT_llc_buf, dT_cll_buf, p.C_mid, L2, stream);" not in bwd_src
     # Forward transpose at line 3081 must stay [C_mid, L2] -> [L2, C_mid].
@@ -498,6 +500,48 @@ def test_p0_01_seam25_grid_and_p1_03_preserve_invalid(tmp_path: pathlib.Path) ->
     assert ": ((preserve_invalid != 0u && add_res != 0u) ? z0 : 0u);" in hdr_src
     assert "else if (preserve_invalid != 0u && add_res != 0u) {" in hdr_src
 
+    # Strip inline PTX asm blocks (handling semicolons inside PTX string literals) and rewrite relative ABI include.
+    hdr_host_path = tmp_path / "pairformer_megafuse_sm120a_host.cuh"
+    hdr_host_txt = re.sub(
+        r'#include "\.\./\.\./abi/afm_pairformer_v2_api\.h"',
+        f'#include "{ABI_DIR}/afm_pairformer_v2_api.h"',
+        hdr_src,
+    )
+    # Strip balanced asm(...) statements.
+    out_chars: list[str] = []
+    pos = 0
+    for m_asm in re.finditer(r"\basm\s*(?:volatile\s*)?\(", hdr_host_txt):
+        if m_asm.start() < pos:
+            continue
+        out_chars.append(hdr_host_txt[pos : m_asm.start()])
+        d = 1
+        j = m_asm.end()
+        in_str = False
+        while j < len(hdr_host_txt) and d > 0:
+            c = hdr_host_txt[j]
+            if in_str:
+                if c == "\\":
+                    j += 1
+                elif c == '"':
+                    in_str = False
+            else:
+                if c == '"':
+                    in_str = True
+                elif c == "(":
+                    d += 1
+                elif c == ")":
+                    d -= 1
+            j += 1
+        while j < len(hdr_host_txt) and hdr_host_txt[j] in " \t\r\n":
+            j += 1
+        if j < len(hdr_host_txt) and hdr_host_txt[j] == ";":
+            j += 1
+        out_chars.append("((void)0);")
+        pos = j
+    out_chars.append(hdr_host_txt[pos:])
+    hdr_host_txt = _rewrite_cuda_launches("".join(out_chars))
+    hdr_host_path.write_text(hdr_host_txt, encoding="utf-8")
+
     cpp = f"""
 #include <cassert>
 #include <cstdint>
@@ -513,7 +557,7 @@ static void __record_launch(const char* name, dim3 grid, dim3 block = dim3(1), s
 }}
 
 #define __CUDACC__ 1
-{tu_rewritten.replace('#include "pairformer_megafuse_sm120a.cuh"', f'#include "{KERN_SM120}/pairformer_megafuse_sm120a.cuh"')}
+{tu_rewritten.replace('#include "pairformer_megafuse_sm120a.cuh"', f'#include "{hdr_host_path}"').replace('#include "../../engine/pairformer_engine.hpp"', f'#include "{CORE_DIR}/engine/pairformer_engine.hpp"')}
 
 int main() {{
   using namespace ariax_formers::pf::megafuse;
@@ -528,7 +572,8 @@ int main() {{
     p.z_proj_w = buf; p.z_out = buf; p.pair_bias_out = buf;
     assert(launch_seam25_swiglu_dual_emit(128, p, 0, nullptr) == AFM_PF_OK);
     assert(g_launches.size() == 1u);
-    const unsigned exp_x = static_cast<unsigned>((uint64_t(L) * L + 31ULL) / 32ULL);
+    // W8-B: C_z=128 Seam 2.5 uses BM=64 flattened 1D grid ((L*L + 63)/64, 1, 1).
+    const unsigned exp_x = static_cast<unsigned>((uint64_t(L) * L + 63ULL) / 64ULL);
     assert(g_launches[0].grid.x == exp_x);
     assert(g_launches[0].grid.y == 1u);
     assert(g_launches[0].grid.z == 1u);

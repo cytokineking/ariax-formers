@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Wave-3 Deterministic Blackwell sm_120a 1-Pass TriAttn Backward
 // (BQ=32, BK=64, R=2, 2 CTAs/SM, 256 thr/CTA, 0 floating-point atomics!).
@@ -398,11 +398,11 @@ __global__ void __launch_bounds__(256, 2)
 ta_bwd_det_1pass_bq32_r2_tma_sm120_kernel(
     int L, int row_off, int row_cnt, int q_row_off, int nqt, int nkt,
     int n_kt_split, int n_db_split,
-    const __grid_constant__ CUtensorMap qmap,
-    const __grid_constant__ CUtensorMap dmap,
-    const __grid_constant__ CUtensorMap kmap,
-    const __grid_constant__ CUtensorMap vmap,
-    const __grid_constant__ CUtensorMap bmap,
+    const __grid_constant__ CUtensorMap query_map,
+    const __grid_constant__ CUtensorMap grad_output_map,
+    const __grid_constant__ CUtensorMap key_map,
+    const __grid_constant__ CUtensorMap value_map,
+    const __grid_constant__ CUtensorMap bias_map,
     const __grid_constant__ CUtensorMap dq_part_bf16_map,
     const float* __restrict__ LSE,
     const float* __restrict__ DELTA,
@@ -483,8 +483,8 @@ ta_bwd_det_1pass_bq32_r2_tma_sm120_kernel(
           mbar_expect_tx(mb_kv, 16384u);
           for (int ww = 0; ww < 2; ++ww) {
             const int ns_abs = row_off + min(g * 2 + ww, row_cnt - 1);
-            tma_load_4d(&kmap, sK(ww), mb_kv, 0, kt * 64, ns_abs, h);
-            tma_load_4d(&vmap, sDS(ww), mb_kv, 0, kt * 64, ns_abs, h);
+            tma_load_4d(&key_map, sK(ww), mb_kv, 0, kt * 64, ns_abs, h);
+            tma_load_4d(&value_map, sDS(ww), mb_kv, 0, kt * 64, ns_abs, h);
           }
         }
         mbar_wait_parity(mb_kv, kv_ph);
@@ -506,8 +506,8 @@ ta_bwd_det_1pass_bq32_r2_tma_sm120_kernel(
             mbar_expect_tx(mb, 8192u);
             for (int ww = 0; ww < 2; ++ww) {
               const int ns_loc = min(g * 2 + ww, row_cnt - 1);
-              tma_load_4d(&qmap, sQ(d, ww), mb, 0, qt * 32, q_row_off + ns_loc, h);
-              tma_load_4d(&dmap, sDO(d, ww), mb, 0, qt * 32, ns_loc, h);
+              tma_load_4d(&query_map, sQ(d, ww), mb, 0, qt * 32, q_row_off + ns_loc, h);
+              tma_load_4d(&grad_output_map, sDO(d, ww), mb, 0, qt * 32, ns_loc, h);
             }
           }
         };
@@ -518,7 +518,7 @@ ta_bwd_det_1pass_bq32_r2_tma_sm120_kernel(
           const int ds = qt & 1, nds = ds ^ 1;
           if (tid == 0) {
             mbar_expect_tx(mb_b, 4096u);
-            tma_load_3d(&bmap, sB, mb_b, kt * 64, qt * 32, h);
+            tma_load_3d(&bias_map, sB, mb_b, kt * 64, qt * 32, h);
           }
           if (T < 32) {
             const int ns_loc = min(n0_loc, row_cnt - 1);
@@ -767,7 +767,8 @@ ta_bwd_det_1pass_bq32_r2_tma_sm120_kernel(
 #else
   (void)L; (void)row_off; (void)row_cnt; (void)q_row_off; (void)nqt; (void)nkt;
   (void)n_kt_split; (void)n_db_split;
-  (void)qmap; (void)dmap; (void)kmap; (void)vmap; (void)bmap; (void)dq_part_bf16_map;
+  (void)query_map; (void)grad_output_map; (void)key_map; (void)value_map;
+  (void)bias_map; (void)dq_part_bf16_map;
   (void)LSE; (void)DELTA; (void)DK; (void)DV;
   (void)DQ_PARTIAL_F32_PTR; (void)DB_PARTIAL_F32_PTR;
   if (g_info != nullptr && blockIdx.x == 0 && threadIdx.x == 0) {
@@ -974,13 +975,14 @@ inline int32_t ta_bwd_det_sm120_launch_tma(
   void* dq_part = ws + plan.dq_partial_off;
   float* db_part = reinterpret_cast<float*>(ws + plan.db_partial_off);
 
-  CUtensorMap qmap{}, dmap{}, kmap{}, vmap{}, bmap{}, dqmap{};
-  if (!enc_4d(&qmap, q_hld, static_cast<uint64_t>(q_rows), 32u) ||
-      !enc_4d(&dmap, do_hld, static_cast<uint64_t>(do_rows), 32u) ||
-      !enc_4d(&kmap, k_hld, Lu, 64u) ||
-      !enc_4d(&vmap, v_hld, Lu, 64u) ||
-      !enc_3d_b(&bmap, b_hll) ||
-      (!plan.dq_partial_fp32 && !enc_3d_dq(&dqmap, dq_part))) {
+  CUtensorMap query_map{}, grad_output_map{}, key_map{}, value_map{};
+  CUtensorMap bias_map{}, dq_part_bf16_map{};
+  if (!enc_4d(&query_map, q_hld, static_cast<uint64_t>(q_rows), 32u) ||
+      !enc_4d(&grad_output_map, do_hld, static_cast<uint64_t>(do_rows), 32u) ||
+      !enc_4d(&key_map, k_hld, Lu, 64u) ||
+      !enc_4d(&value_map, v_hld, Lu, 64u) ||
+      !enc_3d_b(&bias_map, b_hll) ||
+      (!plan.dq_partial_fp32 && !enc_3d_dq(&dq_part_bf16_map, dq_part))) {
     return AFM_PF_ERR_CUDA;
   }
 
@@ -990,7 +992,7 @@ inline int32_t ta_bwd_det_sm120_launch_tma(
         <<<grid, 256, static_cast<size_t>(kSmemBytes), stream>>>(
             plan.L, row_off, plan.row_cnt, q_row_off, plan.nqt, plan.nkt,
             plan.n_kt_split, plan.n_db_split,
-            qmap, dmap, kmap, vmap, bmap, dqmap,
+            query_map, grad_output_map, key_map, value_map, bias_map, dq_part_bf16_map,
             lse_hll, delta_hll, dk_hld, dv_hld,
             static_cast<float*>(dq_part), db_part, g_info);
   } else {
@@ -998,7 +1000,7 @@ inline int32_t ta_bwd_det_sm120_launch_tma(
         <<<grid, 256, static_cast<size_t>(kSmemBytes), stream>>>(
             plan.L, row_off, plan.row_cnt, q_row_off, plan.nqt, plan.nkt,
             plan.n_kt_split, plan.n_db_split,
-            qmap, dmap, kmap, vmap, bmap, dqmap,
+            query_map, grad_output_map, key_map, value_map, bias_map, dq_part_bf16_map,
             lse_hll, delta_hll, dk_hld, dv_hld,
             nullptr, db_part, g_info);
   }

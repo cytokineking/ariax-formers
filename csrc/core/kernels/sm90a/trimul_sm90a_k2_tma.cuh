@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND Apache-2.0
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Hopper sm_90a Clean-Sheet TMA-3D WGMMA TriMul Contraction Kernels (V4):
 //   1. K2 Forward:  outgoing A[c,i,k] @ B[c,j,k]^T, incoming A[c,k,i]^T @ B[c,k,j]
@@ -494,7 +494,7 @@ __device__ __forceinline__ uint32_t sa(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 __device__ __forceinline__ uint32_t swz128(uint32_t row, uint32_t col_bytes) {
-  return row * 128u + (((col_bytes >> 4) ^ (row & 7u)) << 4) + (col_bytes & 15u);
+  return ((row << 7) + col_bytes) ^ ((row & 7u) << 4);
 }
 __device__ __forceinline__ void bar_init(uint64_t* b, uint32_t count) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(sa(b)), "r"(count) : "memory");

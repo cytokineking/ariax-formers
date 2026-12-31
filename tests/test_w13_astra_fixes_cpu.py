@@ -1,4 +1,4 @@
-"""Targeted CPU regression tests for Wave 13 Astra audit P0/P1 surgical fixes."""
+"""Targeted CPU regression tests for Wave 13 P0/P1 surgical fixes."""
 from __future__ import annotations
 
 import inspect

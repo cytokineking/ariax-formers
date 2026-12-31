@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Zero-GPU meta-device upstream contract tests for the 6 Wave 16-E plugins.
 
 Verifies for every plugin (``rf3_rfd3``, ``rfd4_proteina``, ``mol1``, ``promera2``,
@@ -7,7 +7,7 @@ Verifies for every plugin (``rf3_rfd3``, ``rfd4_proteina``, ``mol1``, ``promera2
   1. ZERO eager ``torch`` / ``jax`` / ``numpy`` imports at module load time.
   2. Clean, 100% reversible & idempotent ``patch()`` / ``unpatch()``.
   3. Exact ``__ariax_formers_explicit_api__ = 1`` opt-out.
-  4. Exact ``AFM_DISABLE=1`` and ``AFM_BACKEND=metal|tpu`` fail-open compliance.
+  4. Metal eligibility and fail-open behavior for ``AFM_DISABLE=1`` and ``AFM_BACKEND=tpu``.
   5. ``training=True`` and live PyTorch hooks fail open with explicit non-empty reason.
   6. ZERO silent skips (every decline records a non-empty reason in dispatch stats).
   7. Meta-device dialect recognition (zero materialized weights, zero GPU).
@@ -32,12 +32,12 @@ from ariax_formers.core.contract import get_dispatch_stats, reset_dispatch_stats
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _PLUGIN_SPECS: tuple[tuple[str, str, str, str], ...] = (
-    ("rf3_rfd3", "python/ariax_formers/plugins/rf3_rfd3.py", "rf3.model.layers.diffusion_module", "DiffusionTransformer"),
-    ("rfd4_proteina", "python/ariax_formers/plugins/rfd4_proteina.py", "rfd4.model.dit", "RFD4DiT"),
-    ("mol1", "python/ariax_formers/plugins/mol1.py", "mol1.model.trunk", "Mol1Trunk"),
+    ("rf3_rfd3", "python/ariax_formers/plugins/rf3_rfd3.py", "rf3.model.layers.af3_diffusion_transformer", "DiffusionTransformer"),
+    ("rfd4_proteina", "python/ariax_formers/plugins/rfd4_proteina.py", "rfproteina.nn.local_latents_transformer", "LocalLatentsTransformer"),
+    ("mol1", "python/ariax_formers/plugins/mol1.py", "mol.model.modules.pairformer", "PairformerStack"),
     ("promera2", "python/ariax_formers/plugins/promera2.py", "promera2.model.transformers", "DiffusionTransformer"),
-    ("bioemu2", "python/ariax_formers/plugins/bioemu2.py", "bioemu2.model.pairmixer", "PairMixerStack"),
-    ("chai1_eager", "python/ariax_formers/plugins/chai1_eager.py", "chai_lab.models.trunk", "Trunk"),
+    ("bioemu2", "python/ariax_formers/plugins/bioemu2.py", "bioemu2.biomoa.modules.pairmixer", "PairMixerModule"),
+    ("chai1_eager", "python/ariax_formers/plugins/chai1_eager.py", "chai_lab.chai1", "ModuleWrapper"),
 )
 
 
@@ -273,12 +273,16 @@ def test_meta_dialect_patch_unpatch_optout_and_no_silent_skip(
     assert ur.active is False and ur.reason == "unpatched"
     assert fake_cls.forward is orig_ref
 
-    # 7. AFM_DISABLE=1 and AFM_BACKEND=metal/tpu fail open cleanly.
+    # 7. Metal allows the patch. The kill switch and TPU still block it.
     monkeypatch.setenv("AFM_DISABLE", "1")
     assert mod.PLUGIN.patch().reason == "disabled_by_env"
     monkeypatch.delenv("AFM_DISABLE")
-    for backend in ("metal", "tpu"):
-        monkeypatch.setenv("AFM_BACKEND", backend)
-        res_b = mod.PLUGIN.patch()
-        assert res_b.active is False and res_b.reason == f"cuda_only_plugin_on_{backend}"
+    monkeypatch.setenv("AFM_BACKEND", "metal")
+    assert mod.PLUGIN.patch(strict=True).active
+    assert fake_cls.forward is not orig_ref
+    mod.PLUGIN.unpatch()
+    assert fake_cls.forward is orig_ref
+    monkeypatch.setenv("AFM_BACKEND", "tpu")
+    res_b = mod.PLUGIN.patch()
+    assert res_b.active is False and res_b.reason == "cuda_only_plugin_on_tpu"
     del created

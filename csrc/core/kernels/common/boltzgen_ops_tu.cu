@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Standalone CUDA kernels for BoltzGen-specific ops (sm_80/86/89/90a/120a):
 //   - Fused SMEM-resident Tensor-Core MiniTriangularUpdate (C_z in {64, 128, 256})

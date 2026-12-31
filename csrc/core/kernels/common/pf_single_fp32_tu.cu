@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Translation unit for native fused IEEE FP32 single-sequence track
 // (AFM_PF_OP_SINGLE_SEQ_FP32 / AFM_PF_OP_SINGLE_TRANS_FP32) and the tiled

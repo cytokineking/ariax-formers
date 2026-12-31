@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Universal All-5-Arch (sm_80/86/89/90a/120a) Fused Epilogue/Prologue
 // Split-Plane (SoA) MXFP8 UE8M0 & E4M3 Activation Tape Codec.
 //
-// Promoted from W17-4 Stage-1 prototype (fp8_tape_fused_proto.cuh):
+// Split-plane MXFP8 UE8M0 / E4M3 activation tape codec contract:
 // - Immutable Default: fp8_tape_mode == 0 (BC2_CUDA_FP8=0) lossless BF16 is NEVER altered.
 // - Strict HybB+ Precision Laws:
 //     1) T1 block pair_in (Z0) ALWAYS stays 256 B/row BF16.

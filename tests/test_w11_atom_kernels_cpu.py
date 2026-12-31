@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave 11 Track B CPU verification suite for:
   - csrc/core/kernels/common/atom_window_attn.{cuh,cu}
   - csrc/core/kernels/common/boltzgen_ops.{cuh,cu}
@@ -164,7 +164,7 @@ def _adaln_f64(
 def test_w11_static_hygiene_and_smem_bounds():
     for path in (AW_HDR, AW_CU, BG_HDR, BG_CU):
         raw = path.read_text(encoding="utf-8")
-        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1" in raw, path.name
+        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2" in raw, path.name
         code = _strip_comments(raw)
         for forbidden in (
             r"\bcudaMalloc\s*\(",

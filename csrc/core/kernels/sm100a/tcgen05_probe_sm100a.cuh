@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Blackwell Datacenter sm_100a (B200 / GB200) capability probe, tcgen05 TMEM
 // allocator/descriptor helpers, and 2-CTA cluster multicast launch config.

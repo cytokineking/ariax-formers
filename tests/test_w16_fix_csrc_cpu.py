@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-"""Wave 16 Astra Audit Seat A (`csrc/`) regression tests."""
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+"""Wave 16 `csrc/` audit regression tests."""
 from __future__ import annotations
 
 import pathlib

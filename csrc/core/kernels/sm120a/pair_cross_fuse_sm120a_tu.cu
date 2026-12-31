@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 // Isolated device TU exporting Wave 5 (W5-FUSE) Blackwell sm_120a cross-sublayer
 // fused pair-stack kernels (SEAM 1: TM_out K3 -> TM_in K1; SEAM 2: TA_end F3 -> PT;
 // SEAM 3: PT_bwd -> TA_end B3). Zero cudaMalloc, CMDBUF=1 capture-safe, zero

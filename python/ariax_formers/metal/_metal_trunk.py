@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 
 """Native Metal C++ Evoformer trunk wrappers (M3-0 T0 + M3-5 production ABI).
 
@@ -561,6 +561,200 @@ def _pack_pair_stack_block(
     _put_bf16(bf16_slab, b_local, "pair_trans_b2", _get_block_param(flat, "pair_transition/transition2//bias", b))
 
 
+def _is_jax_tracer_obj(x: Any) -> bool:
+    if x is None:
+        return False
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is not None:
+        for mod in (getattr(jax_mod, "core", None), getattr(getattr(jax_mod, "extend", None), "core", None)):
+            tcls = getattr(mod, "Tracer", None) if mod is not None else None
+            if isinstance(tcls, type) and isinstance(x, tcls):
+                return True
+    cls = type(x)
+    mod_name = getattr(cls, "__module__", "") or ""
+    cls_name = getattr(cls, "__name__", "") or ""
+    return (mod_name == "jax" or mod_name.startswith("jax.")) and "Tracer" in cls_name
+
+
+def _is_ad_tracer_obj(x: Any) -> bool:
+    if x is None:
+        return False
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is not None:
+        interp = getattr(jax_mod, "interpreters", None)
+        ad_mod = getattr(interp, "ad", None) if interp is not None else None
+        if ad_mod is not None:
+            for cls_name in ("JVPTracer", "LinearizeTracer"):
+                tcls = getattr(ad_mod, cls_name, None)
+                if isinstance(tcls, type) and isinstance(x, tcls):
+                    return True
+    cls = type(x)
+    mod_name = getattr(cls, "__module__", "") or ""
+    cls_name = getattr(cls, "__name__", "") or ""
+    return (mod_name == "jax" or mod_name.startswith("jax.")) and (
+        "JVPTracer" in cls_name or "LinearizeTracer" in cls_name
+    )
+
+
+_FROZEN_SLAB_GUARD_JAX: Any = None
+_FROZEN_SLAB_GUARD_FN: Any = None
+
+
+def _is_symbolic_zero_tangent(t: Any, jax_mod: Any) -> bool:
+    """Return True if *t* is a JAX symbolic zero tangent."""
+    if t is None:
+        return True
+    cd = getattr(jax_mod, "custom_derivatives", None)
+    sz_cls = getattr(cd, "SymbolicZero", None) if cd is not None else None
+    if isinstance(sz_cls, type) and isinstance(t, sz_cls):
+        return True
+    interp = getattr(jax_mod, "interpreters", None)
+    ad_mod = getattr(interp, "ad", None) if interp is not None else None
+    z_cls = getattr(ad_mod, "Zero", None) if ad_mod is not None else None
+    if isinstance(z_cls, type) and isinstance(t, z_cls):
+        return True
+    cls = type(t)
+    mod_name = getattr(cls, "__module__", "") or ""
+    cls_name = getattr(cls, "__name__", "") or ""
+    return (mod_name == "jax" or mod_name.startswith("jax.")) and cls_name in ("SymbolicZero", "Zero")
+
+
+def _is_real_jax_value(x: Any, jax_mod: Any) -> bool:
+    """Return True when *x* is a real JAX Array or Tracer instance for *jax_mod*."""
+    if x is None:
+        return False
+    arr_cls = getattr(jax_mod, "Array", None)
+    if isinstance(arr_cls, type) and isinstance(x, arr_cls):
+        return True
+    for mod in (getattr(jax_mod, "core", None), getattr(getattr(jax_mod, "extend", None), "core", None)):
+        tcls = getattr(mod, "Tracer", None) if mod is not None else None
+        if isinstance(tcls, type) and isinstance(x, tcls):
+            return True
+    return False
+
+
+def _get_frozen_weight_slab_guard(jax_mod: Any) -> Any:
+    """Build or return a cached ``@jax.custom_jvp`` identity guard for frozen weight slabs."""
+    global _FROZEN_SLAB_GUARD_JAX, _FROZEN_SLAB_GUARD_FN
+    if jax_mod is _FROZEN_SLAB_GUARD_JAX and _FROZEN_SLAB_GUARD_FN is not None:
+        return _FROZEN_SLAB_GUARD_FN
+    custom_jvp = getattr(jax_mod, "custom_jvp", None)
+    if not callable(custom_jvp):
+        return None
+
+    @custom_jvp
+    def _frozen_weight_slab_guard(slab: Any) -> Any:
+        return slab
+
+    def _frozen_weight_slab_guard_jvp(primals: Any, tangents: Any) -> tuple[Any, Any]:
+        (slab,), (d_slab,) = primals, tangents
+        if not _is_symbolic_zero_tangent(d_slab, jax_mod):
+            raise ValueError(
+                "Metal AF2 native backward requires frozen weight slabs (no weight gradients)"
+            )
+        return slab, d_slab
+
+    try:
+        _frozen_weight_slab_guard.defjvp(_frozen_weight_slab_guard_jvp, symbolic_zeros=True)
+    except TypeError:
+        return None
+    _FROZEN_SLAB_GUARD_JAX = jax_mod
+    _FROZEN_SLAB_GUARD_FN = _frozen_weight_slab_guard
+    return _frozen_weight_slab_guard
+
+
+def _guard_frozen_weight_slab(slab: Any) -> Any:
+    """Pass *slab* through with zero runtime ops, raising if differentiated wrt it.
+
+    Uses a cached ``@jax.custom_jvp`` identity with ``symbolic_zeros=True`` so
+    staged ``jax.grad(jax.jit(f))(weights)`` raises ``ValueError`` while
+    ``jax.jit(jax.value_and_grad(loss, argnums=0))(x, weights)`` succeeds with
+    zero overhead. Gracefully no-ops when JAX is absent or *slab* is a mock/non-JAX value.
+    """
+    if slab is None:
+        return slab
+    jax_mod = jax if jax is not None else sys.modules.get("jax")
+    if jax_mod is None or not _is_real_jax_value(slab, jax_mod):
+        return slab
+    guard_fn = _get_frozen_weight_slab_guard(jax_mod)
+    if guard_fn is None:
+        return slab
+    return guard_fn(slab)
+
+
+def tree_has_tracer(tree: Any, *, ad_only: bool = False) -> bool:
+    """Return True if any leaf in *tree* is a JAX tracer (or AD tracer when *ad_only*)."""
+    pred = _is_ad_tracer_obj if ad_only else _is_jax_tracer_obj
+    if tree is None:
+        return False
+    if isinstance(tree, Mapping):
+        return any(tree_has_tracer(v, ad_only=ad_only) for v in tree.values())
+    if isinstance(tree, (list, tuple)):
+        return any(tree_has_tracer(v, ad_only=ad_only) for v in tree)
+    return pred(tree)
+
+
+def _dtype_is_bf16(arr: Any) -> bool:
+    dt = getattr(arr, "dtype", None)
+    if dt is None:
+        return False
+    name = getattr(dt, "name", None)
+    return str(name if name is not None else dt).strip().lower() == "bfloat16" or "bfloat16" in str(dt).lower()
+
+
+def validate_evo_trunk_shapes(
+    msa_act: Any,
+    pair_act: Any,
+    *,
+    pair_only: bool = False,
+    num_blocks: int = 48,
+    bf16_slab: Any = None,
+    f32_slab: Any = None,
+    max_s: int = 8,
+    max_blocks: int = 48,
+) -> tuple[bool, str]:
+    """Validate fixed AF2 Evoformer / ExtraMSA shapes, BF16 dtypes, and slab sizes."""
+    nb = int(num_blocks)
+    if nb < 1 or nb > int(max_blocks):
+        return False, f"num_blocks={nb}"
+    if pair_act is None or not hasattr(pair_act, "shape"):
+        return False, "missing_pair_act"
+    p_shape = tuple(int(d) for d in pair_act.shape)
+    if len(p_shape) != 3:
+        return False, f"pair_rank={len(p_shape)}"
+    l1, l2, c_z = p_shape
+    if l1 < 1 or l2 != l1:
+        return False, f"pair_spatial={p_shape[:2]}"
+    if c_z != C_Z:
+        return False, f"c_z={c_z}"
+    if not _dtype_is_bf16(pair_act):
+        return False, f"pair_dtype={getattr(pair_act, 'dtype', None)}"
+    if not pair_only:
+        if msa_act is None or not hasattr(msa_act, "shape"):
+            return False, "missing_msa_act"
+        m_shape = tuple(int(d) for d in msa_act.shape)
+        if len(m_shape) != 3:
+            return False, f"msa_rank={len(m_shape)}"
+        s_dim, ml_dim, c_m = m_shape
+        if s_dim < 1 or s_dim > int(max_s):
+            return False, f"n_msa={s_dim}"
+        if ml_dim != l1:
+            return False, f"msa_len_mismatch={ml_dim}!={l1}"
+        if c_m != C_M:
+            return False, f"c_m={c_m}"
+        if not _dtype_is_bf16(msa_act):
+            return False, f"msa_dtype={getattr(msa_act, 'dtype', None)}"
+    if bf16_slab is not None and hasattr(bf16_slab, "shape"):
+        exp_bf16 = nb * BF16_BLOCK_STRIDE
+        if len(bf16_slab.shape) != 1 or int(bf16_slab.shape[0]) != exp_bf16:
+            return False, f"bf16_slab_shape={tuple(bf16_slab.shape)}_expected=({exp_bf16},)"
+    if f32_slab is not None and hasattr(f32_slab, "shape"):
+        exp_f32 = nb * F32_BLOCK_STRIDE
+        if len(f32_slab.shape) != 1 or int(f32_slab.shape[0]) != exp_f32:
+            return False, f"f32_slab_shape={tuple(f32_slab.shape)}_expected=({exp_f32},)"
+    return True, "ok"
+
+
 def pack_evoformer_weights(
     params: Mapping[str, Any],
     *,
@@ -583,6 +777,10 @@ def pack_evoformer_weights(
       ``(bf16_weight_slab, f32_weight_slab)`` of shapes
       ``(num_blocks * BF16_BLOCK_STRIDE,)`` and ``(num_blocks * F32_BLOCK_STRIDE,)``.
     """
+    if tree_has_tracer(params, ad_only=False):
+        raise ValueError(
+            "Cannot pack traced Evoformer parameters into static host slabs; weights must be concrete/frozen."
+        )
     flat = _flatten_evoformer_params(params, prefix=prefix)
     if not flat:
         raise ValueError(f"No Evoformer parameters found under prefix {prefix!r}")
@@ -717,6 +915,10 @@ def pack_extra_msa_weights(
     submodules (``tm_out``, ``tm_in``, ``ta_start``, ``ta_end``, ``pair_trans``) are
     populated; dead MSA slots remain zero-initialized.
     """
+    if tree_has_tracer(params, ad_only=False):
+        raise ValueError(
+            "Cannot pack traced ExtraMSA parameters into static host slabs; weights must be concrete/frozen."
+        )
     flat = _flatten_evoformer_params(params, prefix=prefix)
     if not flat:
         raise ValueError(f"No ExtraMSA parameters found under prefix {prefix!r}")
@@ -818,12 +1020,29 @@ def _unbatched_masks_enabled() -> bool:
     return get_metal_env(ENV_UNBATCHED_MASKS, default="1").strip().lower() not in _FALSE_VALUES
 
 
+def _jax_config_value(name: str, default: Any) -> Any:
+    """Safely read a JAX config flag across JAX versions where ``jax.config`` may be absent."""
+    cfg = getattr(jax, "config", None)
+    if cfg is None:
+        try:
+            from jax import config as _jax_cfg  # noqa: PLC0415
+
+            cfg = _jax_cfg
+        except Exception:
+            return default
+    return getattr(cfg, name, default)
+
+
 def _is_threefry2x32_key(root_key: jax.Array) -> bool:
     """Return True iff ``root_key`` uses the ``threefry2x32`` PRNG implementation."""
     _ensure_jax()
-    if jax.dtypes.issubdtype(root_key.dtype, jax.dtypes.prng_key):
+    dtypes_mod = getattr(jax, "dtypes", None)
+    if dtypes_mod is None:
+        import jax.dtypes as dtypes_mod  # noqa: PLC0415
+
+    if dtypes_mod.issubdtype(root_key.dtype, dtypes_mod.prng_key):
         return str(jax.random.key_impl(root_key)) == "threefry2x32"
-    return str(getattr(jax.config, "jax_default_prng_impl", "threefry2x32")) == "threefry2x32"
+    return str(_jax_config_value("jax_default_prng_impl", "threefry2x32")) == "threefry2x32"
 
 
 def _native_rng_pack_enabled(root_key: jax.Array | None = None) -> bool:
@@ -831,7 +1050,7 @@ def _native_rng_pack_enabled(root_key: jax.Array | None = None) -> bool:
     if is_metal_disabled() or get_metal_env(ENV_NATIVE_RNG_PACK, default="1").strip().lower() in _FALSE_VALUES:
         return False
     _ensure_jax()
-    if not bool(getattr(jax.config, "jax_threefry_partitionable", True)):
+    if not bool(_jax_config_value("jax_threefry_partitionable", True)):
         return False
     if root_key is not None and not _is_threefry2x32_key(root_key):
         return False
@@ -1396,14 +1615,27 @@ def metal_evo_trunk_grad(
     dropout_rate_msa: float = 0.15,
     dropout_rate_pair: float = 0.25,
     eps: float = 1e-5,
+    weights_proven_frozen: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Differentiable native Metal Evoformer trunk (``caps & 0x8000``).
 
     Primal dispatches ``T0`` (0 B tape); reverse-mode AD dispatches
     ``metaljax_evo_trunk_grad_fwd`` + ``metaljax_evo_trunk_grad_bwd`` with
     explicit ``custom_vmap`` rules for single-call ``T=2, 4`` batching.
+    Non-AD ``DynamicJaxprTracer`` slabs are accepted by default (matching
+    explicit-API and ``jax.jit(value_and_grad(loss, argnums=0))`` callers);
+    AD tracers and staged ``jax.grad(jax.jit(f))(weights)`` are rejected via
+    ``ad_only=True`` plus ``_guard_frozen_weight_slab``.
     """
+    del weights_proven_frozen
     _ensure_jax()
+    slab_pair = (bf16_weight_slab, f32_weight_slab)
+    if tree_has_tracer(slab_pair, ad_only=True):
+        raise ValueError(
+            "metal_evo_trunk_grad supports frozen weights only; weight slabs contain AD tracers."
+        )
+    bf16_weight_slab = _guard_frozen_weight_slab(bf16_weight_slab)
+    f32_weight_slab = _guard_frozen_weight_slab(f32_weight_slab)
     tier = parse_trunk_tier() if requested_tier is None else int(requested_tier)
     if tier != _TIER_AUTO and tier not in _VALID_TIERS:
         raise ValueError(f"Invalid requested_tier={tier}; expected 0..4 or 255 ('auto')")

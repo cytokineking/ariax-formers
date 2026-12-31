@@ -1,12 +1,12 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Unified lazy multi-backend auto-router and protocol for ``ariax-formers``.
 
 Design invariants:
   1. Pure standard-library at module import time: ZERO ``import jax``, ZERO
      ``import torch``, ZERO ``import numpy``, and ZERO accelerator probes.
   2. Clean 4-environment-variable user configuration surface:
-       - ``AFM_BACKEND=auto|cuda|metal|tpu`` (default ``auto``)
+       - ``AFM_BACKEND=auto|cuda|metal|tpu|cpu`` (default ``auto``)
        - ``AFM_PRECISION=exact|fast|big`` (default ``exact``)
        - ``AFM_DISABLE=1`` (instant kill switch for all hooks/patches)
        - ``AFM_VERBOSE=1`` (one-line activation banner, once per ``(tool, backend)``)
@@ -32,7 +32,7 @@ from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
 from ariax_formers.core import env as afm_env
 
-VALID_BACKENDS: tuple[str, ...] = ("auto", "cuda", "metal", "tpu")
+VALID_BACKENDS: tuple[str, ...] = ("auto", "cuda", "metal", "tpu", "cpu")
 VALID_PRECISIONS: tuple[str, ...] = ("exact", "fast", "big")
 
 CUDA_ONLY_PLUGINS: frozenset[str] = frozenset(
@@ -57,9 +57,33 @@ CUDA_ONLY_PLUGINS: frozenset[str] = frozenset(
     }
 )
 
+# All 17 PyTorch plugins route through convert(), ipa_ops, sparse_edge_ops,
+# mpnn, or native MPS primitives (22/22 total plugin parity on Metal).
+MPS_CAPABLE_PLUGINS: frozenset[str] = frozenset(
+    {
+        "boltz2",
+        "boltzgen",
+        "protenix",
+        "openfold3",
+        "opendde",
+        "esmfold2",
+        "hf_esmfold",
+        "esmc",
+        "mpnn",
+        "ipa_models",
+        "sparse_models",
+        "bioemu2",
+        "mol1",
+        "promera2",
+        "rf3_rfd3",
+        "rfd4_proteina",
+        "chai1_eager",
+    }
+)
+
 DEFAULT_SUPPORTED_PRECISIONS: dict[str, tuple[str, ...]] = {
     "cuda": ("exact", "fast", "big"),
-    "metal": ("exact",),
+    "metal": ("exact", "fast"),
     "tpu": ("exact",),
 }
 
@@ -103,7 +127,7 @@ _TPU_BACKEND_CACHE: tuple[bool, Any] = (False, None)
 
 
 def validate_backend_name(name: str, *, strict: bool = False) -> str:
-    """Normalize and validate ``AFM_BACKEND`` value (``auto|cuda|metal|tpu``)."""
+    """Normalize and validate ``AFM_BACKEND`` value (``auto|cuda|metal|tpu|cpu``)."""
     norm = str(name or "").strip().lower()
     if not norm:
         return "auto"
@@ -163,12 +187,18 @@ def host_native_accel_detected(tool: str, backend: str) -> tuple[bool, str]:
     Honors ``AFM_FORCE_OVERRIDE=1`` by returning ``(False, "force_override")``.
     Inspects ``sys.modules`` lazily without importing downstream packages.
     """
-    del backend
     if force_override_enabled():
         return False, "force_override"
     norm_tool = str(tool or "").strip().lower()
     host_pkg = {"bindcraft2": "bindcraft", "bindcraft": "bindcraft"}.get(norm_tool, norm_tool)
     if host_pkg and afm_env.package_uses_explicit_api(host_pkg):
+        return True, "explicit_api"
+    norm_backend = str(backend or "").strip().lower()
+    if (
+        norm_tool == "colabdesign"
+        and norm_backend in ("metal", "tpu")
+        and afm_env.package_uses_explicit_api("functions")
+    ):
         return True, "explicit_api"
     return False, "none"
 
@@ -233,7 +263,7 @@ def format_startup_banner(
     try:
         from ariax_formers import __version__ as pkg_version
     except Exception:
-        pkg_version = "1.0.0"
+        pkg_version = "1.1.0"
     label = _display_backend_name(backend)
     det = str(details or "").strip()
     prec = configured_precision()
@@ -581,23 +611,30 @@ def is_plugin_eligible_for_backend(
     """Return ``(eligible, reason)`` for *plugin_name* under the active/requested backend."""
     if afm_env.is_disabled():
         return False, "disabled_by_env"
+    req = validate_backend_name(requested if requested is not None else configured_backend())
+    if req == "cpu":
+        return False, "cpu_backend_selected"
     norm_plugin = str(plugin_name or "").strip().lower()
     if norm_plugin not in CUDA_ONLY_PLUGINS:
         return True, "ok"
-    if resolved_backend is not None:
-        bname = str(resolved_backend).strip().lower()
-        if bname in ("metal", "tpu"):
-            return False, f"cuda_only_plugin_on_{bname}"
+
+    def _check_backend(bname: str) -> tuple[bool, str]:
+        if bname == "tpu":
+            return False, "cuda_only_plugin_on_tpu"
+        if bname == "metal":
+            if norm_plugin in MPS_CAPABLE_PLUGINS:
+                return True, "ok"
+            return False, "cuda_only_plugin_on_metal"
         return True, "ok"
-    req = validate_backend_name(requested if requested is not None else configured_backend())
+
+    if resolved_backend is not None:
+        return _check_backend(str(resolved_backend).strip().lower())
     if req in ("metal", "tpu"):
-        return False, f"cuda_only_plugin_on_{req}"
+        return _check_backend(req)
     if req == "auto":
         eff = select_af2_backend(requested="auto", cuda_fallback=None)
         if eff is not None:
-            bname = backend_name(eff)
-            if bname in ("metal", "tpu"):
-                return False, f"cuda_only_plugin_on_{bname}"
+            return _check_backend(backend_name(eff))
     return True, "ok"
 
 
@@ -696,7 +733,7 @@ def is_cuda_selected(*, requested: str | None = None, backend: Any | None = None
     if backend is not None:
         return backend_name(backend) == "cuda" and backend_is_available(backend)
     req = validate_backend_name(requested if requested is not None else configured_backend())
-    if req in ("metal", "tpu"):
+    if req in ("metal", "tpu", "cpu"):
         return False
     eff = select_af2_backend(requested=req, cuda_fallback=None)
     return eff is not None and backend_name(eff) == "cuda" and backend_is_available(eff)
@@ -716,19 +753,20 @@ def is_mps_torch_routing_enabled(
     requested: str | None = None,
     auto_build: bool = False,
 ) -> bool:
-    """Return True iff experimental native Metal routing for PyTorch MPS is active.
+    """Return True iff native Metal routing for PyTorch MPS is active.
 
-    Requires either ``AFM_MPS_EXPERIMENTAL=1`` (when ``AFM_BACKEND=auto``) or
-    explicit ``AFM_BACKEND=metal`` with a prebuilt native MPS dylib (unless
-    *auto_build* is explicitly requested). Always fails open when unavailable.
+    Enabled by default on Apple Silicon (``darwin`` / ``arm64``) under
+    ``AFM_BACKEND=auto`` or ``AFM_BACKEND=metal``. Opt out cleanly via
+    ``AFM_MPS=0``, legacy ``AFM_MPS_EXPERIMENTAL=0`` (under ``auto``),
+    ``AFM_BACKEND=cpu``, or ``AFM_DISABLE=1``. Always fails open when unavailable.
     """
-    if afm_env.is_disabled():
+    if afm_env.is_disabled() or afm_env.mps_explicitly_disabled():
         return False
     req = validate_backend_name(requested if requested is not None else configured_backend())
-    if req in ("cuda", "tpu"):
+    if req in ("cuda", "tpu", "cpu"):
         return False
     require_exp = req == "auto"
-    if require_exp and not afm_env.mps_experimental_enabled():
+    if require_exp and not afm_env.mps_enabled():
         return False
     try:
         from ariax_formers.metal import _mps_dispatch
@@ -1443,29 +1481,57 @@ def _probe_metal_entry(jax_devs: list[Any]) -> dict[str, Any]:
         if "metaljax" not in missing_extras:
             missing_extras.append("metaljax")
 
-    if not available and is_apple_silicon and _safe_find_spec("torch"):
+    jax_metal_available = available
+    capabilities["jax_metal_available"] = jax_metal_available
+    capabilities["jax_metal_reason"] = reason
+
+    if available and metal_ver and metal_ver not in details:
+        details = f"{details}, metaljax {metal_ver}"
+
+    if is_apple_silicon and _safe_find_spec("torch"):
         try:
             import torch  # type: ignore
 
             mps_mod = getattr(getattr(torch, "backends", None), "mps", None)
             if mps_mod is not None and bool(mps_mod.is_available()):
-                capabilities["torch_mps_available"] = True
-                exp_on = afm_env.mps_experimental_enabled()
-                capabilities["mps_experimental_enabled"] = exp_on
-                mps_note = (
-                    "PyTorch MPS available (AFM_MPS_EXPERIMENTAL=1 enabled)"
-                    if exp_on
-                    else "PyTorch MPS available (opt in with AFM_MPS_EXPERIMENTAL=1)"
+                req_b = configured_backend()
+                mps_on = (
+                    not afm_env.is_disabled()
+                    and not afm_env.mps_explicitly_disabled()
+                    and req_b not in ("cuda", "tpu", "cpu")
+                    and (req_b == "metal" or afm_env.mps_enabled())
                 )
-                if not details or details == "metaljax not installed":
-                    details = f"{mps_note}; metaljax not installed"
-                elif "PyTorch MPS" not in details:
-                    details = f"{details}; {mps_note}"
+                capabilities["torch_mps_available"] = True
+                capabilities["mps_enabled"] = mps_on
+                capabilities["mps_experimental_enabled"] = mps_on
+                if mps_on:
+                    mps_note = "PyTorch MPS ready (default on; opt out: AFM_MPS=0)"
+                elif afm_env.is_disabled():
+                    mps_note = "PyTorch MPS disabled (AFM_DISABLE=1)"
+                elif req_b in ("cuda", "tpu", "cpu"):
+                    mps_note = f"PyTorch MPS disabled (AFM_BACKEND={req_b})"
+                else:
+                    mps_note = "PyTorch MPS disabled (AFM_MPS=0)"
+                if jax_metal_available:
+                    if "PyTorch MPS" not in details:
+                        details = f"{details}; {mps_note}"
+                else:
+                    if not details or details in ("metaljax not installed", "metaljax_not_installed"):
+                        details = (
+                            f"{mps_note}; metaljax not installed"
+                            if _safe_find_spec("jax")
+                            else mps_note
+                        )
+                    elif "PyTorch MPS" not in details:
+                        details = f"{mps_note}; {details}"
+                    if mps_on:
+                        available = True
+                        eligible = True
+                        reason = "ok"
+                        if not _safe_find_spec("jax"):
+                            missing_extras = [x for x in missing_extras if x != "metaljax"]
         except Exception:
             pass
-
-    if available and metal_ver and metal_ver not in details:
-        details = f"{details}, metaljax {metal_ver}"
 
     return {
         "kind": "metal",
@@ -1590,29 +1656,32 @@ def probe_accelerators() -> dict[str, Any]:
                 "Install Python development headers (Python.h) to build the PyTorch bridge from source "
                 "(e.g. apt install python3-dev)"
             )
-    if is_apple_silicon and not metal_entry["available"]:
+    if is_apple_silicon:
         mcaps = metal_entry.get("capabilities") or {}
-        m_hint = str(metal_entry.get("install_hint") or "").strip()
-        if m_hint:
-            recommendations.append(m_hint)
-        allow_metal_pip = (
-            metal_entry.get("reason") != "missing_metaljax_fbc_kernels_abi"
-            and sys.version_info >= (3, 12)
-        )
-        if sys.version_info < (3, 12):
-            recommendations.append(
-                "JAX Metal requires Python 3.12+; for PyTorch MPS on Python 3.10/3.11, "
-                "export AFM_MPS_EXPERIMENTAL=1"
+        jax_metal_ok = bool(mcaps.get("jax_metal_available", metal_entry["available"]))
+        mps_ready = bool(mcaps.get("torch_mps_available") and mcaps.get("mps_enabled"))
+        need_jax_metal_rec = (not jax_metal_ok) and (jax_installed or not mps_ready)
+        if need_jax_metal_rec:
+            m_hint = str(metal_entry.get("install_hint") or "").strip()
+            if m_hint:
+                recommendations.append(m_hint)
+            jax_metal_reason = str(mcaps.get("jax_metal_reason") or metal_entry.get("reason") or "")
+            allow_metal_pip = (
+                jax_metal_reason != "missing_metaljax_fbc_kernels_abi"
+                and sys.version_info >= (3, 12)
             )
-        if mcaps.get("torch_mps_available"):
-            if not mcaps.get("mps_experimental_enabled"):
+            if sys.version_info < (3, 12):
                 recommendations.append(
-                    "export AFM_MPS_EXPERIMENTAL=1  # opt in to native PyTorch MPS Metal kernels"
+                    "JAX Metal requires Python 3.12+ "
+                    "(PyTorch MPS is active by default on Python 3.10+)"
                 )
-            if allow_metal_pip and (jax_installed or not torch_installed):
-                recommendations.append('pip install "ariax-formers[metal]"  # for JAX/AF2 on Apple Silicon')
-        elif allow_metal_pip:
-            recommendations.append('pip install "ariax-formers[metal]"')
+            if mcaps.get("torch_mps_available"):
+                if allow_metal_pip and (jax_installed or not torch_installed):
+                    recommendations.append(
+                        'pip install "ariax-formers[metal]"  # for JAX/AF2 on Apple Silicon'
+                    )
+            elif allow_metal_pip:
+                recommendations.append('pip install "ariax-formers[metal]"')
     elif not is_apple_silicon and not cuda_entry["available"] and not cuda_entry.get("eligible") and not tpu_entry["available"]:
         tpu_hint = str(tpu_entry.get("install_hint") or "").strip()
         if str(tpu_entry.get("reason") or "").startswith("unsupported_jax_version:") and tpu_hint:
@@ -1638,11 +1707,29 @@ def probe_accelerators() -> dict[str, Any]:
     }
 
 
-def discover_tools(active_backend: str, *, cuda_arch: str | None = None) -> list[dict[str, Any]]:
+def discover_tools(
+    active_backend: str,
+    *,
+    cuda_arch: str | None = None,
+    torch_mps_ready: bool | None = None,
+) -> list[dict[str, Any]]:
     """Inspect installed upstream tools without importing them eagerly."""
     metal_backend = _load_metal_backend() if active_backend == "metal" else None
     tpu_backend = _load_tpu_backend() if active_backend == "tpu" else None
     canon_arch = _canonical_cuda_arch_label(cuda_arch)
+    eff_mps_ready = (
+        bool(torch_mps_ready)
+        if torch_mps_ready is not None
+        else (
+            active_backend == "metal"
+            and sys.platform == "darwin"
+            and platform.machine().lower() in ("arm64", "aarch64")
+            and not afm_env.is_disabled()
+            and not afm_env.mps_explicitly_disabled()
+            and (configured_backend() == "metal" or afm_env.mps_enabled())
+            and _safe_find_spec("torch")
+        )
+    )
     rows: list[dict[str, Any]] = []
     for tool_name, probe_mods, eco_kind in CANONICAL_TOOLS:
         installed = any(_safe_find_spec(m) for m in probe_mods)
@@ -1680,6 +1767,10 @@ def discover_tools(active_backend: str, *, cuda_arch: str | None = None) -> list
                 status = "accelerated"
                 accelerated = True
                 mode = "Metal AF3 ops"
+            elif eco_kind in ("torch_pf", "torch_plm") and eff_mps_ready:
+                status = "accelerated"
+                accelerated = True
+                mode = "native Metal MPS"
             else:
                 status = "graceful fail-open"
                 accelerated = False
@@ -1728,6 +1819,7 @@ __all__ = [
     "CUDA_ONLY_PLUGINS",
     "DEFAULT_SUPPORTED_PRECISIONS",
     "DISABLED_BACKEND",
+    "MPS_CAPABLE_PLUGINS",
     "VALID_BACKENDS",
     "VALID_PRECISIONS",
     "backend_details",

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 AND MIT
 // Wave 4-2B Blackwell sm_120a (and sm_80/86/89) Fast K1/K3/B1/B7 TriMul TU.
 // Reuses W4-2 panres contraction (read-only include) with zero duplication.
 // Exports:
@@ -24,7 +24,9 @@
 // Isolate panres header into a TU-private namespace so linking panres_tu.cu and
 // k1k3b_fast_tu.cu together into one DSO never collides on external __global__ symbols.
 #define tc2_tm_panres tc2_tm_k1k3b_panres_priv
+#define TC2_PANRES_DEFINES_BW_TMA_GETTER 1
 #include "trimul_sm120a_panres.cuh"
+#undef TC2_PANRES_DEFINES_BW_TMA_GETTER
 #undef tc2_tm_panres
 #include "trimul_sm120a_k1k3b_fast.cuh"
 
@@ -2773,6 +2775,20 @@ TC2_EXPORT int tc2_w4_2b_bw_abi_test_fwd(const Tc2TriMulFwdArgs* args) {
 }
 TC2_EXPORT int tc2_w4_2b_bw_abi_test_bwd(const Tc2TriMulBwdArgs* args) {
   return static_cast<int>(tc2_sm120a_trimul_k1k3b_bwd(args));
+}
+
+// Single shared frozen BC2_CUDA_BW_TMA snapshot across all TUs linked into the DSO.
+// Hidden (local) in sealed libtc2_trunk_*.so by abi/tc2_trunk.ver.
+int tc2_sm120a_bw_tma_enabled() noexcept {
+#if !defined(TC2_ARCH_ID) || (TC2_ARCH_ID >= 120)
+  static const int en = []() -> int {
+    const char* v = std::getenv("BC2_CUDA_BW_TMA");
+    return (!v || !v[0]) ? 1 : ((v[0] != '0') ? 1 : 0);
+  }();
+  return en;
+#else
+  return 0;
+#endif
 }
 
 }  // extern "C"

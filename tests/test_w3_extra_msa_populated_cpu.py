@@ -22,6 +22,7 @@ import shutil
 import subprocess
 
 import pytest
+from _cuda_mock_helpers import find_cxx_compilers
 import torch
 import torch.nn.functional as F
 
@@ -37,17 +38,7 @@ K_INV_SQRT8 = 1.0 / math.sqrt(8.0)
 
 
 def _available_cxx_compilers() -> list[str]:
-    found: list[str] = []
-    for name in ("clang++", "g++-16"):
-        p = shutil.which(name)
-        if p:
-            found.append(p)
-    if not found:
-        fb = shutil.which("g++")
-        if fb:
-            found.append(fb)
-    assert found, "Need at least one C++17 host compiler"
-    return found
+    return find_cxx_compilers()
 
 
 def _write_cuda_stub(tmp_path: Path) -> Path:
@@ -574,13 +565,14 @@ def test_w3_extra_msa_static_and_capture_safety_audit():
     tu = (common / "extra_msa_populated_tu.cu").read_text(encoding="utf-8")
 
     for name, src in (("extra_msa_populated.cuh", hdr), ("extra_msa_populated_tu.cu", tu)):
-        assert "LicenseRef-AriaxBio-SAL-1.1" in src, name
+        assert "LicenseRef-AriaxBio-SAL-1.2" in src, name
         assert "foldjet" not in src.lower(), name
         # Strip comments before forbidding runtime symbols.
         code = re.sub(r"//.*", "", src)
         code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
-        for bad in ("cudaMalloc", "cudaFree", "cudaDeviceSynchronize", "cudaStreamSynchronize", "getenv", "pf_acquire_cublas"):
+        for bad in ("cudaMalloc", "cudaFree", "cudaDeviceSynchronize", "cudaStreamSynchronize", "pf_acquire_cublas"):
             assert bad not in code, f"Forbidden {bad} in {name}"
+        assert re.search(r"\bgetenv\s*\(", code) is None, f"Forbidden getenv( in {name}"
         assert code.count("{") == code.count("}"), f"Unbalanced braces in {name}"
         assert code.count("(") == code.count(")"), f"Unbalanced parens in {name}"
 
@@ -698,8 +690,8 @@ int main() {
   // Specifically saves >= 256 MiB z_n + >= 32 MiB vt/ot at L=1024, C_z=128.
   assert(v1_bytes - v2.total_bytes >= (288ULL << 20));
 
-  // Verify C_z > 256 and H_m > 16 rejected cleanly.
-  pw.C_z = 512u;
+  // Verify C_z > kPwaV2MaxCz (512) and H_m > 16 rejected cleanly.
+  pw.C_z = 513u;
   assert(pf_msa_pwa_fused_v2_scratch_bytes(pw, &v2) == AFM_PF_ERR_INVALID_ARG);
   pw.C_z = 128u; pw.H_m = 32u;
   assert(pf_msa_pwa_fused_v2_scratch_bytes(pw, &v2) == AFM_PF_ERR_INVALID_ARG);

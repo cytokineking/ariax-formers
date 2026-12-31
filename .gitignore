@@ -44,16 +44,24 @@ known_hosts
 
 # Benchmark & temporary run outputs (never commit live GPU logs/results)
 results/
+/logs/
+/drift_report.json
 .worktrees/
 .cache/
 *.log
 *.tmp
+*.bak
+*.orig
+*.air
+*.metallib
+*.out
 
 # OS / editors / agent scratch
 .DS_Store
 .vscode/
 .idea/
 .gemini/
-.claude/
+**/.claude/*
+!/.claude/settings.json
 .cursor/
 *.swp

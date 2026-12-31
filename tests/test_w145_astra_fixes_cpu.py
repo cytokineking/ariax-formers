@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Regression tests for Wave 14.5 + Wave 15.1 Astra audit cherry-picked fixes."""
 from __future__ import annotations
 
@@ -578,6 +578,20 @@ def test_build_wheel_abi_tag_digest_and_stable_abi3_exclusion(
     monkeypatch.setattr(torch_build, "_LOADED_EXT_MODULES", {})
     assert torch_build.load_torch_ext(arch_tag="sm120a", allow_build=False) is None
     assert hasattr(torch_build, "load_torch_stable_abi3")
+
+    # Mixed manifest: explicit stable_abi3_only=True must resolve stable_abi3 even when an exact ext exists.
+    core3, ext3 = torch_build._find_packaged_wheel_binaries(
+        "sm120a",
+        short_ver="2_16_0",
+        torch_abi_tag=full_abi,
+        python_abi="cp312",
+        cuda_major="12",
+        torch_version="2.16.0",
+        lib_dir=lib_dir,
+        include_stable_abi3=True,
+        stable_abi3_only=True,
+    )
+    assert core3 == lib_dir / core_name and ext3 == lib_dir / stable_name
 
 
 # ---------------------------------------------------------------------------

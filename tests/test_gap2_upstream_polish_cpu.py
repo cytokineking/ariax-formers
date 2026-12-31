@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Regression tests for Gap-2 real-upstream & production polish fixes (CPU).
 
 Covers:
@@ -29,6 +29,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from _cuda_mock_helpers import find_cxx_compilers
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -41,17 +42,7 @@ from ariax_formers.torch.weight_cache import TorchWeightSlabCache
 
 
 def _available_cxx_compilers() -> list[str]:
-    found: list[str] = []
-    for name in ("clang++", "g++-16"):
-        p = shutil.which(name)
-        if p:
-            found.append(p)
-    if not found:
-        fb = shutil.which("g++")
-        if fb:
-            found.append(fb)
-    assert found, "Need at least one C++ host compiler"
-    return found
+    return find_cxx_compilers()
 
 
 def _load_real_protenix_pairformer(monkeypatch: pytest.MonkeyPatch):
@@ -667,7 +658,7 @@ def test_extra_msa_pwa_direct_weighted_sum_spill_fix_and_5arch_cxx20(tmp_path: P
     # Isolate pwa_direct_weighted_sum_gate_kernel body (comment-safe brace scan).
     start = tu_src.find("pwa_direct_weighted_sum_gate_kernel(")
     assert start != -1, "Could not locate pwa_direct_weighted_sum_gate_kernel"
-    open_brace = tu_src.find("{", tu_src.find("uint32_t D_m)", start))
+    open_brace = tu_src.find("{", tu_src.find("uint32_t w_stride)", start))
     assert open_brace != -1
     depth = 0
     end_brace = -1

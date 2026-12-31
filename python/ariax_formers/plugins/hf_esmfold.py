@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Zero-patch PyTorch plugin for HuggingFace **ESMFold** (``EsmForProteinFolding``).
 
 Targets ``transformers.models.esm.modeling_esmfold`` (``EsmFoldingTrunk`` +
@@ -432,6 +432,28 @@ def run_esmfold_pair_stack(
     if eff_spec is None:
         raise ValueError(f"Block {type(blk).__name__} does not match HF ESMFold v1 pair stack")
     orig_dtype = z.dtype
+    if z.device.type == "mps":
+        from ariax_formers.metal import _mps_dispatch
+
+        mps_res = _mps_dispatch.dispatch_plugin_pair_stack(
+            "pair_only",
+            blk,
+            {"z": z, "pair_mask": pair_mask},
+            weights=_extract_hf_block_tensors(blk),
+            n_blocks=1,
+            op_flags=eff_spec.op_flags,
+            h_tri=eff_spec.h_tri,
+            d_tri=eff_spec.d_tri,
+            eps=eff_spec.eps_norm,
+            norm_has_offset=eff_spec.norm_has_offset,
+            attn_mask_bias=-1e9,
+        )
+        if mps_res is None:
+            record_decline("hf_esmfold", "pair_only_fwd", "mps_unsupported")
+            raise RuntimeError("HF ESMFold MPS native dispatch unsupported")
+        _stat_inc("pair_stack_calls")
+        record_dispatch("hf_esmfold", "pair_only_fwd", "mps")
+        return mps_res if mps_res.dtype == orig_dtype else mps_res.to(dtype=orig_dtype)
     if z.device.type == "cuda":
         arch_raw = detect_cuda_arch_id(z.device)
         if arch_raw is None:
@@ -2178,6 +2200,19 @@ class _Esm2EncoderOutput:
         raise IndexError(idx)
 
 
+def _mps_routing_active() -> bool:
+    from ariax_formers.core import backends as afm_backends
+    from ariax_formers.core import env as afm_env
+
+    if afm_env.is_disabled() or afm_env.mps_explicitly_disabled():
+        return False
+    afm_backend = afm_backends.configured_backend()
+    if afm_backend in ("cuda", "tpu", "cpu"):
+        return False
+    mps_opt_in = afm_backend == "metal" or afm_env.mps_enabled()
+    return bool(afm_backends.is_mps_torch_routing_enabled(auto_build=mps_opt_in))
+
+
 def accelerate_hf_esm2(
     model: Any,
     *,
@@ -2372,6 +2407,104 @@ def accelerate_hf_esm2(
             is_hs_tensor = isinstance(hidden_states, torch.Tensor)
             save_bwd = bool(is_hs_tensor and grad_on and hidden_states.requires_grad)
             norm_head_mask = None if (head_mask is None or _is_empty_head_mask(head_mask)) else head_mask
+
+            if is_hs_tensor and hidden_states.device.type == "mps":
+                is_decoder_m = bool(getattr(getattr(enc, "config", None), "is_decoder", False))
+                mps_fb_reason = ""
+                if not _mps_routing_active():
+                    mps_fb_reason = "mps_unsupported"
+                elif is_verify_declined("hf_esm2", "esm2_forward", enc):
+                    mps_fb_reason = "verify_mismatch_cached"
+                elif int(fp8_weight_mode) != 0:
+                    mps_fb_reason = "mps_unsupported"
+                elif hidden_states.ndim != 3:
+                    mps_fb_reason = "bad_hidden_states"
+                elif hidden_states.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                    mps_fb_reason = f"unsupported_dtype_{hidden_states.dtype}"
+                elif spec.head_dim not in (64, 128):
+                    mps_fb_reason = "mps_unsupported"
+                elif getattr(enc, "training", False):
+                    mps_fb_reason = "training_mode"
+                elif norm_head_mask is not None:
+                    mps_fb_reason = "non_empty_head_mask"
+                elif encoder_hidden_states is not None or encoder_attention_mask is not None:
+                    mps_fb_reason = "cross_attention"
+                elif past_key_values is not None:
+                    mps_fb_reason = "past_key_values"
+                elif bool(use_cache) and is_decoder_m:
+                    mps_fb_reason = "decoder_use_cache"
+                elif output_attentions:
+                    mps_fb_reason = "output_attentions"
+                elif output_hidden_states:
+                    mps_fb_reason = "mps_unsupported"
+                elif save_bwd or torch.is_grad_enabled() or (grad_on and any(p.requires_grad for p in enc.parameters())):
+                    mps_fb_reason = "mps_unsupported"
+                if mps_fb_reason:
+                    _record_esm2_fallback(mps_fb_reason)
+                    record_decline("hf_esm2", "esm2_forward", mps_fb_reason)
+                    return _fallback_orig()
+                bsz_m, seq_len_m, _ = hidden_states.shape
+                mask_ok_m, seq_id_m = _hf_esm2_mask_to_seq_id(
+                    attention_mask, int(bsz_m), int(seq_len_m), hidden_states.device, mask_cache=mask_cache
+                )
+                if not mask_ok_m:
+                    _record_esm2_fallback("unsupported_attention_mask")
+                    record_decline("hf_esm2", "esm2_forward", "unsupported_attention_mask")
+                    return _fallback_orig()
+                mps_res: Any = None
+                try:
+                    from ariax_formers.core import backends as afm_backends
+                    from ariax_formers.core import env as afm_env
+                    from ariax_formers.metal import _mps_dispatch
+
+                    mps_opt_in = not afm_env.mps_explicitly_disabled() and (
+                        afm_backends.configured_backend() == "metal"
+                        or afm_env.mps_enabled()
+                    )
+                    ext_m = _mps_dispatch._get_ext(require=False, auto_build=mps_opt_in)
+                    if ext_m is not None and hasattr(ext_m, "esmc_stack_fwd"):
+                        layers_m = extract_hf_esm2_weights(enc)
+                        if layers_m:
+                            mps_res = _mps_dispatch.esmc_stack_fwd(
+                                hidden_states.contiguous(),
+                                layers_m,
+                                n_heads=int(spec.n_heads),
+                                head_dim=int(spec.head_dim),
+                                seq_id_i32=seq_id_m,
+                                norm_kind=_mps_dispatch.NORM_NONE,
+                                rope_interleaved=False,
+                                causal=False,
+                                ffn_gelu=True,
+                                rope_base=float(spec.rope_base),
+                                eps=float(spec.ln_eps),
+                                owner=enc,
+                            )
+                except Exception:
+                    mps_res = None
+                if mps_res is None:
+                    _record_esm2_fallback("mps_unsupported")
+                    record_decline("hf_esm2", "esm2_forward", "mps_unsupported")
+                    return _fallback_orig()
+                x_out_m, _ = mps_res
+                out_dtype_m = hidden_states.dtype
+                after_ln_m = getattr(enc, "emb_layer_norm_after", None)
+                if spec.has_emb_layer_norm_after and after_ln_m is not None:
+                    w_ln_m = getattr(after_ln_m, "weight", None)
+                    x_for_ln_m = (
+                        x_out_m
+                        if (not isinstance(w_ln_m, torch.Tensor) or x_out_m.dtype == w_ln_m.dtype)
+                        else x_out_m.to(dtype=w_ln_m.dtype)
+                    )
+                    last_h_raw_m = after_ln_m(x_for_ln_m)
+                    last_h_m = last_h_raw_m if last_h_raw_m.dtype == out_dtype_m else last_h_raw_m.to(dtype=out_dtype_m)
+                else:
+                    last_h_m = x_out_m if x_out_m.dtype == out_dtype_m else x_out_m.to(dtype=out_dtype_m)
+                cand_out_m = _wrap_esm2_encoder_output(last_h_m, None, bool(return_dict))
+                out_m = maybe_verify_output("hf_esm2", "esm2_forward", enc, _fallback_orig, cand_out_m)
+                if not is_verify_declined("hf_esm2", "esm2_forward", enc):
+                    _stat_inc("esm2_native_calls")
+                    record_dispatch("hf_esm2", "esm2_forward", "mps")
+                return out_m
 
             with _ESM2_CACHE_LOCK:
                 fast_plan: _Esm2FastPlan | None = _ESM2_FAST_PLANS.get(enc)

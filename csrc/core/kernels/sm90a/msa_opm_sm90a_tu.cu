@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Translation unit for Hopper (sm_90a) TMA + WGMMA OuterProductMean.
 // Zero TC2_EXPORTs. Zero raw allocations. Zero cuBLAS calls.

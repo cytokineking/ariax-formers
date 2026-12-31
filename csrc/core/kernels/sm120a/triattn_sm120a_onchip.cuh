@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 AND MIT
 // Wave 4-1B Blackwell sm_120a 42 KiB On-Chip TriangleAttention kernels.
 //
 // Key architectural leaps over W3A-2 (triattn_sm120a_opt.cuh):
@@ -363,6 +363,164 @@ TC2_OC_CORE_DEVI uint32_t gate_pair(uint32_t o, uint32_t g) {
   return pack_bf16(bf16lo(o) * sigmoid(bf16lo(g)), bf16hi(o) * sigmoid(bf16hi(g)));
 }
 
+TC2_OC_CORE_DEVI void eval_gate_bwd_pair(
+    float dact_lo, float dact_hi, float out_lo, float out_hi, uint32_t gate_bf16x2,
+    uint32_t& out_do_bf16x2, uint32_t& out_dg_bf16x2, float& delta_sum) {
+  const float sig_lo = sigmoid(bf16lo(gate_bf16x2));
+  const float sig_hi = sigmoid(bf16hi(gate_bf16x2));
+  const uint32_t do_pk = pack_bf16(dact_lo * sig_lo, dact_hi * sig_hi);
+  const float dsig_lo = sig_lo * (1.0f - sig_lo);
+  const float dsig_hi = sig_hi * (1.0f - sig_hi);
+  out_do_bf16x2 = do_pk;
+  out_dg_bf16x2 = pack_bf16((dact_lo * out_lo) * dsig_lo, (dact_hi * out_hi) * dsig_hi);
+  delta_sum = fmaf(out_lo, bf16lo(do_pk), fmaf(out_hi, bf16hi(do_pk), delta_sum));
+}
+
+// 64 B rows (HD=32 or BN=32 BF16): 4 x 16B granules, XOR swizzle by (row >> 1) & 3.
+TC2_OC_CORE_DEVI uint32_t swz32(uint32_t row, uint32_t g) {
+  return row * 64u + ((g ^ ((row >> 1) & 3u)) << 4);
+}
+
+TC2_OC_CORE_DEVI void score_qk_16x32(
+    float (&scores)[4][4], const uint32_t (&q_frags)[2][4], uint32_t k_smem, int lane) {
+  const int row_base = 8 * ((lane >> 4) & 1) + (lane & 7);
+  const int col_base = (lane >> 3) & 1;
+#pragma unroll
+  for (int n_pair = 0; n_pair < 2; ++n_pair) {
+#pragma unroll
+    for (int k_step = 0; k_step < 2; ++k_step) {
+      uint32_t k_frags[4];
+      const uint32_t addr = k_smem + swz32(16 * n_pair + row_base, 2 * k_step + col_base);
+      ldsm_x4(k_frags, addr);
+      mma16816(scores[2 * n_pair + 0], q_frags[k_step], k_frags[0], k_frags[1]);
+      mma16816(scores[2 * n_pair + 1], q_frags[k_step], k_frags[2], k_frags[3]);
+    }
+  }
+}
+
+TC2_OC_CORE_DEVI void score_and_dp_16x32(
+    float (&s_acc)[4][4], float (&dp_acc)[4][4],
+    const uint32_t (&a0_frags)[2][4], const uint32_t (&a1_frags)[2][4],
+    uint32_t b0_smem, uint32_t b1_smem, int lane) {
+  const int row_base = 8 * ((lane >> 4) & 1) + (lane & 7);
+  const int col_base = (lane >> 3) & 1;
+#pragma unroll
+  for (int n_pair = 0; n_pair < 2; ++n_pair) {
+#pragma unroll
+    for (int k_step = 0; k_step < 2; ++k_step) {
+      const uint32_t off = swz32(16 * n_pair + row_base, 2 * k_step + col_base);
+      uint32_t b0_frags[4];
+      uint32_t b1_frags[4];
+      ldsm_x4(b0_frags, b0_smem + off);
+      ldsm_x4(b1_frags, b1_smem + off);
+      mma16816(s_acc[2 * n_pair + 0], a0_frags[k_step], b0_frags[0], b0_frags[1]);
+      mma16816(s_acc[2 * n_pair + 1], a0_frags[k_step], b0_frags[2], b0_frags[3]);
+      mma16816(dp_acc[2 * n_pair + 0], a1_frags[k_step], b1_frags[0], b1_frags[1]);
+      mma16816(dp_acc[2 * n_pair + 1], a1_frags[k_step], b1_frags[2], b1_frags[3]);
+    }
+  }
+}
+
+TC2_OC_CORE_DEVI void apply_key_mask_pair(
+    float (&score_quad)[4], uint32_t key_bits, int q_lane, int tile_n) {
+  const uint32_t bit_pos = static_cast<uint32_t>(8 * tile_n + 2 * q_lane);
+  const bool live_even = ((key_bits >> bit_pos) & 1u) != 0u;
+  const bool live_odd = ((key_bits >> (bit_pos + 1u)) & 1u) != 0u;
+  if (!live_even) {
+    score_quad[0] = -INFINITY;
+    score_quad[2] = -INFINITY;
+  }
+  if (!live_odd) {
+    score_quad[1] = -INFINITY;
+    score_quad[3] = -INFINITY;
+  }
+}
+
+TC2_OC_CORE_DEVI void online_softmax_update_rows(
+    float (&local_max)[2], float (&row_max)[2], float (&shift_out)[2], float (&rescale_out)[2]) {
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    float cur = local_max[half];
+    cur = fmaxf(cur, __shfl_xor_sync(0xffffffffu, cur, 1));
+    cur = fmaxf(cur, __shfl_xor_sync(0xffffffffu, cur, 2));
+    const float updated_max = fmaxf(row_max[half], cur);
+    const float finite_ref = (updated_max == -INFINITY) ? 0.0f : updated_max;
+    shift_out[half] = finite_ref;
+    rescale_out[half] = ex2f2(row_max[half] - finite_ref);
+    row_max[half] = updated_max;
+  }
+}
+
+template <bool MASK_KEYS>
+TC2_OC_CORE_DEVI void online_softmax_apply_16x32(
+    float (&scores)[4][4], uint32_t key_bits, int q_lane,
+    float (&row_max)[2], float (&row_sum)[2],
+    float (&rescale)[2], uint32_t (&prob_a)[2][4]) {
+  float local_max[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+  for (int tile_n = 0; tile_n < 4; ++tile_n) {
+    if constexpr (MASK_KEYS) {
+      apply_key_mask_pair(scores[tile_n], key_bits, q_lane, tile_n);
+    }
+    const float pair_hi = fmaxf(scores[tile_n][0], scores[tile_n][1]);
+    const float pair_lo = fmaxf(scores[tile_n][2], scores[tile_n][3]);
+    local_max[0] = fmaxf(local_max[0], pair_hi);
+    local_max[1] = fmaxf(local_max[1], pair_lo);
+  }
+  float shift[2];
+  online_softmax_update_rows(local_max, row_max, shift, rescale);
+  float tile_sum[2] = {0.0f, 0.0f};
+#pragma unroll
+  for (int tile_n = 0; tile_n < 4; ++tile_n) {
+    const float e0 = ex2f2(scores[tile_n][0] - shift[0]);
+    const float e1 = ex2f2(scores[tile_n][1] - shift[0]);
+    const float e2 = ex2f2(scores[tile_n][2] - shift[1]);
+    const float e3 = ex2f2(scores[tile_n][3] - shift[1]);
+    tile_sum[0] += e0 + e1;
+    tile_sum[1] += e2 + e3;
+    const int grp = tile_n >> 1;
+    const int slot = (tile_n & 1) * 2;
+    prob_a[grp][slot + 0] = pack_bf16(e0, e1);
+    prob_a[grp][slot + 1] = pack_bf16(e2, e3);
+  }
+  row_sum[0] = fmaf(row_sum[0], rescale[0], tile_sum[0]);
+  row_sum[1] = fmaf(row_sum[1], rescale[1], tile_sum[1]);
+}
+
+template <bool MASK_KEYS>
+TC2_OC_CORE_DEVI void online_softmax_apply_16x16(
+    float (&scores)[2][4], uint32_t key_bits, int q_lane,
+    float (&row_max)[2], float (&row_sum)[2],
+    float (&rescale)[2], uint32_t (&prob_a)[4]) {
+  float local_max[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+  for (int tile_n = 0; tile_n < 2; ++tile_n) {
+    if constexpr (MASK_KEYS) {
+      apply_key_mask_pair(scores[tile_n], key_bits, q_lane, tile_n);
+    }
+    const float pair_hi = fmaxf(scores[tile_n][0], scores[tile_n][1]);
+    const float pair_lo = fmaxf(scores[tile_n][2], scores[tile_n][3]);
+    local_max[0] = fmaxf(local_max[0], pair_hi);
+    local_max[1] = fmaxf(local_max[1], pair_lo);
+  }
+  float shift[2];
+  online_softmax_update_rows(local_max, row_max, shift, rescale);
+  float tile_sum[2] = {0.0f, 0.0f};
+#pragma unroll
+  for (int tile_n = 0; tile_n < 2; ++tile_n) {
+    const float e0 = ex2f2(scores[tile_n][0] - shift[0]);
+    const float e1 = ex2f2(scores[tile_n][1] - shift[0]);
+    const float e2 = ex2f2(scores[tile_n][2] - shift[1]);
+    const float e3 = ex2f2(scores[tile_n][3] - shift[1]);
+    tile_sum[0] += e0 + e1;
+    tile_sum[1] += e2 + e3;
+    prob_a[tile_n * 2 + 0] = pack_bf16(e0, e1);
+    prob_a[tile_n * 2 + 1] = pack_bf16(e2, e3);
+  }
+  row_sum[0] = fmaf(row_sum[0], rescale[0], tile_sum[0]);
+  row_sum[1] = fmaf(row_sum[1], rescale[1], tile_sum[1]);
+}
+
 TC2_OC_CORE_DEVI float quad_sum(float v) {
   const unsigned mask = 0xfu << (threadIdx.x & 28u);
   v += __shfl_xor_sync(mask, v, 1);
@@ -376,11 +534,6 @@ TC2_OC_CORE_DEVI float warp_sum(float v) {
   return v;
 }
 
-// 64 B rows (HD=32 or BN=32 BF16): 4 x 16B granules, XOR swizzle by (row >> 1) & 3.
-TC2_OC_CORE_DEVI uint32_t swz32(uint32_t row, uint32_t g) {
-  return row * 64u + ((g ^ ((row >> 1) & 3u)) << 4);
-}
-
 TC2_OC_CORE_DEVI size_t module_row(size_t t, unsigned L, int transposed) {
   if (!transposed) return t;
   const unsigned a = static_cast<unsigned>(t / L);
@@ -388,8 +541,7 @@ TC2_OC_CORE_DEVI size_t module_row(size_t t, unsigned L, int transposed) {
   return static_cast<size_t>(b) * L + a;
 }
 
-// f1_channel involution: swaps bit-pairs (1,2) and (3,4) to match MMA B operand layout
-// (matches FoldJet f1_sm80.cuh:46 exactly!).
+// f1_channel involution: swaps bit-pairs (1,2) and (3,4) to match MMA B operand layout.
 TC2_OC_CORE_DEVI int f1_channel(int s) {
   return (s & ~63) + 32 * ((s >> 5) & 1) + 8 * ((s >> 1) & 3) + 2 * ((s >> 3) & 3) + (s & 1);
 }
@@ -604,18 +756,10 @@ TC2_OC_CORE_DEVI void fwd_step_opt(
   float sacc[4][4];
 #pragma unroll
   for (int nt = 0; nt < 4; ++nt) sacc[nt][0] = sacc[nt][1] = sacc[nt][2] = sacc[nt][3] = 0.f;
-#pragma unroll
-  for (int pp = 0; pp < 2; ++pp)
-#pragma unroll
-    for (int ks = 0; ks < 2; ++ks) {
-      uint32_t kb[4];
-      ldsm_x4(kb, kbase + swz32(16 * pp + 8 * ((lane >> 4) & 1) + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
-      mma16816(sacc[2 * pp], qa[ks], kb[0], kb[1]);
-      mma16816(sacc[2 * pp + 1], qa[ks], kb[2], kb[3]);
-    }
+  score_qk_16x32(sacc, qa, kbase, lane);
   float mx[2] = {-INFINITY, -INFINITY};
-  [[maybe_unused]] const uint32_t sh = bm >> (2 * (lane & 3));
-  const int g8 = lane >> 2, q4 = lane & 3;
+  const int g8 = lane >> 2;
+  const int q4 = lane & 3;
 #pragma unroll
   for (int nt = 0; nt < 4; ++nt) {
     if constexpr (G::B2_SMEM) {
@@ -639,11 +783,7 @@ TC2_OC_CORE_DEVI void fwd_step_opt(
       sacc[nt][3] = fmaf(sacc[nt][3], scl, b2_reg[nt][3]);
     }
     if constexpr (MK) {
-      const bool k0 = ((sh >> (8 * nt)) & 1u) != 0, k1 = ((sh >> (8 * nt + 1)) & 1u) != 0;
-      sacc[nt][0] = k0 ? sacc[nt][0] : -INFINITY;
-      sacc[nt][2] = k0 ? sacc[nt][2] : -INFINITY;
-      sacc[nt][1] = k1 ? sacc[nt][1] : -INFINITY;
-      sacc[nt][3] = k1 ? sacc[nt][3] : -INFINITY;
+      apply_key_mask_pair(sacc[nt], bm, q4, nt);
     }
     mx[0] = fmaxf(mx[0], fmaxf(sacc[nt][0], sacc[nt][1]));
     mx[1] = fmaxf(mx[1], fmaxf(sacc[nt][2], sacc[nt][3]));
@@ -706,7 +846,9 @@ tc2_ta_oc_core_fwd_kernel(const FwdCoreParams p) {
   constexpr int BM = G::BM, R = G::R, NKV = G::NKV, BN = 32, NTHR = G::NTHR;
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const int L = p.L;
   const int NJ_FULL = L >> 5;            // L / 32
   const int NJ = G::K_TAIL ? ((L + BN - 1) >> 5) : NJ_FULL;
@@ -858,25 +1000,32 @@ tc2_ta_oc_core_fwd_kernel(const FwdCoreParams p) {
   float acc[R][4][4], m[R][2], l[R][2];
   float b2_reg[G::B2_SMEM ? 1 : 4][4];
 #pragma unroll
-  for (int r = 0; r < R; ++r) {
-    m[r][0] = m[r][1] = -INFINITY;
-    l[r][0] = l[r][1] = 0.f;
+  for (int row_i = 0; row_i < R; ++row_i) {
+    l[row_i][0] = 0.0f;
+    l[row_i][1] = 0.0f;
+    m[row_i][0] = -INFINITY;
+    m[row_i][1] = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) acc[r][i][0] = acc[r][i][1] = acc[r][i][2] = acc[r][i][3] = 0.f;
+    for (int col_t = 0; col_t < 4; ++col_t) {
+#pragma unroll
+      for (int c_i = 0; c_i < 4; ++c_i) {
+        acc[row_i][col_t][c_i] = 0.0f;
+      }
+    }
   }
 
   const int qrow = warp * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);
-  // 1) Predicate-free main K-tile loop (all 32 keys guaranteed live!)
-  for (int j = 0; j < NJ_FULL; ++j) {
+  auto process_k_tile = [&](int k_tile, bool is_tail, uint32_t key_mask) {
 #pragma unroll
-    for (int r = 0; r < R; ++r) {
-      const int s = j * R + r, st = s % NKV;
+    for (int row_i = 0; row_i < R; ++row_i) {
+      const int seq_step = k_tile * R + row_i;
+      const int ring_slot = seq_step % NKV;
       cp_async_wait<NKV - 2>();
       __syncthreads();
-      issue_s(s + NKV - 1);
-      const uint32_t bb = sbase + G::OFF_B + (j % G::NB) * G::B_BYTES;
+      issue_s(seq_step + NKV - 1);
+      const uint32_t bb = sbase + G::OFF_B + (k_tile % G::NB) * G::B_BYTES;
       if constexpr (!G::B2_SMEM) {
-        if (r == 0) {
+        if (row_i == 0) {
 #pragma unroll
           for (int nt = 0; nt < 4; ++nt) {
             const uint32_t u0 = lds32_ro(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
@@ -888,55 +1037,37 @@ tc2_ta_oc_core_fwd_kernel(const FwdCoreParams p) {
           }
         }
       }
-      const uint32_t kbase = sbase + G::OFF_KV + st * G::KV_BYTES;
+      const uint32_t kbase = sbase + G::OFF_KV + ring_slot * G::KV_BYTES;
       if constexpr (G::Q_REG) {
-        fwd_step_opt<G, false>(p.scl, qa_reg[r], kbase, bb, b2_reg, 0xffffffffu, lane, warp, acc[r], m[r], l[r]);
+        if (is_tail) {
+          fwd_step_opt<G, true>(p.scl, qa_reg[row_i], kbase, bb, b2_reg, key_mask, lane, warp, acc[row_i], m[row_i], l[row_i]);
+        } else {
+          fwd_step_opt<G, false>(p.scl, qa_reg[row_i], kbase, bb, b2_reg, 0xffffffffu, lane, warp, acc[row_i], m[row_i], l[row_i]);
+        }
       } else {
-        const uint32_t qaddr = sbase + G::OFF_Q + r * G::Q_BYTES;
+        const uint32_t qaddr = sbase + G::OFF_Q + row_i * G::Q_BYTES;
 #pragma unroll
-        for (int ks = 0; ks < 2; ++ks)
+        for (int ks = 0; ks < 2; ++ks) {
           ldsm_x4(qa_reg[0][ks], qaddr + swz32(qrow, 2 * ks + (lane >> 4)));
-        fwd_step_opt<G, false>(p.scl, qa_reg[0], kbase, bb, b2_reg, 0xffffffffu, lane, warp, acc[r], m[r], l[r]);
+        }
+        if (is_tail) {
+          fwd_step_opt<G, true>(p.scl, qa_reg[0], kbase, bb, b2_reg, key_mask, lane, warp, acc[row_i], m[row_i], l[row_i]);
+        } else {
+          fwd_step_opt<G, false>(p.scl, qa_reg[0], kbase, bb, b2_reg, 0xffffffffu, lane, warp, acc[row_i], m[row_i], l[row_i]);
+        }
       }
     }
+  };
+  // 1) Predicate-free main K-tile loop (all 32 keys guaranteed live!)
+  for (int j = 0; j < NJ_FULL; ++j) {
+    process_k_tile(j, false, 0xffffffffu);
   }
 
   // 2) Peeled final K-tail iteration (only emitted when K_TAIL == true!)
   if constexpr (G::K_TAIL) {
     if (NJ_FULL < NJ) {
-      const int j = NJ_FULL;
-      const uint32_t kbm = (1u << (L - j * BN)) - 1u;
-#pragma unroll
-      for (int r = 0; r < R; ++r) {
-        const int s = j * R + r, st = s % NKV;
-        cp_async_wait<NKV - 2>();
-        __syncthreads();
-        issue_s(s + NKV - 1);
-        const uint32_t bb = sbase + G::OFF_B + (j % G::NB) * G::B_BYTES;
-        if constexpr (!G::B2_SMEM) {
-          if (r == 0) {
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-              const uint32_t u0 = lds32_ro(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
-              const uint32_t u1 = lds32_ro(bb + swz32(warp * 16 + (lane >> 2) + 8, nt) + (lane & 3) * 4);
-              b2_reg[nt][0] = bf16lo(u0) * kLog2E;
-              b2_reg[nt][1] = bf16hi(u0) * kLog2E;
-              b2_reg[nt][2] = bf16lo(u1) * kLog2E;
-              b2_reg[nt][3] = bf16hi(u1) * kLog2E;
-            }
-          }
-        }
-        const uint32_t kbase = sbase + G::OFF_KV + st * G::KV_BYTES;
-        if constexpr (G::Q_REG) {
-          fwd_step_opt<G, true>(p.scl, qa_reg[r], kbase, bb, b2_reg, kbm, lane, warp, acc[r], m[r], l[r]);
-        } else {
-          const uint32_t qaddr = sbase + G::OFF_Q + r * G::Q_BYTES;
-#pragma unroll
-          for (int ks = 0; ks < 2; ++ks)
-            ldsm_x4(qa_reg[0][ks], qaddr + swz32(qrow, 2 * ks + (lane >> 4)));
-          fwd_step_opt<G, true>(p.scl, qa_reg[0], kbase, bb, b2_reg, kbm, lane, warp, acc[r], m[r], l[r]);
-        }
-      }
+      const uint32_t kbm = (1u << (L - NJ_FULL * BN)) - 1u;
+      process_k_tile(NJ_FULL, true, kbm);
     }
   }
 
@@ -979,7 +1110,9 @@ tc2_ta_oc_core_fwd_fringe16_kernel(const FwdCoreParams p) {
   // SMEM = max(R * 1024, NKV * 4096 + 2 * 1024) = 10,240 B (for NKV=2) -> >= 6 CTAs/SM!
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const int L = p.L, NJ_FULL = L >> 5, NJ = K_TAIL ? ((L + 31) >> 5) : NJ_FULL;
   const int q0 = p.qt_off;   // exact starting query index (e.g. (L / 64) * 64)
   const int row0 = blockIdx.y * R;
@@ -1012,15 +1145,8 @@ tc2_ta_oc_core_fwd_fringe16_kernel(const FwdCoreParams p) {
     ldsm_x4(qa[ks], sbase + OFF_Q + warp * 1024 + swz32(qrow, 2 * ks + (lane >> 4)));
   __syncthreads();
 
-  // Stage KV of all 4 rows in each j step! (1 stage = 4 rows * 4096 B? No, loop r=0..3 with 1 warp/row!
-  // Each warp loads its own row's K|V for tile j, ZERO inter-warp sync needed for KV — only bias!)
-  // Layout: OFF_KV + (st * 4 + warp) * 4096 B ->Wait: keep 2 * 4 * 4096 = 32K, or 16K for 1 stage.
-  // Actually with NKV=1 we only need 4*4096 + 2*1024 = 18 KiB; with NKV=2 -> 34 KiB (2 CTAs/SM -> 256 thr).
-  // Use NKV=2 with warp-private K|V staging (16 KiB per stage): 34,816 B <= 33? Wait:
-  // Better: 1x16 KiB KV double-buffered? No, 2*4*4096 = 32 KiB.
-  //Wait: total CTAs for fringe is only L/4 * 4 = L (~208 or 464 CTAs on 188 SMs!), so 1-2 CTAs/SM is plenty,
-  // OR even better: 4 warps cooperate on loading 1 stage per row -> no, warp-private double-buffer = 32 KiB
-  // fits 2 CTAs/SM in 99 KiB (only 135 us/48? no, ~3 us/call!). Let's use 2-stage warp-private (34,816 B)!
+  // Stage KV of all 4 rows in each j step with 1 warp per row (warp-private, no inter-warp sync for KV; bias only).
+  // Layout: OFF_KV + (st * 4 + warp) * 4096 B (NKV=2 double-buffered: 32 KiB KV + 2 KiB bias = 34 KiB SMEM, 2 CTAs/SM in 99 KiB).
   constexpr int WK_BYTES = 4096;
   constexpr int ST_KV_BYTES = R * WK_BYTES;  // 16,384 B
   constexpr int B_OFF = NKV * ST_KV_BYTES;
@@ -1073,18 +1199,8 @@ tc2_ta_oc_core_fwd_fringe16_kernel(const FwdCoreParams p) {
     float sacc[4][4];
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) sacc[nt][0] = sacc[nt][1] = sacc[nt][2] = sacc[nt][3] = 0.f;
-#pragma unroll
-    for (int pp = 0; pp < 2; ++pp)
-#pragma unroll
-      for (int ks = 0; ks < 2; ++ks) {
-        uint32_t kb[4];
-        ldsm_x4(kb, kbase + swz32(16 * pp + 8 * ((lane >> 4) & 1) + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
-        mma16816(sacc[2 * pp], qa[ks], kb[0], kb[1]);
-        mma16816(sacc[2 * pp + 1], qa[ks], kb[2], kb[3]);
-      }
-    float mx[2] = {-INFINITY, -INFINITY};
+    score_qk_16x32(sacc, qa, kbase, lane);
     const uint32_t kbm = tail_k ? ((1u << (L - j * BN)) - 1u) : 0xffffffffu;
-    const uint32_t sh = kbm >> (2 * q4);
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       const uint32_t u0 = lds32_ro(bb + swz32(g8, nt) + q4 * 4);
@@ -1093,39 +1209,14 @@ tc2_ta_oc_core_fwd_fringe16_kernel(const FwdCoreParams p) {
       sacc[nt][1] = fmaf(sacc[nt][1], p.scl, bf16hi(u0) * kLog2E);
       sacc[nt][2] = fmaf(sacc[nt][2], p.scl, bf16lo(u1) * kLog2E);
       sacc[nt][3] = fmaf(sacc[nt][3], p.scl, bf16hi(u1) * kLog2E);
-      if (tail_k) {
-        const bool k0 = ((sh >> (8 * nt)) & 1u) != 0, k1 = ((sh >> (8 * nt + 1)) & 1u) != 0;
-        sacc[nt][0] = k0 ? sacc[nt][0] : -INFINITY;
-        sacc[nt][2] = k0 ? sacc[nt][2] : -INFINITY;
-        sacc[nt][1] = k1 ? sacc[nt][1] : -INFINITY;
-        sacc[nt][3] = k1 ? sacc[nt][3] : -INFINITY;
-      }
-      mx[0] = fmaxf(mx[0], fmaxf(sacc[nt][0], sacc[nt][1]));
-      mx[1] = fmaxf(mx[1], fmaxf(sacc[nt][2], sacc[nt][3]));
     }
-    float mu[2], alpha[2];
-#pragma unroll
-    for (int hh = 0; hh < 2; ++hh) {
-      mx[hh] = fmaxf(mx[hh], __shfl_xor_sync(0xffffffffu, mx[hh], 1));
-      mx[hh] = fmaxf(mx[hh], __shfl_xor_sync(0xffffffffu, mx[hh], 2));
-      const float mnew = fmaxf(m[hh], mx[hh]);
-      mu[hh] = (mnew == -INFINITY) ? 0.f : mnew;
-      alpha[hh] = ex2f2(m[hh] - mu[hh]);
-      m[hh] = mnew;
-    }
+    float alpha[2];
     uint32_t pa[2][4];
-    float rs[2] = {0.f, 0.f};
-#pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-      const float p0 = ex2f2(sacc[nt][0] - mu[0]), p1 = ex2f2(sacc[nt][1] - mu[0]);
-      const float p2 = ex2f2(sacc[nt][2] - mu[1]), p3 = ex2f2(sacc[nt][3] - mu[1]);
-      rs[0] += p0 + p1;
-      rs[1] += p2 + p3;
-      pa[nt >> 1][(nt & 1) * 2] = pack_bf16(p0, p1);
-      pa[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16(p2, p3);
+    if (tail_k) {
+      online_softmax_apply_16x32<true>(sacc, kbm, q4, m, l, alpha, pa);
+    } else {
+      online_softmax_apply_16x32<false>(sacc, 0xffffffffu, q4, m, l, alpha, pa);
     }
-    l[0] = fmaf(l[0], alpha[0], rs[0]);
-    l[1] = fmaf(l[1], alpha[1], rs[1]);
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       acc[nt][0] *= alpha[0]; acc[nt][1] *= alpha[0];
@@ -1435,7 +1526,9 @@ tc2_ta_oc_core_dq_kernel(const DqCoreParams p) {
   constexpr int WQ_CNT = BM / 16;  // 4 for BM=64, 8 for BM=128
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const int g8 = lane >> 2, q4 = lane & 3;
   const int my_rg = G::ROW_SPLIT ? (warp / WQ_CNT) : 0;
   const int wq = G::ROW_SPLIT ? (warp % WQ_CNT) : warp;
@@ -1889,18 +1982,7 @@ TC2_OC_CORE_DEVI void dq_fringe16_body(
         sacc[nt][0] = sacc[nt][1] = sacc[nt][2] = sacc[nt][3] = 0.f;
         dpacc[nt][0] = dpacc[nt][1] = dpacc[nt][2] = dpacc[nt][3] = 0.f;
       }
-#pragma unroll
-      for (int pp = 0; pp < 2; ++pp)
-#pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-          uint32_t kb[4], vb[4];
-          ldsm_x4(kb, kbase + swz32(16 * pp + 8 * ((lane >> 4) & 1) + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
-          ldsm_x4(vb, vbase + swz32(16 * pp + 8 * ((lane >> 4) & 1) + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
-          mma16816(sacc[2 * pp], qa[ks], kb[0], kb[1]);
-          mma16816(sacc[2 * pp + 1], qa[ks], kb[2], kb[3]);
-          mma16816(dpacc[2 * pp], da[ks], vb[0], vb[1]);
-          mma16816(dpacc[2 * pp + 1], da[ks], vb[2], vb[3]);
-        }
+      score_and_dp_16x32(sacc, dpacc, qa, da, kbase, vbase, lane);
       const uint32_t kbm = tail_k ? ((1u << (L - j * BN)) - 1u) : 0xffffffffu;
       const uint32_t sh = kbm >> (2 * q4);
       uint32_t pa[2][4];
@@ -2053,7 +2135,9 @@ __global__ void __launch_bounds__(128, 2)
 tc2_ta_oc_core_dq_fringe16_kernel(const DqCoreParams p) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   tc2::trunk::l2_pdl::pdl_wait();
   dq_fringe16_body<K_TAIL, DB_ATOMIC, USE_RED, NKV, ALIGNED_L>(
       p, smem_raw, sbase, p.qt_off, blockIdx.y, blockIdx.z % p.H, blockIdx.z / p.H, tid, warp, lane);
@@ -2070,7 +2154,9 @@ __global__ void __launch_bounds__(128, 2)
 tc2_ta_oc_core_dq_het_kernel(const DqCoreParams p) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const int L = p.L, nfull = L >> 6;
   const int h = blockIdx.x % p.H, z = blockIdx.x / p.H;
   const int gi = blockIdx.y;
@@ -2543,7 +2629,9 @@ tc2_ta_oc_core_dkv_kernel(const DkvCoreParams p) {
   constexpr int BM = G::BM, NST = G::NST, BN = 32, NTHR = G::NTHR;
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const int g8 = lane >> 2, q4 = lane & 3;
   const int L = p.L, Lb = (p.L_b > 0) ? p.L_b : L, NJ_FULL = L >> 5;
   const int NJ = G::Q_TAIL ? ((L + BN - 1) >> 5) : NJ_FULL;
@@ -2683,7 +2771,9 @@ tc2_ta_oc_core_dkv_fringe16_kernel(const DkvCoreParams p) {
   // Initial K/V temp = 4 * 2 * 1024 = 8,192 B; NST=2 -> 36,864 B (2 CTAs/SM in 99 KiB!)
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const int g8 = lane >> 2, q4 = lane & 3;
   const int L = p.L, NJ_FULL = L >> 5, NJ = Q_TAIL ? ((L + 31) >> 5) : NJ_FULL;
   const int k0 = p.kt_off;
@@ -2774,18 +2864,7 @@ tc2_ta_oc_core_dkv_fringe16_kernel(const DkvCoreParams p) {
     const uint32_t rowt = dobase + QD_BYTES;
     const uint32_t btile = st + R * WSTAGE;
     float sacc[4][4] = {}, dpacc[4][4] = {};
-#pragma unroll
-    for (int pp = 0; pp < 2; ++pp)
-#pragma unroll
-      for (int ks = 0; ks < 2; ++ks) {
-        uint32_t qb[4], ob[4];
-        ldsm_x4(qb, qbase + swz32(16 * pp + 8 * ((lane >> 4) & 1) + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
-        ldsm_x4(ob, dobase + swz32(16 * pp + 8 * ((lane >> 4) & 1) + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
-        mma16816(sacc[2 * pp], kf[ks], qb[0], qb[1]);
-        mma16816(sacc[2 * pp + 1], kf[ks], qb[2], qb[3]);
-        mma16816(dpacc[2 * pp], vf[ks], ob[0], ob[1]);
-        mma16816(dpacc[2 * pp + 1], vf[ks], ob[2], ob[3]);
-      }
+    score_and_dp_16x32(sacc, dpacc, kf, vf, qbase, dobase, lane);
     uint32_t pa[2][4];
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
@@ -3228,7 +3307,9 @@ __global__ void __launch_bounds__(128, 4)
 tc2_ta_oc_core_dkv_het_kernel(const DkvCoreParams p) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const int L = p.L, nfull = L >> 6;
   const int h = blockIdx.x % p.H, z = blockIdx.x / p.H;
   const int row = blockIdx.y;
@@ -3868,8 +3949,6 @@ TC2_OC_DEVI void fa16_step(
     mma16816(sacc[0], qa[ks], kb[0], kb[1]);
     mma16816(sacc[1], qa[ks], kb[2], kb[3]);
   }
-  float mx[2] = {-INFINITY, -INFINITY};
-  [[maybe_unused]] const uint32_t sh = kbm >> (2 * q4);
 #pragma unroll
   for (int nt = 0; nt < 2; ++nt) {
     const uint32_t u0 = lds32_v(bb + swz16(qh * 16 + g8, nt) + q4 * 4);
@@ -3878,40 +3957,10 @@ TC2_OC_DEVI void fa16_step(
     sacc[nt][1] = fmaf(sacc[nt][1], kScl32, bf16hi(u0) * kLog2E);
     sacc[nt][2] = fmaf(sacc[nt][2], kScl32, bf16lo(u1) * kLog2E);
     sacc[nt][3] = fmaf(sacc[nt][3], kScl32, bf16hi(u1) * kLog2E);
-    if constexpr (MK) {
-      const bool k0 = ((sh >> (8 * nt)) & 1u) != 0;
-      const bool k1 = ((sh >> (8 * nt + 1)) & 1u) != 0;
-      sacc[nt][0] = k0 ? sacc[nt][0] : -INFINITY;
-      sacc[nt][2] = k0 ? sacc[nt][2] : -INFINITY;
-      sacc[nt][1] = k1 ? sacc[nt][1] : -INFINITY;
-      sacc[nt][3] = k1 ? sacc[nt][3] : -INFINITY;
-    }
-    mx[0] = fmaxf(mx[0], fmaxf(sacc[nt][0], sacc[nt][1]));
-    mx[1] = fmaxf(mx[1], fmaxf(sacc[nt][2], sacc[nt][3]));
   }
-  float mu[2], alpha[2];
-#pragma unroll
-  for (int hh = 0; hh < 2; ++hh) {
-    mx[hh] = fmaxf(mx[hh], __shfl_xor_sync(0xffffffffu, mx[hh], 1));
-    mx[hh] = fmaxf(mx[hh], __shfl_xor_sync(0xffffffffu, mx[hh], 2));
-    const float mnew = fmaxf(m[hh], mx[hh]);
-    mu[hh] = (mnew == -INFINITY) ? 0.f : mnew;
-    alpha[hh] = ex2f2(m[hh] - mu[hh]);
-    m[hh] = mnew;
-  }
+  float alpha[2];
   uint32_t pa[4];
-  float rs[2] = {0.f, 0.f};
-#pragma unroll
-  for (int nt = 0; nt < 2; ++nt) {
-    const float p0 = ex2f2(sacc[nt][0] - mu[0]), p1 = ex2f2(sacc[nt][1] - mu[0]);
-    const float p2 = ex2f2(sacc[nt][2] - mu[1]), p3 = ex2f2(sacc[nt][3] - mu[1]);
-    rs[0] += p0 + p1;
-    rs[1] += p2 + p3;
-    pa[nt * 2]     = pack_bf16(p0, p1);
-    pa[nt * 2 + 1] = pack_bf16(p2, p3);
-  }
-  l[0] = fmaf(l[0], alpha[0], rs[0]);
-  l[1] = fmaf(l[1], alpha[1], rs[1]);
+  tc2_ta_oc_core::online_softmax_apply_16x16<MK>(sacc, kbm, q4, m, l, alpha, pa);
 #pragma unroll
   for (int nt = 0; nt < 4; ++nt) {
     acc[nt][0] *= alpha[0]; acc[nt][1] *= alpha[0];
@@ -4541,7 +4590,9 @@ tc2_ta_oc_fwd_bm64_compact_kernel(
   constexpr int OFF_B = NKV * KV_BYTES;
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const int h = blockIdx.x, qt = blockIdx.y, gi = blockIdx.z;
   const int row0 = gi * R;
   const int Lb = (L_b > 0) ? L_b : L;
@@ -4661,54 +4712,44 @@ tc2_ta_oc_fwd_bm64_compact_kernel(
     for (int i = 0; i < 4; ++i) acc[r][i][0] = acc[r][i][1] = acc[r][i][2] = acc[r][i][3] = 0.f;
   }
   using G = tc2_ta_oc_core::FwdOptCfg<64, 2, NKV, 4, true, USE_B2_SMEM, Q_TAIL, K_TAIL, 1>;
-  for (int j = 0; j < NJ_FULL; ++j) {
+  auto run_compact_row_tile = [&](int k_tile, bool is_tail, uint32_t key_mask) {
 #pragma unroll
-    for (int r = 0; r < R; ++r) {
-      const int s = j * R + r, st = s % NKV;
+    for (int row_i = 0; row_i < R; ++row_i) {
+      const int seq_step = k_tile * R + row_i;
+      const int ring_slot = seq_step % NKV;
       cp_async_wait<NKV - 2>();
       __syncthreads();
-      issue_s(s + NKV - 1);
-      const uint32_t bb = sbase + OFF_B + (j % NB) * B_BYTES;
+      issue_s(seq_step + NKV - 1);
+      const uint32_t bb = sbase + OFF_B + (k_tile % NB) * B_BYTES;
       if constexpr (!USE_B2_SMEM) {
-        if (r == 0) {
+        if (row_i == 0) {
 #pragma unroll
           for (int nt = 0; nt < 4; ++nt) {
             const uint32_t u0 = lds32_v(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
             const uint32_t u1 = lds32_v(bb + swz32(warp * 16 + (lane >> 2) + 8, nt) + (lane & 3) * 4);
-            b2_reg[nt][0] = __fmul_rn(bf16lo(u0), kLog2E); b2_reg[nt][1] = __fmul_rn(bf16hi(u0), kLog2E);
-            b2_reg[nt][2] = __fmul_rn(bf16lo(u1), kLog2E); b2_reg[nt][3] = __fmul_rn(bf16hi(u1), kLog2E);
+            b2_reg[nt][0] = __fmul_rn(bf16lo(u0), kLog2E);
+            b2_reg[nt][1] = __fmul_rn(bf16hi(u0), kLog2E);
+            b2_reg[nt][2] = __fmul_rn(bf16lo(u1), kLog2E);
+            b2_reg[nt][3] = __fmul_rn(bf16hi(u1), kLog2E);
           }
         }
       }
-      tc2_ta_oc_core::fwd_step_opt<G, false, false>(kScl32, qa[r], sbase + OFF_KV + st * KV_BYTES, bb, b2_reg,
-                                         0xffffffffu, lane, warp, acc[r], m[r], l[r]);
+      if (is_tail) {
+        tc2_ta_oc_core::fwd_step_opt<G, true, false>(kScl32, qa[row_i], sbase + OFF_KV + ring_slot * KV_BYTES, bb, b2_reg,
+                                                     key_mask, lane, warp, acc[row_i], m[row_i], l[row_i]);
+      } else {
+        tc2_ta_oc_core::fwd_step_opt<G, false, false>(kScl32, qa[row_i], sbase + OFF_KV + ring_slot * KV_BYTES, bb, b2_reg,
+                                                      0xffffffffu, lane, warp, acc[row_i], m[row_i], l[row_i]);
+      }
     }
+  };
+  for (int j = 0; j < NJ_FULL; ++j) {
+    run_compact_row_tile(j, false, 0xffffffffu);
   }
   if constexpr (K_TAIL) {
     if (NJ_FULL < NJ) {
-      const int j = NJ_FULL;
-      const uint32_t kbm = (1u << (L - j * BN)) - 1u;
-#pragma unroll
-      for (int r = 0; r < R; ++r) {
-        const int s = j * R + r, st = s % NKV;
-        cp_async_wait<NKV - 2>();
-        __syncthreads();
-        issue_s(s + NKV - 1);
-        const uint32_t bb = sbase + OFF_B + (j % NB) * B_BYTES;
-        if constexpr (!USE_B2_SMEM) {
-          if (r == 0) {
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-              const uint32_t u0 = lds32_v(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
-              const uint32_t u1 = lds32_v(bb + swz32(warp * 16 + (lane >> 2) + 8, nt) + (lane & 3) * 4);
-              b2_reg[nt][0] = __fmul_rn(bf16lo(u0), kLog2E); b2_reg[nt][1] = __fmul_rn(bf16hi(u0), kLog2E);
-              b2_reg[nt][2] = __fmul_rn(bf16lo(u1), kLog2E); b2_reg[nt][3] = __fmul_rn(bf16hi(u1), kLog2E);
-            }
-          }
-        }
-        tc2_ta_oc_core::fwd_step_opt<G, true, false>(kScl32, qa[r], sbase + OFF_KV + st * KV_BYTES, bb, b2_reg,
-                                          kbm, lane, warp, acc[r], m[r], l[r]);
-      }
+      const uint32_t kbm = (1u << (L - NJ_FULL * BN)) - 1u;
+      run_compact_row_tile(NJ_FULL, true, kbm);
     }
   }
 
@@ -4952,7 +4993,9 @@ tc2_ta_oc_fwd_bm64_het_kernel(
     const bf* q, const bf* k, const bf* v, const bf* bias, bf* o, float* lse, int L, int L_b = 0) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sbase = smem_u32(smem_raw);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const int h = blockIdx.x, gi = blockIdx.y;
   const int nfull = L >> 6;
   // Launch fringe FIRST (blockIdx.z == 0) so it overlaps main Wave 1+2 with zero tail!
@@ -5052,53 +5095,43 @@ tc2_ta_oc_fwd_bm64_het_kernel(
     for (int i = 0; i < 4; ++i) acc[r][i][0] = acc[r][i][1] = acc[r][i][2] = acc[r][i][3] = 0.f;
   }
   using G = tc2_ta_oc_core::FwdOptCfg<64, 2, NKV, 4, true, USE_B2_SMEM, true, true, 1>;
-  for (int j = 0; j < NJ_FULL; ++j) {
+  auto run_het_row_tile = [&](int k_tile, bool is_tail, uint32_t key_mask) {
 #pragma unroll
-    for (int r = 0; r < R; ++r) {
-      const int s = j * R + r, st = s % NKV;
+    for (int row_i = 0; row_i < R; ++row_i) {
+      const int seq_step = k_tile * R + row_i;
+      const int ring_slot = seq_step % NKV;
       cp_async_wait<NKV - 2>();
       __syncthreads();
-      issue_s(s + NKV - 1);
-      const uint32_t bb = sbase + OFF_B + (j % NB) * B_BYTES;
+      issue_s(seq_step + NKV - 1);
+      const uint32_t bb = sbase + OFF_B + (k_tile % NB) * B_BYTES;
       if constexpr (!USE_B2_SMEM) {
-        if (r == 0) {
+        if (row_i == 0) {
 #pragma unroll
           for (int nt = 0; nt < 4; ++nt) {
             const uint32_t u0 = lds32_v(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
             const uint32_t u1 = lds32_v(bb + swz32(warp * 16 + (lane >> 2) + 8, nt) + (lane & 3) * 4);
-            b2_reg[nt][0] = __fmul_rn(bf16lo(u0), kLog2E); b2_reg[nt][1] = __fmul_rn(bf16hi(u0), kLog2E);
-            b2_reg[nt][2] = __fmul_rn(bf16lo(u1), kLog2E); b2_reg[nt][3] = __fmul_rn(bf16hi(u1), kLog2E);
+            b2_reg[nt][0] = __fmul_rn(bf16lo(u0), kLog2E);
+            b2_reg[nt][1] = __fmul_rn(bf16hi(u0), kLog2E);
+            b2_reg[nt][2] = __fmul_rn(bf16lo(u1), kLog2E);
+            b2_reg[nt][3] = __fmul_rn(bf16hi(u1), kLog2E);
           }
         }
       }
-      tc2_ta_oc_core::fwd_step_opt<G, false, false>(kScl32, qa[r], sbase + OFF_KV + st * KV_BYTES, bb, b2_reg,
-                                             0xffffffffu, lane, warp, acc[r], m[r], l[r]);
+      if (is_tail) {
+        tc2_ta_oc_core::fwd_step_opt<G, true, false>(kScl32, qa[row_i], sbase + OFF_KV + ring_slot * KV_BYTES, bb, b2_reg,
+                                                     key_mask, lane, warp, acc[row_i], m[row_i], l[row_i]);
+      } else {
+        tc2_ta_oc_core::fwd_step_opt<G, false, false>(kScl32, qa[row_i], sbase + OFF_KV + ring_slot * KV_BYTES, bb, b2_reg,
+                                                      0xffffffffu, lane, warp, acc[row_i], m[row_i], l[row_i]);
+      }
     }
+  };
+  for (int j = 0; j < NJ_FULL; ++j) {
+    run_het_row_tile(j, false, 0xffffffffu);
   }
   if (NJ_FULL < NJ) {
-    const int j = NJ_FULL;
-    const uint32_t kbm = (1u << (L - j * BN)) - 1u;
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-      const int s = j * R + r, st = s % NKV;
-      cp_async_wait<NKV - 2>();
-      __syncthreads();
-      issue_s(s + NKV - 1);
-      const uint32_t bb = sbase + OFF_B + (j % NB) * B_BYTES;
-      if constexpr (!USE_B2_SMEM) {
-        if (r == 0) {
-#pragma unroll
-          for (int nt = 0; nt < 4; ++nt) {
-            const uint32_t u0 = lds32_v(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
-            const uint32_t u1 = lds32_v(bb + swz32(warp * 16 + (lane >> 2) + 8, nt) + (lane & 3) * 4);
-            b2_reg[nt][0] = __fmul_rn(bf16lo(u0), kLog2E); b2_reg[nt][1] = __fmul_rn(bf16hi(u0), kLog2E);
-            b2_reg[nt][2] = __fmul_rn(bf16lo(u1), kLog2E); b2_reg[nt][3] = __fmul_rn(bf16hi(u1), kLog2E);
-          }
-        }
-      }
-      tc2_ta_oc_core::fwd_step_opt<G, true, false>(kScl32, qa[r], sbase + OFF_KV + st * KV_BYTES, bb, b2_reg,
-                                            kbm, lane, warp, acc[r], m[r], l[r]);
-    }
+    const uint32_t kbm = (1u << (L - NJ_FULL * BN)) - 1u;
+    run_het_row_tile(NJ_FULL, true, kbm);
   }
   const int g8 = lane >> 2, q4 = lane & 3;
   const unsigned qmask = 0xfu << (threadIdx.x & 28u);
@@ -5671,12 +5704,9 @@ tc2_ta_oc_b3_fused_kernel(const B3FusedParams p) {
         const uint32_t gw[4] = {gu.x, gu.y, gu.z, gu.w};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          const float da0 = acc[4 * ogi + j][2 * hh], da1 = acc[4 * ogi + j][2 * hh + 1];
-          const float o0 = bf16lo(ow[j]), o1 = bf16hi(ow[j]);
-          const float s0 = sigmoid(bf16lo(gw[j])), s1 = sigmoid(bf16hi(gw[j]));
-          d_o[j] = pack_bf16(da0 * s0, da1 * s1);
-          d_g[j] = pack_bf16(da0 * o0 * (s0 * (1.f - s0)), da1 * o1 * (s1 * (1.f - s1)));
-          dl[hh] = fmaf(o0, bf16lo(d_o[j]), fmaf(o1, bf16hi(d_o[j]), dl[hh]));
+          tc2_ta_oc_core::eval_gate_bwd_pair(
+              acc[4 * ogi + j][2 * hh], acc[4 * ogi + j][2 * hh + 1],
+              bf16lo(ow[j]), bf16hi(ow[j]), gw[j], d_o[j], d_g[j], dl[hh]);
         }
       }
       const float dsum = quad_sum(dl[hh]);
@@ -6427,18 +6457,8 @@ TC2_OC_DEVI void fa32_step_v(
   float sacc[4][4];
 #pragma unroll
   for (int nt = 0; nt < 4; ++nt) sacc[nt][0] = sacc[nt][1] = sacc[nt][2] = sacc[nt][3] = 0.f;
-#pragma unroll
-  for (int pp = 0; pp < 2; ++pp) {
-#pragma unroll
-    for (int ks = 0; ks < 2; ++ks) {
-      uint32_t kb[4];
-      ldsm_x4(kb, kbase + swz32(16 * pp + 8 * ((lane >> 4) & 1) + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
-      mma16816(sacc[2 * pp], qa[ks], kb[0], kb[1]);
-      mma16816(sacc[2 * pp + 1], qa[ks], kb[2], kb[3]);
-    }
-  }
+  tc2_ta_oc_core::score_qk_16x32(sacc, qa, kbase, lane);
   float mx[2] = {-INFINITY, -INFINITY};
-  [[maybe_unused]] const uint32_t sh = kbm >> (2 * q4);
 #pragma unroll
   for (int nt = 0; nt < 4; ++nt) {
     const uint32_t u0 = lds32_v(bb + swz32(qh * 16 + g8, nt) + q4 * 4);
@@ -6448,11 +6468,7 @@ TC2_OC_DEVI void fa32_step_v(
     sacc[nt][2] = fmaf(sacc[nt][2], kScl32, __fmul_rn(bf16lo(u1), kLog2E));
     sacc[nt][3] = fmaf(sacc[nt][3], kScl32, __fmul_rn(bf16hi(u1), kLog2E));
     if constexpr (MK) {
-      const bool k0 = ((sh >> (8 * nt)) & 1u) != 0, k1 = ((sh >> (8 * nt + 1)) & 1u) != 0;
-      sacc[nt][0] = k0 ? sacc[nt][0] : -INFINITY;
-      sacc[nt][2] = k0 ? sacc[nt][2] : -INFINITY;
-      sacc[nt][1] = k1 ? sacc[nt][1] : -INFINITY;
-      sacc[nt][3] = k1 ? sacc[nt][3] : -INFINITY;
+      tc2_ta_oc_core::apply_key_mask_pair(sacc[nt], kbm, q4, nt);
     }
     mx[0] = fmaxf(mx[0], fmaxf(sacc[nt][0], sacc[nt][1]));
     mx[1] = fmaxf(mx[1], fmaxf(sacc[nt][2], sacc[nt][3]));
@@ -7001,12 +7017,9 @@ tc2_ta_oc_b3_persist_kernel(const B3FusedParams p) {
           const uint32_t gw[4] = {gu.x, gu.y, gu.z, gu.w};
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
-            const float da0 = acc[4 * ogi + j][2 * hh], da1 = acc[4 * ogi + j][2 * hh + 1];
-            const float o0 = bf16lo(ow[j]), o1 = bf16hi(ow[j]);
-            const float s0 = sigmoid(bf16lo(gw[j])), s1 = sigmoid(bf16hi(gw[j]));
-            d_o[j] = pack_bf16(da0 * s0, da1 * s1);
-            d_g[j] = pack_bf16(da0 * o0 * (s0 * (1.f - s0)), da1 * o1 * (s1 * (1.f - s1)));
-            dl[hh] = fmaf(o0, bf16lo(d_o[j]), fmaf(o1, bf16hi(d_o[j]), dl[hh]));
+            tc2_ta_oc_core::eval_gate_bwd_pair(
+                acc[4 * ogi + j][2 * hh], acc[4 * ogi + j][2 * hh + 1],
+                bf16lo(ow[j]), bf16hi(ow[j]), gw[j], d_o[j], d_g[j], dl[hh]);
           }
         }
         const float dsum = quad_sum(dl[hh]);

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Internal ESMC-300M / ESMC-600M / ESMC-6B / ESM2-3B Transformer engine API and
 // single-source-of-truth 256B-aligned slab, compact/resident tape, and

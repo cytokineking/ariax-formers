@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Standalone C/C++20 ABI and header for Wave 16-E ecosystem kernels:
 //   1. afm_eco_axial_rope3d_fwd / afm_eco_axial_rope3d_bwd

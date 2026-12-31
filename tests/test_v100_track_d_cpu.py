@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Track D (v1.0.0) tests for Apple Silicon JAX Metal & PyTorch MPS backends.
 
@@ -155,8 +155,8 @@ def test_missing_fbc_abi_pre_jax_eliminates_flip_and_install_loop(
         assert "pip install -U 'ariax-formers[metal]'" not in hint
         assert "public PyPI" in hint
         assert "metaljax_fbc_kernels_abi" in hint
-        assert "Baseline JAX" in hint
-        assert "AFM_MPS_EXPERIMENTAL=1" in hint
+        assert "Generic JAX still runs on Metal" in hint
+        assert "AFM_MPS=0" in hint
 
     # Loaded plugin missing ABI also omits ariax-formers[metal] from missing_extras.
     with (
@@ -172,7 +172,7 @@ def test_missing_fbc_abi_pre_jax_eliminates_flip_and_install_loop(
         assert hw_loaded["reason"] == "missing_metaljax_fbc_kernels_abi"
         assert hw_loaded["missing_extras"] == ["metaljax"]
         assert "ariax-formers[metal]" not in hw_loaded["missing_extras"]
-        assert hw_loaded["install_hint"] and "AFM_MPS_EXPERIMENTAL=1" in hw_loaded["install_hint"]
+        assert hw_loaded["install_hint"] and "AFM_MPS=0" in hw_loaded["install_hint"]
 
 
 def test_real_metaljax_on_disk_abi_check_without_jax_import() -> None:
@@ -320,7 +320,7 @@ def test_metal_layernorm_forward_stock_haiku_and_af2_subclass(monkeypatch: pytes
 # ---------------------------------------------------------------------------
 
 
-def test_is_mps_native_available_default_zero_eager_torch() -> None:
+def test_is_mps_native_available_default_zero_eager_torch(tmp_path: Path) -> None:
     sig = inspect.signature(mps_dispatch.is_mps_native_available)
     assert sig.parameters["require_experimental_flag"].default is True
 
@@ -335,15 +335,24 @@ class _BlockTorch(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, _BlockTorch())
 from ariax_formers.metal import _mps_dispatch as md
+os.environ.pop("AFM_MPS", None)
 os.environ.pop("AFM_MPS_EXPERIMENTAL", None)
-assert md.is_mps_native_available() is False
+# Default-ON with empty cache dir & auto_build=False still pays zero eager torch import.
+assert md.mps_enabled() is True
+assert md.is_mps_native_available(auto_build=False) is False
+# Explicit opt-outs via AFM_MPS=0 and legacy AFM_MPS_EXPERIMENTAL=0 pay zero eager torch import.
+os.environ["AFM_MPS"] = "0"
+assert md.is_mps_native_available(auto_build=True) is False
+os.environ.pop("AFM_MPS", None)
 os.environ["AFM_MPS_EXPERIMENTAL"] = "0"
-assert md.is_mps_native_available() is False
+assert md.is_mps_native_available(auto_build=True) is False
 assert "torch" not in sys.modules
 print("ZERO_TORCH_OK")
 """
     env = dict(os.environ)
     env["PYTHONPATH"] = str(PY_ROOT)
+    env["AFM_CACHE_DIR"] = str(tmp_path / "empty_cache")
+    env.pop("AFM_MPS", None)
     env.pop("AFM_MPS_EXPERIMENTAL", None)
     proc = subprocess.run(
         [sys.executable, "-B", "-c", code],
@@ -360,31 +369,49 @@ def test_mps_build_digest_verified_discovery_and_air_unlink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AFM_CACHE_DIR", str(tmp_path))
+    fake_core_dir = tmp_path / "src" / "metal_core"
+    fake_core_dir.mkdir(parents=True, exist_ok=True)
     fake_srcs = {}
-    for name in ("abi_header", "kernels_metal", "core_mm", "bridge_mm"):
-        p = tmp_path / "src" / f"{name}.txt"
-        p.parent.mkdir(parents=True, exist_ok=True)
+    for name in ("abi_header", "kernels_metal", "core_mm", "caps_mm", "bridge_mm"):
+        p = fake_core_dir / f"{name}.txt"
         p.write_text(f"source:{name}", encoding="utf-8")
         fake_srcs[name] = p
+    for rel_src in mps_build._CORE_SOURCES:
+        if rel_src.startswith(f"{mps_build._ENGINE_SUBDIR_NAME}/"):
+            p = fake_core_dir / rel_src
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"source:{rel_src}", encoding="utf-8")
+            fake_srcs[rel_src] = p
 
     monkeypatch.setattr(mps_build, "metal_source_files", lambda: fake_srcs)
-    monkeypatch.setattr(
-        mps_build,
-        "probe_metal_toolchain",
-        lambda: {
-            "is_macos_arm64": True,
-            "clangxx": "/usr/bin/clang++",
-            "metal": "/usr/bin/metal",
-            "metallib": "/usr/bin/metallib",
-            "aot_metallib_supported": True,
-            "runtime_source_supported": True,
-        },
-    )
+    core_flags = mps_build._core_compile_flags(werror=True)
+    fake_tc = {
+        "is_macos_arm64": True,
+        "clangxx": "/usr/bin/clang++",
+        "clangxx_version": "Apple clang version 17.0.0",
+        "sdk_version": "26.0",
+        "mac_version": "26.0",
+        "metal": "/usr/bin/metal",
+        "metallib": "/usr/bin/metallib",
+        "aot_metallib_supported": True,
+        "runtime_source_supported": True,
+    }
+    monkeypatch.setattr(mps_build, "probe_metal_toolchain", lambda: fake_tc)
 
     torch_ver = "2.16.0"
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
     os_rel = platform.release()
-    expected_digest = mps_build._compute_build_digest(fake_srcs, torch_ver, "metallib")
+    expected_digest = mps_build._compute_build_digest(
+        fake_srcs,
+        torch_ver,
+        "metallib",
+        compiler_path=fake_tc["clangxx"],
+        compiler_version=fake_tc["clangxx_version"],
+        mac_version=fake_tc["mac_version"],
+        sdk_version=fake_tc["sdk_version"],
+        compile_flags=core_flags,
+        werror=True,
+    )
 
     # 1. Arbitrary unrelated cache directory (old broad-glob trap) must be rejected.
     stale_dir = tmp_path / "metal_mps" / f"m{mps_build.AFM_METAL_ABI_VERSION}_deadbeef"
@@ -400,6 +427,11 @@ def test_mps_build_digest_verified_discovery_and_air_unlink(
                 "torch_version": torch_ver,
                 "python_version": py_ver,
                 "os_release": os_rel,
+                "mac_version": fake_tc["mac_version"],
+                "sdk_version": fake_tc["sdk_version"],
+                "compiler_path": fake_tc["clangxx"],
+                "compiler_version": fake_tc["clangxx_version"],
+                "compile_flags": list(core_flags),
                 "machine": platform.machine(),
                 "sys_platform": sys.platform,
             }
@@ -421,6 +453,11 @@ def test_mps_build_digest_verified_discovery_and_air_unlink(
         "torch_version": torch_ver,
         "python_version": py_ver,
         "os_release": os_rel,
+        "mac_version": fake_tc["mac_version"],
+        "sdk_version": fake_tc["sdk_version"],
+        "compiler_path": fake_tc["clangxx"],
+        "compiler_version": fake_tc["clangxx_version"],
+        "compile_flags": list(core_flags),
         "machine": platform.machine(),
         "sys_platform": sys.platform,
     }
@@ -429,6 +466,8 @@ def test_mps_build_digest_verified_discovery_and_air_unlink(
         ("python_version", "3.9"),
         ("os_release", "99.0.0"),
         ("shader_mode", "source"),
+        ("compiler_version", "other"),
+        ("sdk_version", "0.0"),
     ):
         bad_m = dict(base_manifest, **{bad_key: bad_val})
         (good_dir / mps_build._MANIFEST_NAME).write_text(json.dumps(bad_m), encoding="utf-8")
@@ -473,10 +512,24 @@ def test_dispatch_converted_module_auto_build_opt_in_and_flash_ipa_eps_alias(
 
     monkeypatch.setattr(mps_dispatch, "_get_ext", _fake_get_ext)
     monkeypatch.delenv("AFM_DISABLE", raising=False)
+    monkeypatch.delenv("AFM_MPS", raising=False)
     monkeypatch.delenv("AFM_MPS_EXPERIMENTAL", raising=False)
     monkeypatch.delenv("AFM_BACKEND", raising=False)
+    # Default-ON auto mode allows on-demand auto_build on MPS tensors.
     assert mps_dispatch.dispatch_converted_module(None, "pair_only", object(), {}) is None
 
+    monkeypatch.setenv("AFM_MPS", "0")
+    assert mps_dispatch.dispatch_converted_module(None, "pair_only", object(), {}) is None
+
+    monkeypatch.delenv("AFM_MPS")
+    monkeypatch.setenv("AFM_MPS_EXPERIMENTAL", "0")
+    assert mps_dispatch.dispatch_converted_module(None, "pair_only", object(), {}) is None
+
+    monkeypatch.delenv("AFM_MPS_EXPERIMENTAL")
+    monkeypatch.setenv("AFM_BACKEND", "cpu")
+    assert mps_dispatch.dispatch_converted_module(None, "pair_only", object(), {}) is None
+
+    monkeypatch.delenv("AFM_BACKEND")
     monkeypatch.setenv("AFM_MPS_EXPERIMENTAL", "1")
     assert mps_dispatch.dispatch_converted_module(None, "pair_only", object(), {}) is None
 
@@ -484,7 +537,10 @@ def test_dispatch_converted_module_auto_build_opt_in_and_flash_ipa_eps_alias(
     monkeypatch.setenv("AFM_BACKEND", "metal")
     assert mps_dispatch.dispatch_converted_module(None, "pair_only", object(), {}) is None
 
-    assert seen_auto_build == [False, True, True]
+    monkeypatch.setenv("AFM_MPS", "0")
+    assert mps_dispatch.dispatch_converted_module(None, "pair_only", object(), {}) is None
+
+    assert seen_auto_build == [True, False, False, False, True, True, False]
 
     # flash_ipa_fwd eps alias forwards cleanly to ext.flash_ipa_fwd norm_eps arg.
     captured_eps: list[float] = []

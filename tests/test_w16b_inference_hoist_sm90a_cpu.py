@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU verification suite for Track W16-B:
   1. ParentBiasHoistScope & PairBiasHoistCache parent-scope keying across mock
      OpenDDE-v2, Protenix, and Boltz-2 DiffusionModules (199/200 hits, mutation
@@ -646,7 +646,7 @@ def test_source_audits_common_zero_wgmma_and_sm90a_guards() -> None:
     for label, txt in (("pf_wide_diff_sm90a.cuh", sm90_cuh), ("pf_wide_diff_sm90a_tu.cu", sm90_cu)):
         head = "\n".join(txt.splitlines()[:3])
         assert "Copyright (c) 2026 Ariax Bio, LLC. All rights reserved." in head, label
-        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1" in head, label
+        assert "SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2" in head, label
 
     # 3. Strict Hopper arch guard wraps every wgmma / cp.async.bulk.tensor instruction in sm90a/.
     guard_pat = "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && (__CUDA_ARCH__ < 1000)"

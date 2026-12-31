@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Mega-Fused Exact-IEEE-FP32 CUDA kernels for AF2-Multimer StructureModule & IPA (W5-SM).
 // - Zero raw cudaMalloc/cudaFree/cublasCreate; zero atomics; strictly deterministic.

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 AND MIT
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 AND MIT
 //
 // W10-TA-FA3 / W12-2 / W13-1 (B2 Winners Only): Exact 16-Bit BF16 Hopper sm_90a TriAttn B2
 //   (C=128, NH=4, D=32, FP32 dBias, zero FP8, zero cluster=4, zero cudaMalloc, kMaxL=2048).
@@ -124,37 +124,49 @@ inline cudaError_t ensure_smem(Fn kernel, int bytes, cudaStream_t stream = nullp
   return cudaSuccess;
 }
 
-template <int R>
+template <int Rank>
 inline bool make_map(
-    CUtensorMap* out, const void* base,
-    const uint64_t (&dims)[R], const uint64_t (&strides_el)[R - 1],
-    const uint32_t (&box)[R], CUtensorMapSwizzle sw, const char* what,
-    CUtensorMapDataType dt = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, int esize = 2) {
-  alignas(64) CUtensorMap m{};
-  uint64_t gstride[R > 1 ? R - 1 : 1];
-  for (int i = 0; i < R - 1; ++i) gstride[i] = strides_el[i] * static_cast<uint64_t>(esize);
-  uint32_t estride[R];
-  uint64_t gdim[R];
-  uint32_t bdim[R];
-  for (int i = 0; i < R; ++i) {
-    estride[i] = 1;
-    gdim[i] = dims[i];
-    bdim[i] = box[i];
-  }
-  auto fn = tma_encoder();
-  if (!fn) {
-    fprintf(stderr, "sm90a_fa3 ta: cuTensorMapEncodeTiled unavailable (%s)\n", what);
+    CUtensorMap* dst_map,
+    const void* tensor_ptr,
+    const uint64_t (&shape_el)[Rank],
+    const uint64_t (&stride_el)[Rank - 1],
+    const uint32_t (&tile_el)[Rank],
+    CUtensorMapSwizzle swizzle,
+    const char* label,
+    CUtensorMapDataType dtype = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+    int elem_bytes = 2) {
+  auto encode_fn = tma_encoder();
+  if (encode_fn == nullptr) {
+    fprintf(stderr, "sm90a_fa3 ta: cuTensorMapEncodeTiled unavailable (%s)\n", label);
     return false;
   }
-  CUresult r = fn(
-      &m, dt, R, const_cast<void*>(base), gdim, gstride, bdim, estride,
-      CU_TENSOR_MAP_INTERLEAVE_NONE, sw, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  if (r != CUDA_SUCCESS) {
-    fprintf(stderr, "sm90a_fa3 ta: cuTensorMapEncodeTiled(%s) failed: %d\n", what, static_cast<int>(r));
+  constexpr int kStrideCount = (Rank > 1) ? (Rank - 1) : 1;
+  uint64_t global_dim[Rank];
+  uint32_t box_dim[Rank];
+  uint32_t elem_stride[Rank];
+  uint64_t byte_stride[kStrideCount];
+  for (int axis = 0; axis < Rank; ++axis) {
+    global_dim[axis] = shape_el[axis];
+    box_dim[axis] = tile_el[axis];
+    elem_stride[axis] = 1u;
+  }
+  const uint64_t eb = static_cast<uint64_t>(elem_bytes);
+  for (int axis = 0; axis < Rank - 1; ++axis) {
+    byte_stride[axis] = stride_el[axis] * eb;
+  }
+  alignas(64) CUtensorMap desc{};
+  const auto interleave = CU_TENSOR_MAP_INTERLEAVE_NONE;
+  const auto l2_promo = CU_TENSOR_MAP_L2_PROMOTION_L2_256B;
+  const auto oob_fill = CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE;
+  const CUresult st = encode_fn(
+      &desc, dtype, Rank, const_cast<void*>(tensor_ptr),
+      global_dim, byte_stride, box_dim, elem_stride,
+      interleave, swizzle, l2_promo, oob_fill);
+  if (st != CUDA_SUCCESS) {
+    fprintf(stderr, "sm90a_fa3 ta: cuTensorMapEncodeTiled(%s) failed: %d\n", label, static_cast<int>(st));
     return false;
   }
-  *out = m;
+  *dst_map = desc;
   return true;
 }
 
@@ -335,20 +347,40 @@ __device__ __forceinline__ bool row_has_nonfin_u64(uint32_t sL_addr, uint32_t sD
                    ((d0 & 0x7F800000u) == 0x7F800000u) || ((d1 & 0x7F800000u) == 0x7F800000u);
   return __any_sync(0xFFFFFFFFu, bad) != 0;
 }
-__device__ __forceinline__ uint4 quad_transpose_m(const uint32_t (&in)[4], int lane) {
-  const int t4 = lane & 3;
-  uint32_t outw[4];
+__device__ __forceinline__ uint4 quad_transpose_m(const uint32_t (&src)[4], int lane) {
+  const int row = lane & 3;
+  const int quad_base = lane & ~3;
+  const uint32_t quad_mask = 0xfu << quad_base;
+  uint32_t dst[4];
 #pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const int sidx = (t4 - k) & 3, didx = (t4 + k) & 3;
-    uint32_t send = in[0];
-#pragma unroll
-    for (int i = 1; i < 4; ++i) send = (sidx == i) ? in[i] : send;
-    const uint32_t recv = __shfl_sync(0xfu << (lane & ~3), send, (lane & ~3) | didx);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) if (didx == i) outw[i] = recv;
+  for (int step = 0; step < 4; ++step) {
+    const int src_reg = (row - step) & 3;
+    const int col = (row + step) & 3;
+    const uint32_t tx = (src_reg == 0) ? src[0] : ((src_reg == 1) ? src[1] : ((src_reg == 2) ? src[2] : src[3]));
+    const uint32_t rx = (step == 0) ? tx : __shfl_sync(quad_mask, tx, quad_base | col);
+    if (col == 0) dst[0] = rx;
+    else if (col == 1) dst[1] = rx;
+    else if (col == 2) dst[2] = rx;
+    else dst[3] = rx;
   }
-  return make_uint4(outw[0], outw[1], outw[2], outw[3]);
+  return make_uint4(dst[0], dst[1], dst[2], dst[3]);
+}
+__device__ __forceinline__ void load_bias_tile_transposed_f32(
+    uint32_t bt_addr, int tq, int tch, float (&dst)[32]) {
+#pragma unroll
+  for (int blk = 0; blk < 4; ++blk) {
+    const int row = blk * 16 + tq;
+    const uint32_t swz_off = static_cast<uint32_t>(tch ^ (row & 7)) << 4;
+    uint32_t packed[4];
+    ldsm_x4_t(bt_addr + static_cast<uint32_t>(row) * 128u + swz_off, packed);
+    const int dst_base = blk * 8;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const float2 vals = bf2f(packed[p]);
+      dst[dst_base + 2 * p] = vals.x;
+      dst[dst_base + 2 * p + 1] = vals.y;
+    }
+  }
 }
 __device__ __forceinline__ uint32_t sw64_off(uint32_t base, int row, int c16) {
   return base + static_cast<uint32_t>(row) * 64u + (static_cast<uint32_t>(c16 ^ ((row >> 1) & 3)) << 4);
@@ -558,13 +590,13 @@ template <int QT_TAIL, bool HAS_DEAD = false>
 __global__ void __launch_bounds__(256, 1) fa3_b2_kr2_bk128_kernel(
     int L, int lse_ld, int kg_total, int qt_full, int rem_q, int ntasks,
     float scl, float scale,
-    const __grid_constant__ CUtensorMap qmap,
-    const __grid_constant__ CUtensorMap dmap,
-    const __grid_constant__ CUtensorMap kmap,
-    const __grid_constant__ CUtensorMap vmap,
-    const __grid_constant__ CUtensorMap bmap,
-    const __grid_constant__ CUtensorMap dbmap,
-    const __grid_constant__ CUtensorMap dqmap,
+    const __grid_constant__ CUtensorMap tma_q,
+    const __grid_constant__ CUtensorMap tma_d,
+    const __grid_constant__ CUtensorMap tma_k,
+    const __grid_constant__ CUtensorMap tma_v,
+    const __grid_constant__ CUtensorMap tma_b,
+    const __grid_constant__ CUtensorMap tma_db,
+    const __grid_constant__ CUtensorMap tma_dq,
     const float* __restrict__ LSE,
     const float* __restrict__ DELTA,
     const uint8_t* __restrict__ MASK,
@@ -620,8 +652,8 @@ __global__ void __launch_bounds__(256, 1) fa3_b2_kr2_bk128_kernel(
       expect_tx(qdf(s), static_cast<uint32_t>(KR * (2 * QT + 2 * lb)));
       for (int r = 0; r < KR; ++r) {
         const int n = min(g * KR + r, L - 1);
-        load_3d(&qmap, sQ(s, r), qdf(s), h * D, qt * BQ, n);
-        load_3d(&dmap, sD(s, r), qdf(s), h * D, qt * BQ, n);
+        load_3d(&tma_q, sQ(s, r), qdf(s), h * D, qt * BQ, n);
+        load_3d(&tma_d, sD(s, r), qdf(s), h * D, qt * BQ, n);
         const long li = (static_cast<long>(n) * NH + h) * lse_ld + qt * BQ;
         load_1d_bulk(sL(s, r), LSE + li, lb, qdf(s));
         load_1d_bulk(sDl(s, r), DELTA + li, lb, qdf(s));
@@ -631,7 +663,7 @@ __global__ void __launch_bounds__(256, 1) fa3_b2_kr2_bk128_kernel(
   auto fire_b = [&](int h, int kt, int qt, int d) {
     if (T == 0 && kt * 64 < L) {
       expect_tx(bfb(w, d), BT);
-      load_3d(&bmap, sB(w, d), bfb(w, d), kt * 64, qt * BQ, h);
+      load_3d(&tma_b, sB(w, d), bfb(w, d), kt * 64, qt * BQ, h);
     }
   };
 
@@ -672,8 +704,8 @@ __global__ void __launch_bounds__(256, 1) fa3_b2_kr2_bk128_kernel(
         const int n = min(g * KR + r, L - 1);
         for (int ww = 0; ww < 2; ++ww) {
           const int kk = min(kg * 2 + ww, (L - 1) / 64);
-          load_3d(&kmap, sK(r, ww), kvf, h * D, kk * 64, n);
-          load_3d(&vmap, sV(r, ww), kvf, h * D, kk * 64, n);
+          load_3d(&tma_k, sK(r, ww), kvf, h * D, kk * 64, n);
+          load_3d(&tma_v, sV(r, ww), kvf, h * D, kk * 64, n);
         }
       }
     }
@@ -847,8 +879,8 @@ __global__ void __launch_bounds__(256, 1) fa3_b2_kr2_bk128_kernel(
         }
         fence_proxy_async(); named_sync(1 + w, 128);
         if (T == 0) {
-          reduce_add_3d(&dbmap, dbb, kt * 64, qt * BQ, h);
-          if (two_k) reduce_add_3d(&dbmap, dbb + 8192, kt * 64 + 32, qt * BQ, h);
+          reduce_add_3d(&tma_db, dbb, kt * 64, qt * BQ, h);
+          if (two_k) reduce_add_3d(&tma_db, dbb + 8192, kt * 64 + 32, qt * BQ, h);
           bulk_commit();
         }
         if (ds) db_in1 = true; else db_in0 = true;
@@ -906,8 +938,8 @@ __global__ void __launch_bounds__(256, 1) fa3_b2_kr2_bk128_kernel(
       }
       fence_proxy_async(); __syncthreads();
       if (tid == 0) {
-        if (rl0) reduce_add_3d(&dqmap, sDQ(ds, 0), h * D, qt * BQ, g * KR);
-        if (rl1) reduce_add_3d(&dqmap, sDQ(ds, 1), h * D, qt * BQ, g * KR + 1);
+        if (rl0) reduce_add_3d(&tma_dq, sDQ(ds, 0), h * D, qt * BQ, g * KR);
+        if (rl1) reduce_add_3d(&tma_dq, sDQ(ds, 1), h * D, qt * BQ, g * KR + 1);
         bulk_commit();
       }
       if (ds) dq_in1 = true; else dq_in0 = true;
@@ -1037,8 +1069,8 @@ __global__ void __launch_bounds__(256, 1) fa3_b2_kr2_bk128_kernel(
         }
         fence_proxy_async(); named_sync(1 + w, 128);
         if (T == 0) {
-          reduce_add_3d(&dbmap, dbb, kt * 64, qt * BQ, h);
-          if (two_k) reduce_add_3d(&dbmap, dbb + 8192, kt * 64 + 32, qt * BQ, h);
+          reduce_add_3d(&tma_db, dbb, kt * 64, qt * BQ, h);
+          if (two_k) reduce_add_3d(&tma_db, dbb + 8192, kt * 64 + 32, qt * BQ, h);
           bulk_commit();
         }
         if (ds) db_in1 = true; else db_in0 = true;
@@ -1075,8 +1107,8 @@ __global__ void __launch_bounds__(256, 1) fa3_b2_kr2_bk128_kernel(
       }
       fence_proxy_async(); __syncthreads();
       if (tid == 0) {
-        if (rl0) reduce_add_3d(&dqmap, sDQ(ds, 0), h * D, qt * BQ, g * KR);
-        if (rl1) reduce_add_3d(&dqmap, sDQ(ds, 1), h * D, qt * BQ, g * KR + 1);
+        if (rl0) reduce_add_3d(&tma_dq, sDQ(ds, 0), h * D, qt * BQ, g * KR);
+        if (rl1) reduce_add_3d(&tma_dq, sDQ(ds, 1), h * D, qt * BQ, g * KR + 1);
         bulk_commit();
       }
       if (ds) dq_in1 = true; else dq_in0 = true;
@@ -1146,13 +1178,13 @@ template <int QT_TAIL, bool HAS_DEAD = false>
 __global__ void __launch_bounds__(512, 1) fa3_b2_kr1_bk256_kernel(
     int L, int lse_ld, int qt_full, int rem_q, int ntasks,
     float scl, float scale,
-    const __grid_constant__ CUtensorMap qmap,
-    const __grid_constant__ CUtensorMap dmap,
-    const __grid_constant__ CUtensorMap kmap,
-    const __grid_constant__ CUtensorMap vmap,
-    const __grid_constant__ CUtensorMap bmap,
-    const __grid_constant__ CUtensorMap dbmap,
-    const __grid_constant__ CUtensorMap dqmap,
+    const __grid_constant__ CUtensorMap tma_q,
+    const __grid_constant__ CUtensorMap tma_d,
+    const __grid_constant__ CUtensorMap tma_k,
+    const __grid_constant__ CUtensorMap tma_v,
+    const __grid_constant__ CUtensorMap tma_b,
+    const __grid_constant__ CUtensorMap tma_db,
+    const __grid_constant__ CUtensorMap tma_dq,
     const float* __restrict__ LSE,
     const float* __restrict__ DELTA,
     const uint8_t* __restrict__ MASK,
@@ -1205,8 +1237,8 @@ __global__ void __launch_bounds__(512, 1) fa3_b2_kr1_bk256_kernel(
       const int qlen = min(BQ, L - qt * BQ);
       const uint32_t lb = static_cast<uint32_t>(((qlen + 3) & ~3) * 4);
       expect_tx(qdf(s), static_cast<uint32_t>(2 * QT + 2 * lb));
-      load_3d(&qmap, sQ(s), qdf(s), h * D, qt * BQ, n);
-      load_3d(&dmap, sD(s), qdf(s), h * D, qt * BQ, n);
+      load_3d(&tma_q, sQ(s), qdf(s), h * D, qt * BQ, n);
+      load_3d(&tma_d, sD(s), qdf(s), h * D, qt * BQ, n);
       const long li = (static_cast<long>(n) * NH + h) * lse_ld + qt * BQ;
       load_1d_bulk(sL(s), LSE + li, lb, qdf(s));
       load_1d_bulk(sDl(s), DELTA + li, lb, qdf(s));
@@ -1246,8 +1278,8 @@ __global__ void __launch_bounds__(512, 1) fa3_b2_kr1_bk256_kernel(
       expect_tx(kvf, KV_ALL);
       for (int ww = 0; ww < 4; ++ww) {
         const int kk = min(ww, (L - 1) / 64);
-        load_3d(&kmap, sK(ww), kvf, h * D, kk * 64, n);
-        load_3d(&vmap, sV(ww), kvf, h * D, kk * 64, n);
+        load_3d(&tma_k, sK(ww), kvf, h * D, kk * 64, n);
+        load_3d(&tma_v, sV(ww), kvf, h * D, kk * 64, n);
       }
     }
     fire_qd(n, h, 0, 0);
@@ -1267,7 +1299,7 @@ __global__ void __launch_bounds__(512, 1) fa3_b2_kr1_bk256_kernel(
 
     for (int qt = 0; qt < qt_full; ++qt) {
       const int ds = qt & 1, nds = ds ^ 1;
-      if (has_k && T == 0) { expect_tx(bfb(w), BT); load_3d(&bmap, sB(w), bfb(w), kt * 64, qt * BQ, h); }
+      if (has_k && T == 0) { expect_tx(bfb(w), BT); load_3d(&tma_b, sB(w), bfb(w), kt * 64, qt * BQ, h); }
       wait(qdf(ds), ds ? q_ph1 : q_ph0);
       if (ds) q_ph1 ^= 1; else q_ph0 ^= 1;
       if constexpr (HAS_DEAD) {
@@ -1297,14 +1329,7 @@ __global__ void __launch_bounds__(512, 1) fa3_b2_kr1_bk256_kernel(
           dks_p[384] = make_float4(dk[12], dk[13], dk[14], dk[15]);
         }
         float st_[32], dp[32];
-#pragma unroll
-        for (int i2 = 0; i2 < 4; ++i2) {
-          const int qr = 16 * i2 + tq; uint32_t r4[4];
-          ldsm_x4_t(bt + qr * 128 + ((tch ^ (qr & 7)) << 4), r4);
-          const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
-          st_[8 * i2 + 0] = a0.x; st_[8 * i2 + 1] = a0.y; st_[8 * i2 + 2] = a1.x; st_[8 * i2 + 3] = a1.y;
-          st_[8 * i2 + 4] = a2.x; st_[8 * i2 + 5] = a2.y; st_[8 * i2 + 6] = a3.x; st_[8 * i2 + 7] = a3.y;
-        }
+        load_bias_tile_transposed_f32(bt, tq, tch, st_);
         named_sync(1 + w, 128);
         wg_fence();
         mma_ss_n64<0, 0>(st_, desc_k64(sK(w)), desc_k64(sQ(ds)), 1u);
@@ -1403,8 +1428,8 @@ __global__ void __launch_bounds__(512, 1) fa3_b2_kr1_bk256_kernel(
         }
         fence_proxy_async(); named_sync(1 + w, 128);
         if (T == 0) {
-          reduce_add_3d(&dbmap, dbb, kt * 64, qt * BQ, h);
-          if (two_k) reduce_add_3d(&dbmap, dbb + 8192, kt * 64 + 32, qt * BQ, h);
+          reduce_add_3d(&tma_db, dbb, kt * 64, qt * BQ, h);
+          if (two_k) reduce_add_3d(&tma_db, dbb + 8192, kt * 64 + 32, qt * BQ, h);
           bulk_commit();
         }
         fl_db = true;
@@ -1457,7 +1482,7 @@ __global__ void __launch_bounds__(512, 1) fa3_b2_kr1_bk256_kernel(
       fence_proxy_async();
       __syncthreads();
       if (tid == 0) {
-        store_3d(&dqmap, sDQ(ds), h * D, qt * BQ, n);
+        store_3d(&tma_dq, sDQ(ds), h * D, qt * BQ, n);
         bulk_commit();
       }
       if (ds) fl_dq1 = true; else fl_dq0 = true;
@@ -1465,7 +1490,7 @@ __global__ void __launch_bounds__(512, 1) fa3_b2_kr1_bk256_kernel(
 
     if constexpr (HAS_TAIL) {
       const int qt = qt_full, ds = qt & 1, q_valid = rem_q;
-      if (has_k && T == 0) { expect_tx(bfb(w), BT); load_3d(&bmap, sB(w), bfb(w), kt * 64, qt * BQ, h); }
+      if (has_k && T == 0) { expect_tx(bfb(w), BT); load_3d(&tma_b, sB(w), bfb(w), kt * 64, qt * BQ, h); }
       wait(qdf(ds), ds ? q_ph1 : q_ph0);
       if (ds) q_ph1 ^= 1; else q_ph0 ^= 1;
       if constexpr (HAS_DEAD) {
@@ -1581,8 +1606,8 @@ __global__ void __launch_bounds__(512, 1) fa3_b2_kr1_bk256_kernel(
         }
         fence_proxy_async(); named_sync(1 + w, 128);
         if (T == 0) {
-          reduce_add_3d(&dbmap, dbb, kt * 64, qt * BQ, h);
-          if (two_k) reduce_add_3d(&dbmap, dbb + 8192, kt * 64 + 32, qt * BQ, h);
+          reduce_add_3d(&tma_db, dbb, kt * 64, qt * BQ, h);
+          if (two_k) reduce_add_3d(&tma_db, dbb + 8192, kt * 64 + 32, qt * BQ, h);
           bulk_commit();
         }
         fl_db = true;
@@ -1640,7 +1665,7 @@ __global__ void __launch_bounds__(512, 1) fa3_b2_kr1_bk256_kernel(
       fence_proxy_async();
       __syncthreads();
       if (tid == 0) {
-        store_3d(&dqmap, sDQ(ds), h * D, qt * BQ, n);
+        store_3d(&tma_dq, sDQ(ds), h * D, qt * BQ, n);
         bulk_commit();
       }
       if (ds) fl_dq1 = true; else fl_dq0 = true;
@@ -1945,15 +1970,15 @@ template <bool EDGE_MASK, bool HAS_DEAD = false>
 __global__ void __launch_bounds__(128, 2) fa3_b2_rs64_kernel(
     int L, int lse_ld, int nq_tiles, int n_splits,
     float scl, float scale,
-    const __grid_constant__ CUtensorMap qmap,
-    const __grid_constant__ CUtensorMap dmap,
-    const __grid_constant__ CUtensorMap kmap,
-    const __grid_constant__ CUtensorMap vmap,
-    const __grid_constant__ CUtensorMap bmap,
-    const __grid_constant__ CUtensorMap dbmap,
-    const __grid_constant__ CUtensorMap dqmap,
-    const __grid_constant__ CUtensorMap dkmap,
-    const __grid_constant__ CUtensorMap dvmap,
+    const __grid_constant__ CUtensorMap tma_q,
+    const __grid_constant__ CUtensorMap tma_d,
+    const __grid_constant__ CUtensorMap tma_k,
+    const __grid_constant__ CUtensorMap tma_v,
+    const __grid_constant__ CUtensorMap tma_b,
+    const __grid_constant__ CUtensorMap tma_db,
+    const __grid_constant__ CUtensorMap tma_dq,
+    const __grid_constant__ CUtensorMap tma_dk,
+    const __grid_constant__ CUtensorMap tma_dv,
     const float* __restrict__ LSE,
     const float* __restrict__ DELTA,
     const uint8_t* __restrict__ MASK) {
@@ -1994,7 +2019,7 @@ __global__ void __launch_bounds__(128, 2) fa3_b2_rs64_kernel(
   if constexpr (!HAS_DEAD) {
     fa3_b2_rs64_run<EDGE_MASK, false>(
         raw, sBase, L, lse_ld, n_start, n_end, q0, k0, h, scl, scale,
-        qmap, dmap, kmap, vmap, bmap, dbmap, dqmap, dkmap, dvmap, LSE, DELTA,
+        tma_q, tma_d, tma_k, tma_v, tma_b, tma_db, tma_dq, tma_dk, tma_dv, LSE, DELTA,
         nullptr, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
         T, wi, lane, t4, st_r, st_c8, q_r0, q_r1);
   } else {
@@ -2002,7 +2027,7 @@ __global__ void __launch_bounds__(128, 2) fa3_b2_rs64_kernel(
     if (!has_dead) {
       fa3_b2_rs64_run<EDGE_MASK, false>(
           raw, sBase, L, lse_ld, n_start, n_end, q0, k0, h, scl, scale,
-          qmap, dmap, kmap, vmap, bmap, dbmap, dqmap, dkmap, dvmap, LSE, DELTA,
+          tma_q, tma_d, tma_k, tma_v, tma_b, tma_db, tma_dq, tma_dk, tma_dv, LSE, DELTA,
           nullptr, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
           T, wi, lane, t4, st_r, st_c8, q_r0, q_r1);
     } else {
@@ -2014,7 +2039,7 @@ __global__ void __launch_bounds__(128, 2) fa3_b2_rs64_kernel(
       if ((q_m_lo | q_m_hi) == 0u || (k_m_lo | k_m_hi) == 0u) return;
       fa3_b2_rs64_run<EDGE_MASK, true>(
           raw, sBase, L, lse_ld, n_start, n_end, q0, k0, h, scl, scale,
-          qmap, dmap, kmap, vmap, bmap, dbmap, dqmap, dkmap, dvmap, LSE, DELTA,
+          tma_q, tma_d, tma_k, tma_v, tma_b, tma_db, tma_dq, tma_dk, tma_dv, LSE, DELTA,
           s_m, q_m_lo, q_m_hi, k_m_lo, k_m_hi,
           T, wi, lane, t4, st_r, st_c8, q_r0, q_r1);
     }

@@ -1,9 +1,13 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-"""Zero-patch PyTorch plugin for **Protenix v1 & v2**.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+"""Zero-patch PyTorch plugin for **Protenix v1 & v2** (and **DISCO**).
 
 Auto-detects **Protenix v1** (``C_z=128, H_tri=4, D_tri=32``) versus
 **Protenix v2** (``C_z=256, H_tri=8, D_tri=32``) directly from weight shapes.
+Also hooks **DISCO** (``disco.model.modules.*``), whose ``PairformerStack``,
+``DiffusionTransformer``, ``AtomTransformer``, and ``DiffusionModule`` /
+``JointDiffusionModule`` share the Protenix/AF3 module anatomy (with
+``default_kv_mode="none"`` on DISCO's self-KV ``AtomTransformer``).
 Supports both ``PairformerStack`` and ``MSAModule``, preserves ``state_dict()``
 and parameter identity verbatim, and fails open during training or autograd.
 """
@@ -76,6 +80,7 @@ from ariax_formers.plugins.boltz2 import (
     _infer_trans_factor,
     _invoke_orig_attr,
     _is_capturing_uncached,
+    _is_combined_all_valid_mask_flags,
     _is_pair_mask_supported_for_native,
     _is_swiglu_transition,
     _norm_has_offset,
@@ -195,7 +200,70 @@ _PX_MSA_DIRECT_CONTRACT = CallContract(
 
 _ORIGINAL_INST_FORWARDS: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 _AUTO_PATCHED_INSTANCES: weakref.WeakSet[Any] = weakref.WeakSet()
+_MODULE_CACHES: weakref.WeakKeyDictionary[Any, list[Any]] = weakref.WeakKeyDictionary()
+_KABSCH_ALIAS_MODULES: tuple[str, ...] = ("protenix.model.loss",)
+_KABSCH_WRAPPED_PAIRS: list[tuple[Any, Any]] = []
 _STATE_LOCK = threading.RLock()
+
+
+def _record_module_cache(mod: Any, cache_obj: Any) -> None:
+    if cache_obj is None:
+        return
+    with _STATE_LOCK:
+        caches = _MODULE_CACHES.get(mod)
+        if caches is None:
+            _MODULE_CACHES[mod] = [cache_obj]
+        elif all(existing is not cache_obj for existing in caches):
+            caches.append(cache_obj)
+
+
+def _evict_module_from_cache(cache_obj: Any, mod: Any) -> None:
+    if cache_obj is None:
+        return
+    evict_fn = getattr(cache_obj, "evict_module", None)
+    if callable(evict_fn):
+        evict_fn(mod, remove_hook=True)
+        return
+    inv_fn = getattr(cache_obj, "invalidate", None)
+    if callable(inv_fn):
+        inv_fn(mod)
+
+
+def _evict_module_caches(mod: Any, extra_caches: list[Any] | None = None) -> None:
+    seen: set[int] = set()
+    candidates: list[Any] = list(extra_caches) if extra_caches else []
+    try:
+        from ariax_formers.torch.weight_cache import GLOBAL_TORCH_SLAB_CACHE
+
+        candidates.append(GLOBAL_TORCH_SLAB_CACHE)
+    except ImportError:
+        pass
+    for cache_obj in candidates:
+        cid = id(cache_obj)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        _evict_module_from_cache(cache_obj, mod)
+    b2 = sys.modules.get("ariax_formers.plugins.boltz2")
+    if b2 is not None:
+        try:
+            proj_lock = getattr(b2, "_DIFF_PROJ_SLAB_LOCK", None)
+            proj_cache = getattr(b2, "_DIFF_PROJ_SLAB_CACHE", None)
+            if proj_cache is not None:
+                if proj_lock is not None:
+                    with proj_lock:
+                        proj_cache.pop(mod, None)
+                else:
+                    proj_cache.pop(mod, None)
+            hcache = getattr(b2, "_GLOBAL_PAIR_BIAS_CACHE", None)
+            fb_cls = getattr(b2, "_FallbackPairBiasHoistCache", None)
+            if hcache is not None and (fb_cls is None or not isinstance(hcache, fb_cls)):
+                hcache.reset(mod)
+            reset_runner = getattr(b2, "_reset_diff_graph_runner", None)
+            if callable(reset_runner):
+                reset_runner(mod)
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)
@@ -677,7 +745,7 @@ def _preflight_dict_msa_for_sampling(
 
     if grad_on and (msa_mask.requires_grad or pair_mask.requires_grad):
         return False, "mask_requires_grad"
-    if not _supported_batch_and_masks(z_in, msa_mask=msa_mask, pair_mask=pair_mask):
+    if msa_mask.ndim < 2 or not _supported_batch_and_masks(z_in, msa_mask=msa_mask, pair_mask=pair_mask):
         return False, "unsupported_batch_or_mask_shape"
     ok, acc_reason = _can_accelerate_module(mod, z_in, msa_mask, pair_mask)
     if not ok:
@@ -701,11 +769,15 @@ def _apply_or_decline_protenix_msa_configs(
     mod: Any,
     feats_eff: dict[str, Any],
     raw_n_msa: int,
+    *,
+    decline_nontrivial: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     """Honor real Protenix ``msa_configs`` sampling without corrupting rows or RNG.
 
     Returns ``(effective_feats, reason)``; ``effective_feats is None`` signals a
-    clean fail-open BEFORE consuming RNG.
+    clean fail-open BEFORE consuming RNG. When *decline_nontrivial* is True,
+    any non-identity sampling configuration declines without invoking the sampler
+    or consuming RNG.
     """
     import torch
 
@@ -741,6 +813,8 @@ def _apply_or_decline_protenix_msa_configs(
         return None, "invalid_msa_configs"
     if raw_n_msa > 4096:
         return None, "msa_too_large"
+    if decline_nontrivial:
+        return None, "mps_msa_sampling_unsupported"
     utils_mod = sys.modules.get("protenix.model.utils")
     sampler = getattr(utils_mod, "sample_msa_feature_dict_random_without_replacement", None)
     if not callable(sampler):
@@ -930,6 +1004,54 @@ def patch_module(
                     )
                     if not dtype_ok:
                         return _decline(op_name, dt_reason)
+                    if z_in.device.type == "mps":
+                        if self_mod.training or _autograd_active(torch):
+                            return _decline(op_name, "mps_training_or_grad_disabled")
+                        _mps_mask_flags, mps_mask_class = _resolve_op_mask_flags_and_class(
+                            pair_mask=pair_mask,
+                            pair_mask_was_none=pm_was_none,
+                            assume_all_valid_mask=assume_all_valid_mask,
+                            has_seq_mask=False,
+                            allow_separable_padded=False,
+                            allow_uncached_inference_scan=True,
+                        )
+                        if not _is_pair_mask_supported_for_native(mps_mask_class):
+                            return _decline(op_name, f"mask:{mps_mask_class}")
+                        try:
+                            from ariax_formers.metal import _mps_dispatch
+
+                            po_flags_m = slab_op_flags & ~int(
+                                OpFlag.SINGLE_APB | OpFlag.SINGLE_Q_BIAS | OpFlag.SINGLE_GO_BIAS
+                            )
+                            mps_res = _mps_dispatch.dispatch_plugin_pair_stack(
+                                "pair_only",
+                                self_mod,
+                                {
+                                    "z": z_in,
+                                    "pair_mask": pair_mask,
+                                    "return_none_s_tuple": bool(has_s_param),
+                                },
+                                weights=_extract_protenix_tensors(self_mod, spec, pair_only=True),
+                                n_blocks=spec.n_blocks,
+                                op_flags=po_flags_m,
+                                h_tri=spec.h_tri,
+                                d_tri=spec.d_tri,
+                                eps=spec.eps_norm,
+                                norm_has_offset=spec.norm_has_offset,
+                                attn_mask_bias=-1e9,
+                            )
+                        except Exception:
+                            mps_res = None
+                        if mps_res is None:
+                            return _decline(op_name, "mps_unsupported")
+                        if has_s_param and isinstance(mps_res, tuple) and len(mps_res) == 2:
+                            cand_m: Any = (None, _restore_tensor_dtype(mps_res[1], orig_z_dt))
+                        else:
+                            cand_m = _restore_tensor_dtype(mps_res, orig_z_dt)
+                        out_m = maybe_verify_output("protenix", op_name, self_mod, _orig_call_verify, cand_m)
+                        if not is_verify_declined("protenix", op_name, self_mod):
+                            record_dispatch("protenix", op_name, "mps")
+                        return out_m
                     eff_arch = _resolve_cuda_arch_for_device(z_in.device)
                     if eff_arch is None:
                         return _decline(op_name, "unsupported_cuda_arch")
@@ -1040,6 +1162,48 @@ def patch_module(
                 )
                 if not dtype_ok:
                     return _decline(op_name, dt_reason)
+                if z_in.device.type == "mps":
+                    if self_mod.training or _autograd_active(torch):
+                        return _decline(op_name, "mps_training_or_grad_disabled")
+                    _mps_mask_flags, mps_mask_class = _resolve_op_mask_flags_and_class(
+                        pair_mask=pair_mask,
+                        seq_mask=seq_mask,
+                        pair_mask_was_none=pm_was_none,
+                        seq_mask_was_none=sm_was_none,
+                        assume_all_valid_mask=assume_all_valid_mask,
+                        has_seq_mask=True,
+                        allow_uncached_inference_scan=True,
+                    )
+                    if not _is_pair_mask_supported_for_native(mps_mask_class):
+                        return _decline(op_name, f"mask:{mps_mask_class}")
+                    try:
+                        from ariax_formers.metal import _mps_dispatch
+
+                        mps_res = _mps_dispatch.dispatch_plugin_pair_stack(
+                            "pairformer",
+                            self_mod,
+                            {"s": s_in, "z": z_in, "pair_mask": pair_mask, "seq_mask": seq_mask},
+                            weights=_extract_protenix_tensors(self_mod, spec),
+                            n_blocks=spec.n_blocks,
+                            op_flags=slab_op_flags,
+                            h_tri=spec.h_tri,
+                            d_tri=spec.d_tri,
+                            h_s=spec.h_s,
+                            d_s=spec.d_s,
+                            eps=spec.eps_norm,
+                            norm_has_offset=spec.norm_has_offset,
+                            attn_mask_bias=-1e9,
+                        )
+                    except Exception:
+                        mps_res = None
+                    if mps_res is None:
+                        return _decline(op_name, "mps_unsupported")
+                    s_out_m = _restore_tensor_dtype(mps_res[0], orig_s_dt)
+                    z_out_m = _restore_tensor_dtype(mps_res[1], orig_z_dt)
+                    out_m = maybe_verify_output("protenix", op_name, self_mod, _orig_call_verify, (s_out_m, z_out_m))
+                    if not is_verify_declined("protenix", op_name, self_mod):
+                        record_dispatch("protenix", op_name, "mps")
+                    return out_m
                 eff_arch = _resolve_cuda_arch_for_device(z_in.device)
                 if eff_arch is None:
                     return _decline(op_name, "unsupported_cuda_arch")
@@ -1182,11 +1346,8 @@ def patch_module(
                 )
                 if not dtype_ok:
                     return _decline(op_name, dt_reason)
-                eff_arch = _resolve_cuda_arch_for_device(z_in.device)
-                if eff_arch is None:
-                    return _decline(op_name, "unsupported_cuda_arch")
                 feats_eff = dict(first_arg)
-                if raw_pm is not None and "pair_mask" not in feats_eff:
+                if raw_pm is not None and feats_eff.get("pair_mask") is None:
                     feats_eff["pair_mask"] = raw_pm
                 raw_msa = feats_eff.get("msa")
                 if not isinstance(raw_msa, torch.Tensor) or raw_msa.ndim not in (2, 3, 4):
@@ -1197,6 +1358,109 @@ def patch_module(
                 raw_n_msa = int(raw_msa.shape[-2]) if is_int_msa else int(raw_msa.shape[-3])
                 if raw_n_msa <= 0 or raw_n_msa > 4096 or (raw_n_msa * int(z_in.shape[-2])) > 2_097_152:
                     return _decline(op_name, "msa_too_large_or_empty")
+                if z_in.device.type == "mps":
+                    if (
+                        self_mod.training
+                        or _autograd_active(torch)
+                        or (
+                            bool(torch.is_grad_enabled())
+                            and (z_in.requires_grad or (isinstance(s_inputs, torch.Tensor) and s_inputs.requires_grad))
+                        )
+                    ):
+                        return _decline(op_name, "mps_training_or_grad_disabled")
+                    if bool(getattr(self_mod, "enable_msa_subsampling", False)):
+                        return _decline(op_name, "msa_subsampling_enabled")
+                    feats_sampled_m, samp_reason_m = _apply_or_decline_protenix_msa_configs(
+                        self_mod, feats_eff, raw_n_msa, decline_nontrivial=True
+                    )
+                    if feats_sampled_m is None:
+                        return _decline(op_name, samp_reason_m)
+                    pre_ok_m, pre_reason_m = _preflight_dict_msa_for_sampling(
+                        self_mod,
+                        feats_sampled_m,
+                        z_in,
+                        s_inputs,
+                        raw_n_msa,
+                        msa_proj_names=("linear_no_bias_m", "msa_proj"),
+                        s_proj_names=("linear_no_bias_s", "s_proj"),
+                        subsample_flag_attr="enable_msa_subsampling",
+                        assume_all_valid_mask=assume_all_valid_mask,
+                    )
+                    if not pre_ok_m:
+                        return _decline(op_name, pre_reason_m)
+                    prep_m = _prepare_dict_msa_inputs(
+                        self_mod,
+                        feats_sampled_m,
+                        z_in,
+                        s_inputs,
+                        msa_proj_names=("linear_no_bias_m", "msa_proj"),
+                        s_proj_names=("linear_no_bias_s", "s_proj"),
+                        subsample_flag_attr="enable_msa_subsampling",
+                        subsample_size_attr="msa_sample_size",
+                    )
+                    if prep_m is None:
+                        return _decline(op_name, "msa_dict_prep_declined")
+                    m_m, mm_m, pm_m, mm_none_m, pm_none_m = prep_m
+                    if m_m.dtype != z_in.dtype or z_in.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                        return _decline(op_name, "mps_dtype_mismatch")
+                    if not _supported_batch_and_masks(z_in, m=m_m, msa_mask=mm_m, pair_mask=pm_m):
+                        return _decline(op_name, "unsupported_batch_or_mask_shape")
+                    ok_m, acc_m = _can_accelerate_module(self_mod, m_m, z_in, mm_m, pm_m)
+                    if not ok_m:
+                        return _decline(op_name, acc_m)
+                    _mps_mask_flags, mps_mask_class = _resolve_op_mask_flags_and_class(
+                        pair_mask=pm_m,
+                        msa_mask=mm_m,
+                        pair_mask_was_none=pm_none_m,
+                        msa_mask_was_none=mm_none_m,
+                        assume_all_valid_mask=assume_all_valid_mask,
+                        has_msa_mask=True,
+                        allow_separable_padded=False,
+                        allow_uncached_inference_scan=True,
+                    )
+                    if not _is_combined_all_valid_mask_flags(_mps_mask_flags, mps_mask_class):
+                        return _decline(
+                            op_name,
+                            f"mask:{mps_mask_class if mps_mask_class != 'all_valid' else 'msa_not_all_valid'}",
+                        )
+                    try:
+                        from ariax_formers.metal import _mps_dispatch
+
+                        is_swiglu_m = bool(slab_op_flags & int(getattr(OpFlag, "TRANS_SWIGLU", 0)))
+                        mps_res = _mps_dispatch.dispatch_plugin_msa_stack(
+                            self_mod,
+                            m_m,
+                            z_in,
+                            weights=_extract_protenix_tensors(self_mod, spec),
+                            n_blocks=spec.n_blocks,
+                            h_pwa=spec.h_msa,
+                            d_pwa=spec.d_msa,
+                            h_tri=spec.h_tri,
+                            d_tri=spec.d_tri,
+                            msa_mask=None if mm_none_m else mm_m,
+                            pair_mask=None if pm_none_m else pm_m,
+                            opm_after_pwa=bool(slab_op_flags & int(getattr(OpFlag, "MSA_OPM_AFTER_PWA", 0))),
+                            skip_last_msa=bool(slab_op_flags & int(getattr(OpFlag, "MSA_SKIP_LAST_M_UPDATE", 0))),
+                            opm_bias_after_mean=False,
+                            pair_is_relu=not is_swiglu_m,
+                            msa_is_relu=not is_swiglu_m,
+                            norm_has_offset=spec.norm_has_offset,
+                            eps=spec.eps_norm,
+                            opm_eps=1e-3,
+                        )
+                    except Exception:
+                        mps_res = None
+                    if mps_res is None:
+                        return _decline(op_name, "mps_unsupported")
+                    _m_out_m, z_out_m = mps_res
+                    z_out_m = _restore_tensor_dtype(z_out_m, orig_z_dt)
+                    out_m = maybe_verify_output("protenix", op_name, self_mod, _orig_call_verify, z_out_m)
+                    if not is_verify_declined("protenix", op_name, self_mod):
+                        record_dispatch("protenix", op_name, "mps")
+                    return out_m
+                eff_arch = _resolve_cuda_arch_for_device(z_in.device)
+                if eff_arch is None:
+                    return _decline(op_name, "unsupported_cuda_arch")
                 # Perform ALL non-RNG eligibility checks (including boltz2's exact expanded
                 # N_msa * L * num_tokens limit, mask validity, _can_accelerate_module, and
                 # slab availability/capture) BEFORE any RNG-consuming msa_configs sampling.
@@ -1316,6 +1580,71 @@ def patch_module(
                 )
                 if not dtype_ok:
                     return _decline(op_name, dt_reason)
+                if z_in.device.type == "mps":
+                    if (
+                        self_mod.training
+                        or _autograd_active(torch)
+                        or (bool(torch.is_grad_enabled()) and (z_in.requires_grad or m_in.requires_grad))
+                    ):
+                        return _decline(op_name, "mps_training_or_grad_disabled")
+                    if m_in.dtype != z_in.dtype or z_in.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                        return _decline(op_name, "mps_dtype_mismatch")
+                    if not _supported_batch_and_masks(z_in, m=m_in, msa_mask=msa_mask, pair_mask=pair_mask):
+                        return _decline(op_name, "unsupported_batch_or_mask_shape")
+                    ok_m, acc_m = _can_accelerate_module(self_mod, m_in, z_in, msa_mask, pair_mask)
+                    if not ok_m:
+                        return _decline(op_name, acc_m)
+                    _mps_mask_flags, mps_mask_class = _resolve_op_mask_flags_and_class(
+                        pair_mask=pair_mask,
+                        msa_mask=msa_mask,
+                        pair_mask_was_none=pm_was_none,
+                        msa_mask_was_none=mm_was_none,
+                        assume_all_valid_mask=assume_all_valid_mask,
+                        has_msa_mask=True,
+                        allow_separable_padded=False,
+                        allow_uncached_inference_scan=True,
+                    )
+                    if not _is_combined_all_valid_mask_flags(_mps_mask_flags, mps_mask_class):
+                        return _decline(
+                            op_name,
+                            f"mask:{mps_mask_class if mps_mask_class != 'all_valid' else 'msa_not_all_valid'}",
+                        )
+                    try:
+                        from ariax_formers.metal import _mps_dispatch
+
+                        is_swiglu_m = bool(slab_op_flags & int(getattr(OpFlag, "TRANS_SWIGLU", 0)))
+                        mps_res = _mps_dispatch.dispatch_plugin_msa_stack(
+                            self_mod,
+                            m_in,
+                            z_in,
+                            weights=_extract_protenix_tensors(self_mod, spec),
+                            n_blocks=spec.n_blocks,
+                            h_pwa=spec.h_msa,
+                            d_pwa=spec.d_msa,
+                            h_tri=spec.h_tri,
+                            d_tri=spec.d_tri,
+                            msa_mask=None if mm_was_none else msa_mask,
+                            pair_mask=None if pm_was_none else pair_mask,
+                            opm_after_pwa=bool(slab_op_flags & int(getattr(OpFlag, "MSA_OPM_AFTER_PWA", 0))),
+                            skip_last_msa=bool(slab_op_flags & int(getattr(OpFlag, "MSA_SKIP_LAST_M_UPDATE", 0))),
+                            opm_bias_after_mean=False,
+                            pair_is_relu=not is_swiglu_m,
+                            msa_is_relu=not is_swiglu_m,
+                            norm_has_offset=spec.norm_has_offset,
+                            eps=spec.eps_norm,
+                            opm_eps=1e-3,
+                        )
+                    except Exception:
+                        mps_res = None
+                    if mps_res is None:
+                        return _decline(op_name, "mps_unsupported")
+                    m_out_m, z_out_m = mps_res
+                    z_out_m = _restore_tensor_dtype(z_out_m, orig_z_dt)
+                    m_out_m = _restore_tensor_dtype(m_out_m, orig_m_dt)
+                    out_m = maybe_verify_output("protenix", op_name, self_mod, _orig_call_verify, (m_out_m, z_out_m))
+                    if not is_verify_declined("protenix", op_name, self_mod):
+                        record_dispatch("protenix", op_name, "mps")
+                    return out_m
                 eff_arch = _resolve_cuda_arch_for_device(z_in.device)
                 if eff_arch is None:
                     return _decline(op_name, "unsupported_cuda_arch")
@@ -1430,6 +1759,7 @@ def patch_module(
     if captured_orig:
         _attach_weak_wrapped(mod, "forward", captured_orig[0], orig_kind)
     _ORIGINAL_INST_FORWARDS[mod] = orig_token
+    _record_module_cache(mod, active_cache)
     return PatchResult(
         "protenix",
         active=True,
@@ -1459,15 +1789,14 @@ def _enter_protenix_hoist_scope(inst: Any, fn: Any, args: tuple[Any, ...], kwarg
 def unpatch_module(mod: Any) -> PatchResult:
     removed_pm = unpatch_instance_method(mod, "forward", "protenix")
     orig = _ORIGINAL_INST_FORWARDS.pop(mod, None)
-    if not removed_pm and orig is None:
+    with _STATE_LOCK:
+        tracked_caches = _MODULE_CACHES.pop(mod, None)
+        _AUTO_PATCHED_INSTANCES.discard(mod)
+    if not removed_pm and orig is None and not tracked_caches:
         return PatchResult("protenix", active=False, reason="not_patched")
     if not removed_pm and orig is not None:
         _restore_orig_forward(mod, orig)
-    try:
-        from ariax_formers.torch.weight_cache import GLOBAL_TORCH_SLAB_CACHE
-        GLOBAL_TORCH_SLAB_CACHE.invalidate(mod)
-    except ImportError:
-        pass
+    _evict_module_caches(mod, tracked_caches)
     return PatchResult("protenix", active=False, reason="unpatched")
 
 
@@ -1475,10 +1804,13 @@ class ProtenixPlugin(UpstreamPlugin):
     name = "protenix"
     trigger_modules = (
         "protenix.model.modules.pairformer",
-        "protenix.model.modules.msa",
         "protenix.model.modules.diffusion",
         "protenix.model.modules.transformer",
         "protenix.model.utils",
+        "protenix.metrics.rmsd",
+        "disco.model.modules.pairformer",
+        "disco.model.modules.transformer",
+        "disco.model.modules.diffusion",
     )
 
     def __init__(self) -> None:
@@ -1512,14 +1844,14 @@ class ProtenixPlugin(UpstreamPlugin):
             self._precision_mode = eff_precision_mode
             self._allow_inference_cache = bool(allow_inference_cache)
         patched: list[str] = []
+        new_kabsch_pairs: list[tuple[Any, Any]] = []
         seen_classes: set[int] = set()
         found_any = False
         with PATCH_MANAGER.transaction(self.name):
             for mod_name, cls_name in (
                 ("protenix.model.modules.pairformer", "PairformerStack"),
-                ("protenix.model.modules.pairformer", "PairformerNoSeq"),
                 ("protenix.model.modules.pairformer", "MSAModule"),
-                ("protenix.model.modules.msa", "MSAModule"),
+                ("disco.model.modules.pairformer", "PairformerStack"),
             ):
                 try:
                     mod = importlib.import_module(mod_name)
@@ -1568,6 +1900,7 @@ class ProtenixPlugin(UpstreamPlugin):
             for mod_name, cls_name in (
                 ("protenix.model.modules.diffusion", "DiffusionTransformer"),
                 ("protenix.model.modules.transformer", "DiffusionTransformer"),
+                ("disco.model.modules.transformer", "DiffusionTransformer"),
             ):
                 try:
                     mod = importlib.import_module(mod_name)
@@ -1599,6 +1932,11 @@ class ProtenixPlugin(UpstreamPlugin):
                                 allow_inference_cache=self._allow_inference_cache,
                             )
                             if res.active:
+                                from ariax_formers.torch.weight_cache import (
+                                    GLOBAL_TORCH_SLAB_CACHE,
+                                )
+
+                                _record_module_cache(inst, GLOBAL_TORCH_SLAB_CACHE)
                                 with _STATE_LOCK:
                                     _AUTO_PATCHED_INSTANCES.add(inst)
                                 return inst.forward(*args, **kwargs)
@@ -1617,9 +1955,10 @@ class ProtenixPlugin(UpstreamPlugin):
                     self._patched_symbols.append(sym)
                 patched.append(sym)
 
-            for mod_name, cls_name in (
-                ("protenix.model.modules.transformer", "AtomTransformer"),
-                ("protenix.model.modules.diffusion", "AtomTransformer"),
+            for mod_name, cls_name, dkv_mode in (
+                ("protenix.model.modules.transformer", "AtomTransformer", "chained"),
+                ("protenix.model.modules.diffusion", "AtomTransformer", "chained"),
+                ("disco.model.modules.transformer", "AtomTransformer", "none"),
             ):
                 try:
                     mod = importlib.import_module(mod_name)
@@ -1636,22 +1975,27 @@ class ProtenixPlugin(UpstreamPlugin):
                 if cur_owner is not None:
                     continue
 
-                def _make_atom_wrapper(orig_fn: Any) -> Any:
+                def _make_atom_wrapper(orig_fn: Any, _dkv: str = dkv_mode) -> Any:
                     @functools.wraps(orig_fn)
                     def _cls_atom_forward(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
                         if (
-                            detect_atom_transformer_module(inst, default_kv_mode="chained", attn_mask_bias=-1e9) is not None
+                            detect_atom_transformer_module(inst, default_kv_mode=_dkv, attn_mask_bias=-1e9) is not None
                             and not is_instance_method_patched(inst, "forward")
                         ):
                             res = patch_atom_transformer_module(
                                 inst,
                                 plugin_name=self.name,
                                 orig_registry=_ORIGINAL_INST_FORWARDS,
-                                default_kv_mode="chained",
+                                default_kv_mode=_dkv,
                                 attn_mask_bias=-1e9,
                                 allow_inference_cache=self._allow_inference_cache,
                             )
                             if res.active:
+                                from ariax_formers.torch.weight_cache import (
+                                    GLOBAL_TORCH_SLAB_CACHE,
+                                )
+
+                                _record_module_cache(inst, GLOBAL_TORCH_SLAB_CACHE)
                                 with _STATE_LOCK:
                                     _AUTO_PATCHED_INSTANCES.add(inst)
                                 return inst.forward(*args, **kwargs)
@@ -1673,6 +2017,8 @@ class ProtenixPlugin(UpstreamPlugin):
             for mod_name, cls_name in (
                 ("protenix.model.modules.diffusion", "DiffusionModule"),
                 ("protenix.model.modules.transformer", "DiffusionModule"),
+                ("disco.model.modules.diffusion", "DiffusionModule"),
+                ("disco.model.modules.diffusion", "JointDiffusionModule"),
             ):
                 try:
                     mod = importlib.import_module(mod_name)
@@ -1717,17 +2063,52 @@ class ProtenixPlugin(UpstreamPlugin):
                     self._patched_symbols.append(sym)
                 patched.append(sym)
 
+            pre_rmsd_mod = sys.modules.get("protenix.metrics.rmsd")
+            pre_rmsd_wra = (
+                getattr(pre_rmsd_mod, "weighted_rigid_align", None)
+                if pre_rmsd_mod is not None
+                else None
+            )
             kabsch_added = _patch_weighted_rigid_align_symbols(
                 self.name,
-                (
-                    ("protenix.model.utils", "weighted_rigid_align"),
-                    ("protenix.model.modules.diffusion", "weighted_rigid_align"),
-                ),
+                (("protenix.metrics.rmsd", "weighted_rigid_align"),),
                 self._patched_symbols,
             )
+            rmsd_mod = sys.modules.get("protenix.metrics.rmsd")
+            rmsd_wra = getattr(rmsd_mod, "weighted_rigid_align", None) if rmsd_mod is not None else None
+            if (
+                "protenix.metrics.rmsd.weighted_rigid_align" in kabsch_added
+                and callable(rmsd_wra)
+            ):
+                orig_rmsd_wra = (
+                    pre_rmsd_wra if callable(pre_rmsd_wra) else getattr(rmsd_wra, "__wrapped__", None)
+                )
+                if callable(orig_rmsd_wra) and orig_rmsd_wra is not rmsd_wra:
+                    new_kabsch_pairs.append((orig_rmsd_wra, rmsd_wra))
+            loss_mod = sys.modules.get("protenix.model.loss")
+            loss_wra = getattr(loss_mod, "weighted_rigid_align", None) if loss_mod is not None else None
+            if loss_mod is not None and callable(loss_wra) and (rmsd_wra is None or loss_wra is not rmsd_wra):
+                def _loaded_only(name: str) -> Any:
+                    loaded = sys.modules.get(name)
+                    if loaded is None:
+                        raise ModuleNotFoundError(name)
+                    return loaded
+
+                kabsch_added.extend(
+                    _patch_weighted_rigid_align_symbols(
+                        self.name,
+                        (("protenix.model.loss", "weighted_rigid_align"),),
+                        self._patched_symbols,
+                        import_fn=_loaded_only,
+                    )
+                )
             if kabsch_added:
                 found_any = True
                 patched.extend(kabsch_added)
+
+        if new_kabsch_pairs:
+            with _STATE_LOCK:
+                _KABSCH_WRAPPED_PAIRS.extend(new_kabsch_pairs)
 
         if not found_any and not already_active:
             reason = "protenix_not_installed"
@@ -1750,6 +2131,19 @@ class ProtenixPlugin(UpstreamPlugin):
             _AUTO_PATCHED_INSTANCES.clear()
         for inst in insts:
             unpatch_module(inst)
+        with _STATE_LOCK:
+            rem_caches = [(inst, list(caches)) for inst, caches in _MODULE_CACHES.items()]
+        stale_insts = [
+            inst
+            for inst, _ in rem_caches
+            if not is_instance_method_patched(inst, "forward", owner_plugin=self.name)
+        ]
+        if stale_insts:
+            with _STATE_LOCK:
+                for inst in stale_insts:
+                    _MODULE_CACHES.pop(inst, None)
+        for inst, caches in rem_caches:
+            _evict_module_caches(inst, caches)
         try:
             from ariax_formers.plugins import boltz2 as _b2
 
@@ -1758,6 +2152,18 @@ class ProtenixPlugin(UpstreamPlugin):
         except Exception:
             pass
         PATCH_MANAGER.unpatch_plugin(self.name)
+        with _STATE_LOCK:
+            kabsch_pairs = list(_KABSCH_WRAPPED_PAIRS)
+            _KABSCH_WRAPPED_PAIRS.clear()
+        for alias_mod_name in _KABSCH_ALIAS_MODULES:
+            alias_mod = sys.modules.get(alias_mod_name)
+            if alias_mod is None:
+                continue
+            cur_wra = getattr(alias_mod, "weighted_rigid_align", None)
+            for orig_fn, wrapper_fn in reversed(kabsch_pairs):
+                if cur_wra is wrapper_fn:
+                    setattr(alias_mod, "weighted_rigid_align", orig_fn)
+                    break
         self._patched_symbols.clear()
         self._active = False
         return PatchResult(self.name, active=False, reason="unpatched")

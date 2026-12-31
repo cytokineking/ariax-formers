@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Track H9 tests: direct AF2 public API v1, explicit-API opt-out, and compat ports."""
 from __future__ import annotations
 
@@ -627,11 +627,11 @@ def test_minimal_compat_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         assert cuda_env.fast_kernels_enabled() is True
 
     # core/env canonical_name
-    assert afm_env.canonical_name("BC2_CUDA_FOLDJET_CMDBUF") == "AFM_CMDBUF"
+    assert afm_env.canonical_name("AFM_CMDBUF") == "AFM_CMDBUF"
     assert afm_env.canonical_name("TC2_TRUNK_FP8_TAPE") == "AFM_FP8_TAPE"
     assert afm_env.canonical_name("METALJAX_FOO") == "AFM_METAL_FOO"
 
-    # e03c604: build_worker_env writes both AFM_* and BC2_CUDA_*
+    # e03c604: build_worker_env writes AFM_CMDBUF (without retired FoldJet alias) and legacy non-FoldJet aliases
     plan = batch_runner.BatchExecutionPlan(
         batch_size=1,
         mode="single",
@@ -652,9 +652,68 @@ def test_minimal_compat_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         reason="test",
     )
     wenv = batch_runner.build_worker_env(plan, base_env={})
-    assert wenv["AFM_CMDBUF"] == wenv["BC2_CUDA_FOLDJET_CMDBUF"] == "0"
+    assert wenv["AFM_CMDBUF"] == "0"
+    assert "BC2_CUDA_FOLDJET_CMDBUF" not in wenv
     assert wenv["AFM_TAPE_TIER"] == wenv["BC2_CUDA_NATIVE_TRUNK_TAPE_TIER"] == "2"
     assert wenv["AFM_NATIVE_TRUNK"] == wenv["BC2_CUDA_NATIVE_TRUNK"] == "1"
+
+    # Regression: prng_pack honors AFM_CMDBUF=0 and AFM_CMDBUF=off via core.env.cmdbuf_enabled()
+    # (and ignores the retired BC2_CUDA_FOLDJET_CMDBUF env var).
+    class _FakeCustomVjp:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def defvjp(self, *_args, **_kwargs):
+            return self._fn
+
+        def __call__(self, *args, **kwargs):
+            return self._fn(*args, **kwargs)
+
+    fake_jax = types.ModuleType("jax")
+    fake_jnp = types.ModuleType("jax.numpy")
+    fake_jnp.where = lambda cond, a, b: a if cond else b
+    fake_jax.numpy = fake_jnp
+    fake_jax.custom_vjp = lambda fn, **_kw: _FakeCustomVjp(fn)
+    fake_jax.tree_util = types.SimpleNamespace(register_pytree_node_class=lambda cls: cls)
+    fake_jax.Array = object
+    seen_cmdbuf: list[bool] = []
+
+    def _fake_ensure(*, cmdbuf: bool = True, **_kw):
+        seen_cmdbuf.append(bool(cmdbuf))
+        raise RuntimeError("stop-after-cmdbuf-capture")
+
+    fake_trunk_ops = types.ModuleType("ariax_formers.jax.trunk_ops")
+    fake_trunk_ops.ensure_trunk_registered = _fake_ensure
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+    monkeypatch.setitem(sys.modules, "jax.numpy", fake_jnp)
+    monkeypatch.setitem(sys.modules, "ariax_formers.jax.trunk_ops", fake_trunk_ops)
+    sys.modules.pop("ariax_formers.jax.prng_pack", None)
+    try:
+        from ariax_formers.jax import prng_pack
+
+        monkeypatch.setattr(prng_pack, "gpu_threefry_enabled", lambda: True)
+        monkeypatch.setattr(prng_pack, "_key_is_threefry2x32", lambda _k: True)
+        for raw_val, legacy_val, expected in (("0", "1", False), ("off", "1", False), ("1", "0", True)):
+            monkeypatch.setenv("AFM_CMDBUF", raw_val)
+            monkeypatch.setenv("BC2_CUDA_FOLDJET_CMDBUF", legacy_val)
+            seen_cmdbuf.clear()
+            with pytest.raises(RuntimeError, match="stop-after-cmdbuf-capture"):
+                prng_pack.pack_pass_dropouts(
+                    object(),
+                    L=8,
+                    use_dropout=False,
+                    num_main_blocks=1,
+                    num_extra_blocks=1,
+                    num_tmpl_blocks=0,
+                    num_templates=0,
+                    num_sm_layers=0,
+                    msa_row_rate=0.0,
+                    pair_rate=0.0,
+                    sm_rate=0.0,
+                )
+            assert seen_cmdbuf == [expected], f"AFM_CMDBUF={raw_val!r} legacy={legacy_val!r} -> {seen_cmdbuf}"
+    finally:
+        sys.modules.pop("ariax_formers.jax.prng_pack", None)
 
     # 7d8886f: prebuilt_trunk_libs validates paired env vars and wheel manifest SHA-256
     core_so = tmp_path / "libariax_formers_core_sm90a.so.3"
@@ -695,11 +754,29 @@ def test_minimal_compat_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         jax_build.prebuilt_trunk_libs("sm90a")
     monkeypatch.delenv("AFM_CORE_SO", raising=False)
 
-    # 7d8886f: build_planner_library cc==(0,0) fallback when csrc missing
+    # 7d8886f: build_planner_library cc==(0,0) fallback when csrc missing, plus partial wheel _csrc
     monkeypatch.setattr(jax_build, "_afm_find_csrc_root", lambda: None)
     monkeypatch.setattr(cuda_env, "cuda_compute_capability", lambda: (0, 0))
     monkeypatch.setattr(jax_build, "_find_host_cxx", lambda: (_ for _ in ()).throw(AssertionError("no cxx")))
     assert jax_build.build_planner_library() == core_so
+
+    # Wheel bundles partial _csrc (torch_ext + core/abi only, no tc2_tape_planner.cpp):
+    # build_planner_library must still reuse verified prebuilt core on both GPU and CPU without g++.
+    partial_csrc = tmp_path / "partial_csrc"
+    (partial_csrc / "core" / "abi").mkdir(parents=True)
+    monkeypatch.setattr(jax_build, "_afm_find_csrc_root", lambda: partial_csrc)
+    monkeypatch.setattr(jax_build, "_afm_csrc_root", lambda: partial_csrc)
+    monkeypatch.setattr(cuda_env, "cuda_compute_capability", lambda: (9, 0))
+    assert jax_build.build_planner_library() == core_so
+    monkeypatch.setattr(cuda_env, "cuda_compute_capability", lambda: (0, 0))
+    assert jax_build.build_planner_library() == core_so
+
+    # Tampered packaged core must fail SHA-256 verification and refuse to dlopen.
+    bad_manifest = dict(manifest, binaries=[{**manifest["binaries"][0], "sha256": "0" * 64}])
+    (tmp_path / "manifest.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="Host tape planner source not found"):
+        jax_build.build_planner_library()
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
     # 7d8886f: CPU default_device overrides fake Metal/CUDA backend
     fake_jax = types.SimpleNamespace(
@@ -792,3 +869,342 @@ def test_metal_no_grad_avoids_grad_tape_and_jax_compat_checks(monkeypatch: pytes
     assert trunk_ops._resolve_arch_id_opt(None, (12, 0)) == 120
     assert trunk_ops._resolve_arch_id_opt(None, (8, 9)) == 89
     assert afm_env.package_uses_explicit_api("nonexistent_pkg_xyz") is False
+
+
+def test_strict_eager_mark_applied_and_colabdesign_prev_fn_hook(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Regression: strict eager activate marks lazy finder applied, and ColabDesign
+    _get_model wraps optional prev_fn with host slabs + in_stopped_recycle=True."""
+    import ariax_formers as afm
+    from ariax_formers import plugins as afm_plugins
+    from ariax_formers._hook import sitecustomize as sc
+    from ariax_formers.core import backends as afm_backends
+    from ariax_formers.plugins import _af2_common, _slab_cache
+
+    finder = sc._AriaxAutoPatchFinder(
+        triggers={"colabdesign.af.alphafold.model.modules": [("colabdesign", object())]},
+        strict=True,
+    )
+    monkeypatch.setattr(sc, "install_lazy_hooks", lambda **_kw: finder)
+    monkeypatch.setattr(sc, "add_plugin_listener", lambda _cb: None)
+    monkeypatch.setattr(sc, "remove_plugin_listener", lambda _cb: None)
+    monkeypatch.setattr(afm_backends, "is_plugin_eligible_for_backend", lambda *_a, **_kw: (True, "ok"))
+    monkeypatch.setattr(afm_backends, "backend_supports_precision", lambda *_a, **_kw: (True, "ok"))
+    monkeypatch.setattr(
+        afm_plugins,
+        "patch_target",
+        lambda name, **_kw: afm_plugins.PatchResult(name, active=True, reason="ok"),
+    )
+    afm.activate(targets=("colabdesign",), strict=True)
+    try:
+        assert "colabdesign" in finder._applied
+    finally:
+        afm.deactivate()
+
+    observed: list[dict[str, object]] = []
+
+    def _rec(kind: str):
+        def _fn(params, model_params, inputs, key):
+            meta = _af2_common._meta_stack()[-1] if _af2_common._meta_stack() else None
+            observed.append({
+                "kind": kind,
+                "stopped": _af2_common._in_stopped_recycle(),
+                "slabs": _af2_common.current_trace_slabs(),
+                "extra_empty": getattr(meta, "extra_mask_proven_empty", None),
+            })
+            return {"kind": kind}
+        return _fn
+
+    class _FakeJit:
+        def __init__(self, fn):
+            self.__wrapped__ = fn
+            self._fn = fn
+
+        def __call__(self, *args, **kwargs):
+            return self._fn(*args, **kwargs)
+
+    fake_jax = types.ModuleType("jax")
+    fake_jax.jit = lambda fn: _FakeJit(fn)
+    fake_jax.value_and_grad = lambda fn, **kw: fn
+    fake_jax.tree_util = types.SimpleNamespace(register_pytree_node=lambda *a, **kw: None)
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+
+    class _FakeBackend:
+        name = "cuda"
+        supports_coarse_hooks = lambda self: True
+        is_native_enabled = lambda self: True
+        supports_precision = lambda self, precision=None: (True, "ok")
+        supports_zero_copy_pair_step = lambda self: True
+
+    fake_slabs = _slab_cache.PackedModelSlabs(evo="evo_slab", arch_id=89, model_family="multimer")
+    monkeypatch.setattr(_af2_common, "default_af2_backend", lambda: _FakeBackend())
+    monkeypatch.setattr(_af2_common, "_backend_coarse", lambda _b: True)
+    monkeypatch.setattr(_af2_common.afm_backends, "backend_supports_precision", lambda _b: (True, "ok"))
+    monkeypatch.setattr(_af2_common, "_prepack_colabdesign_model_params", lambda *a, **kw: None)
+    monkeypatch.setattr(_af2_common, "_tree_has_tracer", lambda *a, **kw: False)
+    monkeypatch.setattr(_af2_common, "get_or_pack_model_slabs", lambda *a, **kw: fake_slabs)
+    monkeypatch.setattr(_af2_common, "_detect_host_extra_mask_empty", lambda *a, **kw: True)
+    monkeypatch.setattr(_af2_common, "_wrap_extra_empty_for_jit", lambda v: v)
+
+    hooked = _af2_common._wrap_colabdesign_get_model(
+        lambda self, cfg, *a, **kw: {"fn": _FakeJit(_rec("full")), "grad_fn": _FakeJit(_rec("full")), "prev_fn": _FakeJit(_rec("prev"))},
+        plugin_name="colabdesign",
+        strict=True,
+    )
+    res = hooked(object(), types.SimpleNamespace(model=types.SimpleNamespace(global_config=None)))
+    assert res["prev_fn"]({"seq": 1}, {"w": 1}, {"extra_msa_mask": 0}, 0) == {"kind": "prev"}
+    assert res["fn"]({"seq": 1}, {"w": 1}, {"extra_msa_mask": 0}, 0) == {"kind": "full"}
+    assert observed == [
+        {"kind": "prev", "stopped": True, "slabs": fake_slabs, "extra_empty": True},
+        {"kind": "full", "stopped": False, "slabs": fake_slabs, "extra_empty": True},
+    ]
+
+
+def test_trunk_ops_wheel_avail_cmdbuf_narrow_and_slab_slicing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+):
+    """Regression: prebuilt wheel bypasses nvcc probe, slab slicing handles exact &
+    concrete +256B padded slabs while rejecting padded tracers, and _CMDBUF_UNSUPPORTED
+    only catches custom-call trait errors."""
+    import numpy as np
+
+    class _FakeTracer:
+        def __init__(self, arr):
+            self._arr = arr
+            self.ndim = arr.ndim
+            self.dtype = arr.dtype
+            self.size = arr.size
+            self.shape = arr.shape
+
+    class _PaddedBuffer(np.ndarray):
+        # Use a real array for lax.slice_in_dim with a deterministic 128-byte offset.
+        def unsafe_buffer_pointer(self):
+            return 0x100080
+
+    stubbed_jax = importlib.util.find_spec("jax") is None
+    if stubbed_jax:
+        fake_jax = types.ModuleType("jax")
+        fake_jax.ffi = types.SimpleNamespace(
+            ffi_call=lambda *a, **kw: None,
+            pycapsule=lambda fn: fn,
+            register_ffi_target=lambda *a, **kw: None,
+        )
+        fake_jax.numpy = np
+        fake_jax.Array = np.ndarray
+        fake_jax.jit = lambda fn, **_kw: fn
+        fake_jax.custom_vjp = lambda fn, **_kw: types.SimpleNamespace(defvjp=lambda _f, _b: fn)
+        fake_jax.tree_util = types.SimpleNamespace(
+            register_pytree_node_class=lambda cls: cls,
+            register_pytree_node=lambda *a, **kw: None,
+        )
+        fake_jax.core = types.SimpleNamespace(Tracer=_FakeTracer, trace_ctx=types.SimpleNamespace(trace=None))
+        fake_jax.lax = types.SimpleNamespace(slice_in_dim=lambda x, s, e: x[s:e])
+        fake_jax.config = types.SimpleNamespace(jax_default_device=None)
+        fake_jax.default_backend = lambda: "cpu"
+        fake_jax.devices = lambda *_a, **_kw: []
+        fake_jaxlib = types.ModuleType("jaxlib")
+        fake_jaxlib.xla_client = types.SimpleNamespace(
+            CustomCallTargetTraits=types.SimpleNamespace(COMMAND_BUFFER_COMPATIBLE=1)
+        )
+        monkeypatch.setitem(sys.modules, "jax", fake_jax)
+        monkeypatch.setitem(sys.modules, "jax.ffi", fake_jax.ffi)
+        monkeypatch.setitem(sys.modules, "jax.numpy", np)
+        monkeypatch.setitem(sys.modules, "jaxlib", fake_jaxlib)
+        monkeypatch.delitem(sys.modules, "ariax_formers.jax.trunk_ops", raising=False)
+        monkeypatch.delitem(sys.modules, "ariax_formers.jax.prng_pack", raising=False)
+
+    from ariax_formers.jax import build as trunk_build, trunk_ops
+
+    try:
+        monkeypatch.setattr(trunk_build, "_find_nvcc", lambda: None)
+        monkeypatch.setattr(trunk_build, "prebuilt_trunk_libs", lambda arch: None)
+        trunk_ops._NVCC_AVAIL_CACHE.clear()
+        assert trunk_ops._trunk_build_available("sm89") is False
+        monkeypatch.setattr(trunk_build, "prebuilt_trunk_libs", lambda arch: (tmp_path / "c.so", tmp_path / "f.so"))
+        assert trunk_ops._trunk_build_available("sm89") is True
+
+        nb, aid = 2, 89
+        data_off = trunk_ops._wl_data_offset(nb)
+        blk_bytes = trunk_ops._wl_block_bytes(aid)
+        expected = data_off + nb * blk_bytes
+        exact = np.arange(expected, dtype=np.uint8)
+        sliced_exact = trunk_ops.slice_evo_slab_blocks(exact, nb, arch_id=aid)
+        assert sliced_exact.shape == (nb, blk_bytes)
+        assert np.array_equal(sliced_exact.reshape(-1), exact[data_off:])
+
+        padded = np.zeros(expected + trunk_ops._XLA_ALIGN_PAD_BYTES, dtype=np.uint8)
+        padded[128 : 128 + expected] = exact
+        sliced_pad = trunk_ops.slice_evo_slab_blocks(padded.view(_PaddedBuffer), nb, arch_id=aid)
+        assert sliced_pad.shape == (nb, blk_bytes)
+        assert np.array_equal(sliced_pad.reshape(-1), exact[data_off:])
+
+        with pytest.raises(ValueError, match="padded traced"):
+            if stubbed_jax:
+                trunk_ops.slice_evo_slab_blocks(_FakeTracer(padded), nb, arch_id=aid)
+            else:
+                trunk_ops.jax.make_jaxpr(lambda x: trunk_ops.slice_evo_slab_blocks(x, nb, arch_id=aid))(padded)
+        with pytest.raises(ValueError, match="mismatch"):
+            trunk_ops.slice_evo_slab_blocks(np.zeros(expected + 16, dtype=np.uint8), nb, arch_id=aid)
+
+        # Narrow _CMDBUF_UNSUPPORTED: traits error degrades, unrelated unimplemented error propagates.
+        key = ("sm89", 0)
+        dummy_ffi = types.SimpleNamespace(**{sym: object() for _, sym in trunk_ops._PAIR_TARGETS})
+        dummy_lib = types.SimpleNamespace(tc2_trunk_warmup=lambda: trunk_build.TC2_OK)
+        monkeypatch.setattr(trunk_ops, "_active_cc_and_ordinal", lambda cc, dev: ((8, 9), 0, "sm89"))
+        monkeypatch.setattr(trunk_ops, "_gpu_device_for_ordinal", lambda _d: None)
+        monkeypatch.setitem(trunk_ops._LIBS, key, dummy_lib)
+        monkeypatch.setitem(trunk_ops._FFI_LIBS, key, dummy_ffi)
+        monkeypatch.setitem(trunk_ops._SO_PATHS, key, tmp_path / "f.so")
+        monkeypatch.setattr(trunk_ops, "_WARMED", {key})
+        monkeypatch.setattr(trunk_ops, "_CAPTURE_READY", set())
+        monkeypatch.setattr(trunk_ops, "_CPU_MOCK_CMD_READY", set())
+        monkeypatch.setattr(trunk_ops, "_CMDBUF_UNSUPPORTED", set())
+
+        def _raise_unrelated(*_a, **_kw):
+            raise RuntimeError("UNIMPLEMENTED: unrelated kernel failure")
+
+        # Dummy FFI symbols have no native pointer to wrap in a PyCapsule.
+        monkeypatch.setattr(trunk_ops.jax.ffi, "pycapsule", lambda fn: fn)
+        monkeypatch.setattr(trunk_ops.jax.ffi, "register_ffi_target", _raise_unrelated)
+        with pytest.raises(RuntimeError, match="unrelated kernel failure"):
+            trunk_ops.ensure_trunk_registered(cc=(8, 9), device_ordinal=0, cmdbuf=True)
+
+        def _raise_traits(*_a, **_kw):
+            raise RuntimeError("UNIMPLEMENTED: Custom call traits are not supported")
+
+        monkeypatch.setattr(trunk_ops.jax.ffi, "register_ffi_target", _raise_traits)
+        trunk_ops.ensure_trunk_registered(cc=(8, 9), device_ordinal=0, cmdbuf=True)
+        assert key in trunk_ops._CMDBUF_UNSUPPORTED
+        assert not trunk_ops._target_name("tc2_trunk_evo_fwd", arch_tag="sm89", dev_ord=0, cmdbuf=True).endswith("_cmd")
+    finally:
+        if stubbed_jax:
+            sys.modules.pop("ariax_formers.jax.trunk_ops", None)
+            sys.modules.pop("ariax_formers.jax.prng_pack", None)
+
+
+def test_freebindcraft_functions_explicit_api_yield_and_cuda_compat(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """FreeBindCraft v3.0+ (functions.__ariax_formers_explicit_api__ = 1) yields cleanly
+    in .pth autoloader and Metal/TPU ColabDesign hooks while keeping CUDA ColabDesign intact."""
+    from ariax_formers._hook import sitecustomize as sc
+    from ariax_formers.core import backends as afm_backends
+    from ariax_formers.plugins import _af2_common
+
+    monkeypatch.delenv("AFM_FORCE_OVERRIDE", raising=False)
+    monkeypatch.delitem(sys.modules, "functions", raising=False)
+    monkeypatch.delitem(sys.modules, "colabdesign", raising=False)
+    monkeypatch.delitem(sys.modules, "custom_design", raising=False)
+
+    # 1. Absent or falsy host package flag -> no yield.
+    assert sc._package_uses_explicit_api("colabdesign.af.model") is False
+    assert sc._package_uses_explicit_api("custom_design.colabdesign.af.model") is False
+    assert afm_backends.host_native_accel_detected("colabdesign", "metal") == (False, "none")
+    assert afm_backends.host_native_accel_detected("colabdesign", "tpu") == (False, "none")
+    assert afm_backends.host_native_accel_detected("colabdesign", "cuda") == (False, "none")
+
+    functions_mod = types.ModuleType("functions")
+    functions_mod.__ariax_formers_explicit_api__ = 0
+    monkeypatch.setitem(sys.modules, "functions", functions_mod)
+    assert sc._package_uses_explicit_api("colabdesign.af.model") is False
+    assert sc._package_uses_explicit_api("custom_design.colabdesign.af.model") is False
+    assert afm_backends.host_native_accel_detected("colabdesign", "metal") == (False, "none")
+    assert afm_backends.host_native_accel_detected("colabdesign", "tpu") == (False, "none")
+
+    # 2. Truthy functions.__ariax_formers_explicit_api__ = 1 -> sitecustomize yields for both
+    #    colabdesign and custom_design roots.
+    functions_mod.__ariax_formers_explicit_api__ = 1
+    assert sc._package_uses_explicit_api("colabdesign.af.model") is True
+    assert sc._package_uses_explicit_api("custom_design.colabdesign.af.model") is True
+
+    # 3. host_native_accel_detected yields on metal & tpu and respects AFM_FORCE_OVERRIDE=1.
+    assert afm_backends.host_native_accel_detected("colabdesign", "metal") == (True, "explicit_api")
+    assert afm_backends.host_native_accel_detected("colabdesign", "tpu") == (True, "explicit_api")
+
+    # 4. CUDA MUST stay (False, "none") so FreeBindCraft's explicit CUDA ColabDesignPlugin.patch() works.
+    assert afm_backends.host_native_accel_detected("colabdesign", "cuda") == (False, "none")
+
+    monkeypatch.setenv("AFM_FORCE_OVERRIDE", "1")
+    assert afm_backends.host_native_accel_detected("colabdesign", "metal") == (False, "force_override")
+    assert afm_backends.host_native_accel_detected("colabdesign", "tpu") == (False, "force_override")
+    monkeypatch.delenv("AFM_FORCE_OVERRIDE", raising=False)
+
+    # 5. _wrap_colabdesign_get_model passes through untouched when host_native_accel_detected yields on metal.
+    class _FakeMetalBackend:
+        name = "metal"
+
+    class _FakeJit:
+        def __init__(self, fn):
+            self.__wrapped__ = fn
+            self._fn = fn
+
+        def __call__(self, *args, **kwargs):
+            return self._fn(*args, **kwargs)
+
+    orig_fn_obj = _FakeJit(lambda *a, **kw: "orig_fn")
+    orig_grad_obj = _FakeJit(lambda *a, **kw: "orig_grad")
+    orig_prev_obj = _FakeJit(lambda *a, **kw: "orig_prev")
+    orig_res = {"fn": orig_fn_obj, "grad_fn": orig_grad_obj, "prev_fn": orig_prev_obj}
+
+    prepack_calls: list[bool] = []
+    subbatch_calls: list[bool] = []
+    monkeypatch.setattr(_af2_common, "default_af2_backend", lambda: _FakeMetalBackend())
+    monkeypatch.setattr(_af2_common, "_backend_coarse", lambda _b: True)
+    monkeypatch.setattr(
+        _af2_common,
+        "_prepack_colabdesign_model_params",
+        lambda *a, **kw: prepack_calls.append(True),
+    )
+    monkeypatch.setattr(
+        _af2_common,
+        "_set_subbatch_size",
+        lambda *a, **kw: (subbatch_calls.append(True), (False, None))[1],
+    )
+
+    gc = {"subbatch_size": 4}
+    cfg = types.SimpleNamespace(model=types.SimpleNamespace(global_config=gc))
+    hooked = _af2_common._wrap_colabdesign_get_model(
+        lambda self, cfg, *a, **kw: orig_res,
+        plugin_name="colabdesign",
+        strict=True,
+    )
+    out = hooked(types.SimpleNamespace(_lengths=(100,)), cfg)
+    assert out is orig_res
+    assert out["fn"] is orig_fn_obj
+    assert out["grad_fn"] is orig_grad_obj
+    assert out["prev_fn"] is orig_prev_obj
+    assert gc["subbatch_size"] == 4
+    assert prepack_calls == []
+    assert subbatch_calls == []
+
+
+def test_explicit_api_targets_marker_suppresses_wrapped_package_autoload(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Any wrapper package setting __ariax_formers_explicit_api_targets__ suppresses
+    .pth autoloading for those external target roots without hardcoding package names."""
+    from ariax_formers._hook import sitecustomize as sc
+
+    monkeypatch.delitem(sys.modules, "functions", raising=False)
+    monkeypatch.delitem(sys.modules, "boltz", raising=False)
+    monkeypatch.delitem(sys.modules, "protenix", raising=False)
+
+    wrapper_mod = types.ModuleType("my_custom_pipeline")
+    wrapper_mod.__ariax_formers_explicit_api__ = 1
+    wrapper_mod.__ariax_formers_explicit_api_targets__ = ("boltz", "colabdesign")
+    monkeypatch.setitem(sys.modules, "my_custom_pipeline", wrapper_mod)
+
+    assert sc._package_uses_explicit_api("boltz.model.modules.trunkv2") is True
+    assert sc._package_uses_explicit_api("colabdesign.af.model") is True
+    assert sc._package_uses_explicit_api("protenix.model.modules.pairformer") is False
+
+    # Single-string target and wildcard "*" are also supported.
+    wrapper_mod.__ariax_formers_explicit_api_targets__ = "protenix"
+    assert sc._package_uses_explicit_api("protenix.model.modules.pairformer") is True
+    assert sc._package_uses_explicit_api("boltz.model.modules.trunkv2") is False
+
+    wrapper_mod.__ariax_formers_explicit_api_targets__ = "*"
+    assert sc._package_uses_explicit_api("boltz.model.modules.trunkv2") is True
+    assert sc._package_uses_explicit_api("protenix.model.modules.pairformer") is True

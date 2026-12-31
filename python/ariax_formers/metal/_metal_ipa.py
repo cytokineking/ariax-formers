@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave M3-3 exact IEEE-FP32 native Metal Flash-IPA wrapper.
 
 Provides `custom_vjp` + `custom_vmap` bindings for:
@@ -18,6 +18,7 @@ Default-ON when the active Metal plugin advertises `kCapFbc10FlashIpa`
 from __future__ import annotations
 
 from functools import partial
+import math
 import os
 from typing import Any
 
@@ -104,6 +105,144 @@ def ipa_pair_ln_bias_enabled(*, caps: int | None = None) -> bool:
     else:
         eff = int(caps)
     return policy.caps_has_ipa_pair_ln_bias(eff)
+
+
+def _dtype_name(arr: Any) -> str:
+    dt = getattr(arr, "dtype", None)
+    if dt is None:
+        return ""
+    name = getattr(dt, "name", None)
+    return str(name if name is not None else dt).strip().lower()
+
+
+def _is_fp32_dtype(arr: Any) -> bool:
+    return _dtype_name(arr) == "float32"
+
+
+def _is_bf16_dtype(arr: Any) -> bool:
+    return "bfloat16" in _dtype_name(arr)
+
+
+def _is_finite_real_scalar(val: Any) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, (int, float)):
+        return math.isfinite(float(val))
+    if isinstance(val, np.generic) and not isinstance(val, np.bool_):
+        try:
+            return math.isfinite(float(val))
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def validate_preprojected_flash_ipa_inputs(
+    q_scalar: Any,
+    k_scalar: Any,
+    v_scalar: Any,
+    q_point: Any,
+    k_point: Any,
+    v_point: Any,
+    pair_act: Any,
+    pair_bias: Any,
+    mask_2d: Any,
+    point_weights: Any,
+    *,
+    w_c: Any,
+    w_l: Any,
+    fused_ln: bool = False,
+    pair_ln_mean: Any = None,
+    pair_ln_rstd: Any = None,
+    pair_ln_scale: Any = None,
+    pair_ln_offset: Any = None,
+) -> tuple[bool, str]:
+    """Validate IEEE-FP32 shapes/dtypes for preprojected Metal Flash-IPA F+B (zero JAX import)."""
+    if not (_is_finite_real_scalar(w_c) and _is_finite_real_scalar(w_l)):
+        return False, "invalid_scalar_weights"
+    tensors = (
+        ("q_scalar", q_scalar),
+        ("k_scalar", k_scalar),
+        ("v_scalar", v_scalar),
+        ("q_point", q_point),
+        ("k_point", k_point),
+        ("v_point", v_point),
+        ("pair_act", pair_act),
+        ("pair_bias", pair_bias),
+        ("mask_2d", mask_2d),
+        ("point_weights", point_weights),
+    )
+    for name, arr in tensors:
+        if arr is None or not hasattr(arr, "shape") or not hasattr(arr, "dtype"):
+            return False, f"missing_{name}"
+    for name in ("q_scalar", "k_scalar", "v_scalar", "q_point", "k_point", "v_point", "pair_bias", "mask_2d", "point_weights"):
+        arr = dict(tensors)[name]
+        if not _is_fp32_dtype(arr):
+            return False, f"{name}_not_fp32:{_dtype_name(arr)}"
+    if fused_ln:
+        if not _is_bf16_dtype(pair_act):
+            return False, f"pair_act_not_bf16_for_fused_ln:{_dtype_name(pair_act)}"
+    else:
+        if not (_is_fp32_dtype(pair_act) or _is_bf16_dtype(pair_act)):
+            return False, f"pair_act_unsupported_dtype:{_dtype_name(pair_act)}"
+
+    qs_shape = tuple(int(d) for d in q_scalar.shape)
+    ks_shape = tuple(int(d) for d in k_scalar.shape)
+    vs_shape = tuple(int(d) for d in v_scalar.shape)
+    qp_shape = tuple(int(d) for d in q_point.shape)
+    kp_shape = tuple(int(d) for d in k_point.shape)
+    vp_shape = tuple(int(d) for d in v_point.shape)
+    z_shape = tuple(int(d) for d in pair_act.shape)
+    b_shape = tuple(int(d) for d in pair_bias.shape)
+    m_shape = tuple(int(d) for d in mask_2d.shape)
+    pw_shape = tuple(int(d) for d in point_weights.shape)
+
+    if len(qs_shape) < 3:
+        return False, f"q_scalar_rank={len(qs_shape)}"
+    prefix = qs_shape[:-3]
+    seq_len, num_heads, c_scalar = qs_shape[-3:]
+    if seq_len < 1 or num_heads < 1 or c_scalar < 1:
+        return False, f"q_scalar_dims={qs_shape[-3:]}"
+    if ks_shape != qs_shape:
+        return False, f"k_scalar_shape_mismatch={ks_shape}!={qs_shape}"
+    if len(vs_shape) != len(qs_shape) or vs_shape[:-1] != qs_shape[:-1] or vs_shape[-1] < 1:
+        return False, f"v_scalar_shape_mismatch={vs_shape}"
+    if len(qp_shape) != len(qs_shape) + 1 or qp_shape[:-2] != prefix + (seq_len, num_heads) or qp_shape[-1] != 3 or qp_shape[-2] < 1:
+        return False, f"q_point_shape_mismatch={qp_shape}"
+    if kp_shape != qp_shape:
+        return False, f"k_point_shape_mismatch={kp_shape}!={qp_shape}"
+    if len(vp_shape) != len(qs_shape) + 1 or vp_shape[:-2] != prefix + (seq_len, num_heads) or vp_shape[-1] != 3 or vp_shape[-2] < 1:
+        return False, f"v_point_shape_mismatch={vp_shape}"
+    if len(z_shape) != len(qs_shape) or z_shape[:-1] != prefix + (seq_len, seq_len) or z_shape[-1] < 1:
+        return False, f"pair_act_shape_mismatch={z_shape}"
+    if b_shape != prefix + (seq_len, seq_len, num_heads):
+        return False, f"pair_bias_shape_mismatch={b_shape}"
+    if m_shape != prefix + (seq_len, seq_len):
+        return False, f"mask_2d_shape_mismatch={m_shape}"
+    if len(pw_shape) < 1 or pw_shape[-1] != num_heads or (len(pw_shape) > 1 and pw_shape[:-1] != prefix):
+        return False, f"point_weights_shape_mismatch={pw_shape}"
+
+    if fused_ln:
+        c_pair = z_shape[-1]
+        for lname, larr in (
+            ("pair_ln_mean", pair_ln_mean),
+            ("pair_ln_rstd", pair_ln_rstd),
+            ("pair_ln_scale", pair_ln_scale),
+            ("pair_ln_offset", pair_ln_offset),
+        ):
+            if larr is None or not hasattr(larr, "shape") or not hasattr(larr, "dtype"):
+                return False, f"missing_{lname}"
+            if not _is_fp32_dtype(larr):
+                return False, f"{lname}_not_fp32:{_dtype_name(larr)}"
+        mean_shape = tuple(int(d) for d in pair_ln_mean.shape)
+        rstd_shape = tuple(int(d) for d in pair_ln_rstd.shape)
+        sc_shape = tuple(int(d) for d in pair_ln_scale.shape)
+        off_shape = tuple(int(d) for d in pair_ln_offset.shape)
+        exp_stat = prefix + (seq_len, seq_len)
+        if mean_shape not in (exp_stat, exp_stat + (1,)) or rstd_shape not in (exp_stat, exp_stat + (1,)):
+            return False, f"pair_ln_stat_shape_mismatch={mean_shape}/{rstd_shape}"
+        if sc_shape not in ((c_pair,), prefix + (c_pair,)) or off_shape != sc_shape:
+            return False, f"pair_ln_param_shape_mismatch={sc_shape}/{off_shape}"
+    return True, "ok"
 
 
 def compute_pair_ln_stats(

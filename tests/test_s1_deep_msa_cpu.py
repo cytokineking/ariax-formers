@@ -60,10 +60,11 @@ def test_s1_static_contracts_and_no_hot_getenv():
     ):
         assert forbidden not in code, f"Forbidden token {forbidden!r} in deep-MSA kernels/TU"
 
-    # Must preserve exact 1/S semantics (both v1 and v2 kernels) and ScopedCublasHandle.
+    # Must preserve exact 1/S semantics (both v1 and v2 kernels) and afm::cuda::ScopedCublasHandle.
     assert cuh.count("const float inv_s = 1.0f / static_cast<float>(S);") >= 2
     assert "deep_msa_precompute_opm_inv_norm" in cu
-    assert "ScopedCublasHandle" in cu
+    assert "afm_cuda_runtime.cuh" in cu
+    assert "afm::cuda::ScopedCublasHandle" in cu
 
     # Verify all V2 kernels are defined and launched.
     for kname in (
@@ -145,14 +146,50 @@ typedef int cudaError_t;
 typedef void* cudaStream_t;
 typedef void* cudaEvent_t;
 typedef int cudaDataType_t;
-enum { cudaSuccess = 0, cudaErrorInvalidValue = 1, cudaEventDisableTiming = 2,
-       cudaStreamNonBlocking = 1, CUDA_R_16BF = 14, CUDA_R_32F = 0 };
-inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t*, unsigned int) { return cudaSuccess; }
+typedef int cudaDeviceAttr;
+typedef int cudaFuncAttribute;
+typedef int cudaStreamCaptureStatus;
+enum { cudaSuccess = 0, cudaErrorInvalidValue = 1, cudaErrorInitializationError = 3,
+       cudaErrorInvalidDeviceFunction = 98, cudaErrorNoDevice = 100,
+       cudaErrorInvalidDevice = 101, cudaErrorStreamCaptureUnsupported = 900,
+       cudaErrorUnknown = 999,
+       cudaEventDisableTiming = 2, cudaStreamNonBlocking = 1,
+       cudaStreamCaptureStatusNone = 0,
+       cudaDevAttrMultiProcessorCount = 16,
+       cudaDevAttrComputeCapabilityMajor = 75,
+       cudaDevAttrComputeCapabilityMinor = 76,
+       cudaFuncAttributeMaxDynamicSharedMemorySize = 8,
+       CUDA_R_16BF = 14, CUDA_R_32F = 0 };
+struct cudaFuncAttributes { int sharedSizeBytes; };
+inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* ev, unsigned int) { if (ev) *ev = nullptr; return cudaSuccess; }
 inline cudaError_t cudaEventDestroy(cudaEvent_t) { return cudaSuccess; }
-inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t*, unsigned int) { return cudaSuccess; }
+inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* st, unsigned int) { if (st) *st = nullptr; return cudaSuccess; }
+inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
 inline cudaError_t cudaStreamDestroy(cudaStream_t) { return cudaSuccess; }
-inline cudaError_t cudaMalloc(void**, size_t) { return cudaSuccess; }
+inline cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus* st) {
+  if (st) *st = cudaStreamCaptureStatusNone;
+  return cudaSuccess;
+}
+inline cudaError_t cudaMalloc(void** ptr, size_t) { if (ptr) *ptr = nullptr; return cudaSuccess; }
+inline cudaError_t cudaMemsetAsync(void*, int, size_t, cudaStream_t) { return cudaSuccess; }
 inline cudaError_t cudaFree(void*) { return cudaSuccess; }
+inline cudaError_t cudaGetDevice(int* dev) { if (dev) *dev = 0; return cudaSuccess; }
+inline cudaError_t cudaSetDevice(int) { return cudaSuccess; }
+inline cudaError_t cudaGetDeviceCount(int* count) { if (count) *count = 1; return cudaSuccess; }
+inline cudaError_t cudaDeviceGetAttribute(int* val, cudaDeviceAttr attr, int) {
+  if (!val) return cudaErrorInvalidValue;
+  if (attr == cudaDevAttrMultiProcessorCount) { *val = 128; return cudaSuccess; }
+  if (attr == cudaDevAttrComputeCapabilityMajor) { *val = 12; return cudaSuccess; }
+  if (attr == cudaDevAttrComputeCapabilityMinor) { *val = 0; return cudaSuccess; }
+  return cudaErrorInvalidValue;
+}
+template <typename T>
+inline cudaError_t cudaFuncSetAttribute(T, cudaFuncAttribute, int) { return cudaSuccess; }
+template <typename T>
+inline cudaError_t cudaFuncGetAttributes(cudaFuncAttributes* attrs, T) {
+  if (attrs) attrs->sharedSizeBytes = 0;
+  return cudaSuccess;
+}
 struct dim3 {
   unsigned x, y, z;
   constexpr dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1) : x(x_), y(y_), z(z_) {}
@@ -198,6 +235,13 @@ typedef int cublasStatus_t;
 typedef int cublasOperation_t;
 enum { CUBLAS_STATUS_SUCCESS = 0, CUBLAS_OP_N = 0, CUBLAS_OP_T = 1,
        CUBLAS_COMPUTE_32F = 68, CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99 };
+inline cublasStatus_t cublasCreate(cublasHandle_t* h) {
+  if (h) *h = reinterpret_cast<cublasHandle_t>(1);
+  return CUBLAS_STATUS_SUCCESS;
+}
+inline cublasStatus_t cublasDestroy(cublasHandle_t) { return CUBLAS_STATUS_SUCCESS; }
+inline cublasStatus_t cublasSetStream(cublasHandle_t, cudaStream_t) { return CUBLAS_STATUS_SUCCESS; }
+inline cublasStatus_t cublasSetWorkspace(cublasHandle_t, void*, size_t) { return CUBLAS_STATUS_SUCCESS; }
 inline cublasStatus_t cublasGemmEx(
     cublasHandle_t, cublasOperation_t, cublasOperation_t,
     int, int, int, const void*, const void*, cudaDataType_t, int,
@@ -208,20 +252,6 @@ inline cublasStatus_t cublasGemmStridedBatchedEx(
     int, int, int, const void*, const void*, cudaDataType_t, int, long long,
     const void*, cudaDataType_t, int, long long, const void*, void*, cudaDataType_t, int, long long,
     int, int, int) { return CUBLAS_STATUS_SUCCESS; }
-""",
-        encoding="utf-8",
-    )
-
-    (stub_inc / "tc2_fj_capture_safe.cuh").write_text(
-        """#pragma once
-#include <cuda_runtime.h>
-#include <cublas_v2.h>
-namespace tc2_fj_runtime {
-struct ScopedCublasHandle {
-  ScopedCublasHandle(int, cudaStream_t, void*) {}
-  cublasHandle_t get() const { return reinterpret_cast<cublasHandle_t>(1); }
-};
-}
 """,
         encoding="utf-8",
     )
@@ -303,6 +333,9 @@ struct ScopedCublasHandle {
     )
     cu_san = cu_san.replace(
         '"../../core/tc2_weight_layout.hpp"', f'"{root / "core/core/tc2_weight_layout.hpp"}"'
+    )
+    cu_san = cu_san.replace(
+        '"../../core/afm_cuda_runtime.cuh"', f'"{root / "core/core/afm_cuda_runtime.cuh"}"'
     )
     cu_san = cu_san.replace(
         '"../../engine/deep_msa_fwd.hpp"', f'"{root / "core/engine/deep_msa_fwd.hpp"}"'

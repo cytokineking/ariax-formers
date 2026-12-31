@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Comprehensive CPU unit tests for Track A (v1.0.0 qualification fixes)."""
 from __future__ import annotations
 
@@ -836,19 +836,28 @@ def test_convert_precision_default_contract_sanitize_and_mps(monkeypatch: pytest
 def test_ipa_ops_mps_fp32_forward_only_guards() -> None:
     src_try = inspect.getsource(afm_ipa._try_native_ipa_fwd)
     assert "if not allow_mps:" in src_try
+    assert "s_dt not in (torch.float32, torch.bfloat16)" in src_try
     assert "torch.float32" in src_try
     assert "1 <= h <= 32" in src_try
     assert "1 <= c_h <= 64" in src_try
     assert "c_v == c_h" in src_try
     assert "0 <= n_qp <= 16" in src_try
-    assert "1 <= n_vp <= 16" in src_try
+    assert "0 <= n_vp <= 16" in src_try
     assert "0 <= c_z <= 256" in src_try
     assert "mask.ndim != len(lead) + 1" in src_try
     assert "auto_build=True" in src_try
     assert "require_experimental_flag=(afm_backend == \"auto\")" in src_try
+    assert 'hasattr(ext, "ipa_fwd_v2")' in src_try
+    assert 'if write_lse and not hasattr(ext, "ipa_bwd_v2"):' in src_try
 
     src_fn = inspect.getsource(afm_ipa._get_ipa_autograd_fn)
-    assert "allow_mps=not needs_any_grad" in src_fn
+    assert "allow_mps=True" in src_fn
+    assert "write_lse=needs_any_grad" in src_fn
+    assert "ctx.mark_non_differentiable(out_pl, out_pn)" in src_fn
+    assert "ipa_bwd_v2_native" in src_fn
+
+    src_fwd = inspect.getsource(afm_ipa.ipa_fwd)
+    assert "allow_mps=not any_req_grad" in src_fwd
 
 
 # ---------------------------------------------------------------------------
@@ -977,7 +986,7 @@ def test_ipa_ops_mps_5d_flatten_and_ipa_fwd_grad_guard(monkeypatch: pytest.Monke
     from ariax_formers.core import backends as afm_backends
     from ariax_formers.metal import _mps_dispatch
 
-    seen_calls: list[tuple[tuple[int, ...], bool]] = []
+    seen_calls: list[tuple[tuple[int, ...], bool, int, bool]] = []
 
     class _FakeMpsDev:
         type = "mps"
@@ -1001,20 +1010,44 @@ def test_ipa_ops_mps_5d_flatten_and_ipa_fwd_grad_guard(monkeypatch: pytest.Monke
         def reshape(self, *shape: int) -> "_FakeMpsTensor":
             return _FakeMpsTensor(self._t.reshape(*shape))
 
-    def _fake_flash_ipa_fwd(qs, ks, vs, vp, rot, trans, hw, **kw):
-        seen_calls.append((tuple(qs.shape), kw["z"] is not None))
+        def is_floating_point(self) -> bool:
+            return self._t.is_floating_point()
+
+        def to(self, dtype: Any) -> "_FakeMpsTensor":
+            return _FakeMpsTensor(self._t.to(dtype))
+
+        def __gt__(self, other: object) -> "_FakeMpsTensor":
+            rhs = other._t if isinstance(other, _FakeMpsTensor) else other
+            return _FakeMpsTensor(self._t > rhs)
+
+        def __and__(self, other: object) -> "_FakeMpsTensor":
+            rhs = other._t if isinstance(other, _FakeMpsTensor) else other
+            return _FakeMpsTensor(self._t & rhs)
+
+    def _fake_ipa_fwd_v2_native(
+        qs, ks, vs, *, q_pts=None, k_pts=None, v_pts=None, rot=None, trans=None,
+        head_w=None, pair_bias=None, z=None, mask=None,
+        flags=0, s_sc=0.0, s_pt=0.0, s_pr=0.0, eps=1e-8, write_lse=False,
+    ):
+        del q_pts, k_pts, rot, trans, head_w, pair_bias, mask, s_sc, s_pt, s_pr, eps
+        seen_calls.append((tuple(qs.shape), z is not None, int(flags), bool(write_lse)))
         b_flat, n, h, c_v = qs.shape
-        n_vp = vp.shape[-2]
+        n_vp = v_pts.shape[-2] if v_pts is not None else 0
         out_s = _FakeMpsTensor(torch.zeros((b_flat, n, h, c_v), dtype=torch.float32))
         out_pl = _FakeMpsTensor(torch.zeros((b_flat, n, h, n_vp, 3), dtype=torch.float32))
         out_pn = _FakeMpsTensor(torch.zeros((b_flat, n, h, n_vp), dtype=torch.float32))
-        c_z = kw["z"].shape[-1] if kw["z"] is not None else 0
-        out_p = _FakeMpsTensor(torch.zeros((b_flat, n, h, c_z), dtype=torch.float32)) if kw["z"] is not None else None
+        c_z = z.shape[-1] if z is not None else 0
+        out_p = _FakeMpsTensor(torch.zeros((b_flat, n, h, c_z), dtype=torch.float32)) if z is not None else None
         return (out_s, out_pl, out_pn, out_p, None)
 
     monkeypatch.setattr(afm_backends, "configured_backend", lambda: "metal")
     monkeypatch.setattr(_mps_dispatch, "is_mps_native_available", lambda **_kw: True)
-    monkeypatch.setattr(_mps_dispatch, "flash_ipa_fwd", _fake_flash_ipa_fwd)
+    monkeypatch.setattr(
+        _mps_dispatch,
+        "_get_ext",
+        lambda **_kw: types.SimpleNamespace(ipa_fwd_v2=object(), ipa_bwd_v2=object()),
+    )
+    monkeypatch.setattr(_mps_dispatch, "ipa_fwd_v2_native", _fake_ipa_fwd_v2_native)
     monkeypatch.setattr(torch, "Tensor", _FakeMpsTensor)
 
     # Restore real torch.Tensor for allocation via tensor_ctor captured before patch.
@@ -1045,10 +1078,13 @@ def test_ipa_ops_mps_5d_flatten_and_ipa_fwd_grad_guard(monkeypatch: pytest.Monke
         pass
 
     orig_req = afm_ipa._require_torch
+    real_isfinite = torch.isfinite
     fake_torch_mod = types.SimpleNamespace(
         float32=torch.float32,
         bfloat16=torch.bfloat16,
         float16=torch.float16,
+        bool=torch.bool,
+        isfinite=lambda x: _FakeMpsTensor(real_isfinite(x._t)) if isinstance(x, _FakeMpsTensor) else real_isfinite(x),
         Tensor=_AnyTensor,
         is_grad_enabled=torch.is_grad_enabled,
     )
@@ -1059,12 +1095,21 @@ def test_ipa_ops_mps_5d_flatten_and_ipa_fwd_grad_guard(monkeypatch: pytest.Monke
         raw_head_weights=False, eps=1e-8, allow_mps=True,
     )
     monkeypatch.setattr(afm_ipa, "_require_torch", orig_req)
-    assert seen_calls == [((6, n, h, c_h), True)]
-    assert res is not None
-    assert tuple(res[0].shape) == (2, 3, n, h, c_h)
-    assert tuple(res[1].shape) == (2, 3, n, h, n_vp, 3)
-    assert tuple(res[2].shape) == (2, 3, n, h, n_vp)
-    assert tuple(res[3].shape) == (2, 3, n, h, c_z)
+    expected_flags = (
+        _mps_dispatch.IPA_V2_FLAG_HAS_PAIR_BIAS
+        | _mps_dispatch.IPA_V2_FLAG_HAS_PAIR_VAL
+        | _mps_dispatch.IPA_V2_FLAG_HAS_MASK
+    )
+    assert seen_calls == [((6, n, h, c_h), True, expected_flags, False)]
+    assert res is not None and len(res) == 8
+    assert res[0] == "mps_v2"
+    assert res[1] == expected_flags
+    assert res[2] is not None and res[2].dtype == torch.float32 and tuple(res[2].shape) == (6, n)
+    assert tuple(res[3].shape) == (2, 3, n, h, c_h)
+    assert tuple(res[4].shape) == (2, 3, n, h, n_vp, 3)
+    assert tuple(res[5].shape) == (2, 3, n, h, n_vp)
+    assert tuple(res[6].shape) == (2, 3, n, h, c_z)
+    assert res[7] is None
 
     # ipa_fwd() must pass allow_mps=False when grad is enabled & any input requires_grad.
     allow_flags: list[bool] = []
@@ -1120,6 +1165,12 @@ def test_convert_and_mps_guards_recycles_extra_bias_and_logger(monkeypatch: pyte
         )
         assert not handled and out is None and reason == "mps_extra_attn_bias_unsupported"
 
+    # The converter chains single-pass calls while the native stack stays single-pass.
+    def _run_pass(_desc, _kind, _mod, inputs):
+        assert inputs["_n_passes"] == 1
+        return inputs["z"] + 1
+
+    monkeypatch.setattr(_mps_dispatch, "dispatch_converted_module", _run_pass)
     handled_r, out_r, reason_r = conv_mod._try_non_cuda_device_dispatch(
         fake_state,
         "esmfold2",
@@ -1128,7 +1179,8 @@ def test_convert_and_mps_guards_recycles_extra_bias_and_logger(monkeypatch: pyte
         primary_t=fake_pt,
         grad_on=False,
     )
-    assert not handled_r and out_r is None and reason_r == "mps_esmfold2_recycles_unsupported"
+    assert handled_r and reason_r == "ok"
+    assert out_r.item() == 2
 
     # Direct defense-in-depth guards in _mps_dispatch._dispatch_coarse_stack.
     assert _mps_dispatch._dispatch_coarse_stack(

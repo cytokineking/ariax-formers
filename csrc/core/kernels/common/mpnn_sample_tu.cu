@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Native CUDA ProteinMPNN / SolubleMPNN / LigandMPNN-decoder engine.
 // Pure C++/CUDA core (ZERO PyTorch/JAX headers).

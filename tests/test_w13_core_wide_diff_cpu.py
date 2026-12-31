@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave 13 Track W13-A CPU verification tests:
   1. Split EDM V2 PRE / POST C-ABI structs, validation, stub dispatch, and PyTorch ops/refs.
   2. Wide Pairformer (C_z=256/320/384/512) Seam 1, L%8!=0 tail handling, and C_z=256 TM_in->PT fusion.
@@ -16,6 +16,7 @@ import subprocess
 import sysconfig
 
 import pytest
+from _cuda_mock_helpers import ENGINE_FP32_LAUNCHER_STUBS_BODY
 import torch
 from torch.utils import cpp_extension
 
@@ -393,6 +394,9 @@ int32_t pf_boltzgen_qk_norm_packed_qkvg_launch(const PfBoltzGenQkNormParams&, vo
 int32_t pf_boltzgen_mini_trimul_fwd_launch(const PfBoltzGenMiniTriMulParams&, const void*, void*, const uint8_t*, const uint8_t*, void*, unsigned long long, void*, unsigned long long, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_miniformer_stack_fwd_launch(const PfBoltzGenMiniformerLayerParams*, uint32_t, const void*, const void*, void*, void*, const uint8_t*, const uint8_t*, void*, unsigned long long, void*, unsigned long long, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_cond_trans_fwd_launch(const PfBoltzGenCondTransParams&, const void*, const void*, const void*, void*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+int32_t pf_single_apb_fp32_fwd_launch(const PfSingleApbParams&, const float*, const void*, const void*, const void*, uint8_t, float*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+int32_t pf_single_trans_fp32_fwd_launch(const PfTransParams&, const void*, void*, uint8_t, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+int32_t pf_transpose_mask_lm_to_cll_launch(const void*, void*, uint32_t, uint32_t, const uint8_t*, const uint8_t*, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_opm_fwd_launch(const PfOpmParams&, const void*, const void*, void*, const uint8_t*, const uint8_t*, const uint8_t*, const float*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_boltzgen_cond_trans_f32_fwd_launch(const PfBoltzGenCondTransParams&, const void*, const void*, const void*, void*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
 int32_t pf_msa_pwa_fwd_launch(const PfMsaPwaParams&, const void*, const void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
@@ -843,8 +847,10 @@ def test_w13_ops_edm_pre_post_parity_and_pack_infer(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(
         torch_ops,
         "_cast_pack_tensor",
-        lambda t, dst_field, device: t.detach().to(
-            dtype=torch.bfloat16 if (dst_field.endswith("_w") or dst_field in torch_ops._BF16_EXACT_FIELDS) else torch.float32
+        lambda t, dst_field, device, fp32_weights=False: t.detach().to(
+            dtype=torch.float32
+            if fp32_weights
+            else (torch.bfloat16 if (dst_field.endswith("_w") or dst_field in torch_ops._BF16_EXACT_FIELDS) else torch.float32)
         ).contiguous(),
     )
     w_dict = {
@@ -877,7 +883,7 @@ def test_w13_source_invariants_and_bridge_compile(tmp_path: Path) -> None:
     bwd_src = (CORE_DIR / "kernels" / "common" / "pairformer_bwd_tu.cu").read_text(encoding="utf-8")
     assert "triattn_bwd_reduce_db_det_kernel<9>" in bwd_src
     assert "triattn_bwd_reduce_db_det_kernel<17>" in bwd_src
-    assert "(p.H_tri >= 1u) && (p.H_tri <= 16u)" in bwd_src
+    assert "(p.H_tri >= 1u && p.H_tri <= 16u)" in bwd_src
 
     mf_hdr = (CORE_DIR / "kernels" / "sm120a" / "pairformer_megafuse_sm120a.cuh").read_text(encoding="utf-8")
     assert "Seam1WideSmemBytes" in mf_hdr

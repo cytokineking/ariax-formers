@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU mathematical parity & C-ABI verification suite for Track W16-E.
 
 Covers:
@@ -310,7 +310,7 @@ def test_common_cuda_tus_forbidden_op_audit() -> None:
     for path in (ECO_CUH, ECO_CU, EDGE_CU):
         text = path.read_text(encoding="utf-8")
         assert "Copyright (c) 2026 Ariax Bio, LLC." in text
-        assert "LicenseRef-AriaxBio-SAL-1.1" in text
+        assert "LicenseRef-AriaxBio-SAL-1.2" in text
         code_only = re.sub(r"//.*", "", text)
         for bad in ("wgmma", "tcgen05", "cudaMalloc(", "cudaFree(", "cudaDeviceSynchronize("):
             assert bad not in code_only, f"Forbidden token {bad!r} in {path.name}"

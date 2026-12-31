@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Ariax Bio, LLC. All rights reserved. */
-/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2 */
 /*
  * Authoritative C-ABI v2.1 execution header for Pairformer, MSAModule,
  * ESMFold2, Protenix v2, OpenFold3, Boltz-2, BoltzGen, Chai-1, and

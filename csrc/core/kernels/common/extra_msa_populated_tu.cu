@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Wave-3 populated ExtraMsaStack (E = 1..5120, C_m = 64, C_z = 128) streamed
 // CUDA kernels + zero-transpose fused MSAPairWeightedAveraging v2 launcher.

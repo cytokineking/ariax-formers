@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Wave 12 Astra Audit Cherry-Pick CPU verification suite (13 P0/P1 fixes + EF2 add-on)."""
 from __future__ import annotations
 
@@ -244,15 +244,15 @@ def test_astra_diffusion_graph_stream_key_and_event_after_clone(monkeypatch: pyt
         out2 = runner.run_step(_step, (torch.full((2,), 5.0),), clone_output=True)
         assert torch.allclose(out2, torch.full((2,), 6.0))
         assert events_log == ["wait:e1:11", "replay", "clone", "record:e1:11"]
-        assert k1[-1] == 0
-        # Verify stream_id changes key when tensor.is_cuda is True.
+        assert 0 in k1
+        # Verify stream_id changes key when tensor.is_cuda is True (without assuming tuple index).
         t_cuda = torch.ones(2)
         monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
         cur_stream_holder["id"] = 101
         ka, _, _ = runner._build_key_and_static_state((t_cuda,))
         cur_stream_holder["id"] = 202
         kb, _, _ = runner._build_key_and_static_state((t_cuda,))
-        assert ka[-1] == 101 and kb[-1] == 202 and ka != kb
+        assert ka[-2] == 101 and kb[-2] == 202 and ka != kb
 
 
 
@@ -312,11 +312,20 @@ def test_astra_esmfold2_diff_contract_and_no_inner_graph_runner():
     )
     assert bad_beta is None
 
-    bad_cache, _ = ef2_plugin.bind_strict_reason(
+    empty_cache, empty_reason = ef2_plugin.bind_strict_reason(
         _dummy_fwd,
         object(),
         (torch.zeros(1, 2, 4), torch.zeros(1, 2, 4), torch.zeros(1, 2, 2, 4)),
         {"beta": 0.0, "num_diffusion_samples": 1, "inference_cache": {}},
+        contract=ef2_plugin._EF2_DIFF_TRANSFORMER_CONTRACT,
+    )
+    assert empty_cache is not None, f"expected empty cache accepted, got {empty_reason}"
+
+    bad_cache, _ = ef2_plugin.bind_strict_reason(
+        _dummy_fwd,
+        object(),
+        (torch.zeros(1, 2, 4), torch.zeros(1, 2, 4), torch.zeros(1, 2, 2, 4)),
+        {"beta": 0.0, "num_diffusion_samples": 1, "inference_cache": {"pair_bias_rows": torch.zeros(1)}},
         contract=ef2_plugin._EF2_DIFF_TRANSFORMER_CONTRACT,
     )
     assert bad_cache is None

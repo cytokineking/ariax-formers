@@ -1,0 +1,449 @@
+{
+  "classes": [
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config",
+        "with_single": "with_single"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "PairFormerIteration",
+      "contract_key": "af3.PairFormerIteration",
+      "disposition": "native_candidate",
+      "expected_op": "pairformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "act"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "pair_mask"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "single_act"
+            },
+            {
+              "annotation": null,
+              "default": "None",
+              "has_default": true,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "seq_mask"
+            }
+          ],
+          "raw": "(self, act, pair_mask, single_act = None, seq_mask = None)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Config",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": "model_config.GlobalConfig",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": "False",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "with_single"
+          },
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config: Config, global_config: model_config.GlobalConfig, with_single = False, name)",
+        "return_annotation": null
+      },
+      "module_path": "alphafold3.model.network.modules",
+      "notes": "Wave 2 Haiku Layer-2 adapter; capital F, pair-first args and (act, single_act) return when with_single=True. Requires TRIATTN_END_BIAS_NO_TRANSPOSE (bit 7). Prepacked-weight prerequisite: requires _afm_packed_slab, _afm_blocks + _afm_cfg, or an explicit backend; stock Haiku instances without prepacked weights decline with 'missing_prepacked_weights'.",
+      "plugin": "alphafold3",
+      "qualname": "PairFormerIteration",
+      "source_file": "src/alphafold3/model/network/modules.py"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "EvoformerIteration",
+      "contract_key": "af3.EvoformerIteration",
+      "disposition": "native_candidate",
+      "expected_op": "msa_module_fwd_jax",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "activations"
+            },
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "masks"
+            }
+          ],
+          "raw": "(self, activations, masks)",
+          "return_annotation": null
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Config",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": "model_config.GlobalConfig",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": "'evoformer_iteration'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config: Config, global_config: model_config.GlobalConfig, name = 'evoformer_iteration')",
+        "return_annotation": null
+      },
+      "module_path": "alphafold3.model.network.modules",
+      "notes": "Wave 2 Haiku Layer-2 adapter; dict {'msa', 'pair'} in/out dispatching msa_module_fwd_jax with OPM before MSAAttention (opm_after_pwa=0, opm_bias_after_mean=0), TRIATTN_END_BIAS_NO_TRANSPOSE (bit 7), OPM_HAS_OUT_BIAS (bit 14), and column-uniform msa_mask. Prepacked-weight prerequisite: requires _afm_packed_slab, _afm_blocks + _afm_cfg, or an explicit backend; stock Haiku instances without prepacked weights decline with 'missing_prepacked_weights'.",
+      "plugin": "alphafold3",
+      "qualname": "EvoformerIteration",
+      "source_file": "src/alphafold3/model/network/modules.py"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "Evoformer",
+      "contract_key": "af3.Evoformer",
+      "disposition": "decline_verified",
+      "expected_op": "pairformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": "feat_batch.Batch",
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "batch"
+            },
+            {
+              "annotation": "dict[str, jnp.ndarray]",
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "prev"
+            },
+            {
+              "annotation": "jnp.ndarray",
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "target_feat"
+            },
+            {
+              "annotation": "jnp.ndarray",
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "key"
+            }
+          ],
+          "raw": "(self, batch: feat_batch.Batch, prev: dict[str, jnp.ndarray], target_feat: jnp.ndarray, key: jnp.ndarray) -> dict[str, jnp.ndarray]",
+          "return_annotation": "dict[str, jnp.ndarray]"
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Config",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": "model_config.GlobalConfig",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": null,
+            "default": "'evoformer'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config: Config, global_config: model_config.GlobalConfig, name = 'evoformer')",
+        "return_annotation": null
+      },
+      "module_path": "alphafold3.model.network.evoformer",
+      "notes": "Whole-trunk Haiku container taking (batch, prev, target_feat, key); intentionally unhooked (Layer-2 boundaries are EvoformerIteration and PairFormerIteration).",
+      "plugin": "alphafold3",
+      "qualname": "Evoformer",
+      "source_file": "src/alphafold3/model/network/evoformer.py"
+    },
+    {
+      "attributes": {
+        "config": "config",
+        "global_config": "global_config"
+      },
+      "bases": [
+        "hk.Module"
+      ],
+      "child_modules": [],
+      "class_name": "Transformer",
+      "contract_key": "af3.Transformer",
+      "disposition": "native_candidate",
+      "expected_op": "diff_transformer_fwd",
+      "extra_methods": {
+        "__call__": {
+          "has_var_keyword": false,
+          "has_var_positional": false,
+          "parameters": [
+            {
+              "annotation": null,
+              "default": null,
+              "has_default": false,
+              "is_required": false,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "self"
+            },
+            {
+              "annotation": "jnp.ndarray",
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "act"
+            },
+            {
+              "annotation": "jnp.ndarray",
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "mask"
+            },
+            {
+              "annotation": "jnp.ndarray",
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "single_cond"
+            },
+            {
+              "annotation": "jnp.ndarray | None",
+              "default": null,
+              "has_default": false,
+              "is_required": true,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "pair_cond"
+            }
+          ],
+          "raw": "(self, act: jnp.ndarray, mask: jnp.ndarray, single_cond: jnp.ndarray, pair_cond: jnp.ndarray | None) -> jnp.ndarray",
+          "return_annotation": "jnp.ndarray"
+        }
+      },
+      "forward_signature": null,
+      "init_signature": {
+        "has_var_keyword": false,
+        "has_var_positional": false,
+        "parameters": [
+          {
+            "annotation": null,
+            "default": null,
+            "has_default": false,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "self"
+          },
+          {
+            "annotation": "Config",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "config"
+          },
+          {
+            "annotation": "model_config.GlobalConfig",
+            "default": null,
+            "has_default": false,
+            "is_required": true,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "global_config"
+          },
+          {
+            "annotation": "str",
+            "default": "'transformer'",
+            "has_default": true,
+            "is_required": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "name"
+          }
+        ],
+        "raw": "(self, config: Config, global_config: model_config.GlobalConfig, name: str = 'transformer')",
+        "return_annotation": null
+      },
+      "module_path": "alphafold3.model.network.diffusion_transformer",
+      "notes": "Wave 2 Haiku Layer-2 adapter; maps mask->seq_mask and pair_cond->z_in, expanding 2D [L, C] activations to [1, L, C] and squeezing back (pair_cond=None, invalid super_block_size, mismatched mask rank, and nonuniform batched masks decline). Prepacked-weight prerequisite: requires _afm_packed_slab, _afm_blocks + _afm_cfg, or an explicit backend; stock Haiku instances without prepacked weights decline with 'missing_prepacked_weights'.",
+      "plugin": "alphafold3",
+      "qualname": "Transformer",
+      "source_file": "src/alphafold3/model/network/diffusion_transformer.py"
+    }
+  ],
+  "commit": "d620e0a7",
+  "family": "alphafold3",
+  "package": "alphafold3",
+  "schema_version": 1,
+  "source_kind": "source_ast",
+  "trigger_modules": [
+    "alphafold3.model.network.modules",
+    "alphafold3.model.network.evoformer",
+    "alphafold3.model.network.diffusion_transformer"
+  ],
+  "upstream_repo": "google-deepmind/alphafold3",
+  "version": "3.0.5"
+}

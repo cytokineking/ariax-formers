@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Build, digest, discovery, and RTLD_LOCAL loader for ``libariax_formers_torch_ext``.
 
 Links solely against ``libariax_formers_core_{arch}_{digest}.so`` via ``$ORIGIN``
@@ -26,6 +26,7 @@ import tempfile
 import threading
 from typing import Any, Iterator
 
+from ariax_formers.core import env as _afm_env
 from ariax_formers.core.env import cache_root
 from ariax_formers.core.paths import csrc_root, find_csrc_root
 
@@ -427,6 +428,7 @@ def write_torch_ext_manifest(
         "source_only_digest": src_digest,
         "full_digest": full_digest,
         "arch": arch_tag,
+        "arch_tag": arch_tag,
         "core_digest": core_digest,
         "short_torch_ver": short_torch_ver,
         "torch_abi_tag": torch_abi_tag,
@@ -437,6 +439,13 @@ def write_torch_ext_manifest(
     for key in ("python_tag", "torch_ver", "cuda_ver"):
         if key in parts:
             payload[key] = parts[key]
+    if "torch_ver" in parts:
+        payload["torch_version"] = parts["torch_ver"]
+    if "python_tag" in parts:
+        py_tag = str(parts["python_tag"])
+        payload["python_abi"] = ("cp" + py_tag.replace(".", "")) if "." in py_tag else py_tag
+    if "cuda_ver" in parts:
+        payload["cuda_major"] = get_cuda_major_tag(torch_abi_tag)
     _write_json_atomic(mpath, payload)
     return mpath
 
@@ -710,8 +719,13 @@ def get_cuda_major_tag(torch_abi_tag: str | None = None) -> str:
     return low.split(".", 1)[0]
 
 
-def honest_torch_ext_filename(short_torch_ver: str, abi_tag: str) -> str:
-    """Return honest ABI-qualified filename ``libariax_formers_torch_ext_torch{ver}_{abi}.so``.
+def honest_torch_ext_filename(
+    short_torch_ver: str,
+    abi_tag: str,
+    *,
+    arch_tag: str | None = None,
+) -> str:
+    """Return honest ABI-qualified filename ``libariax_formers_torch_ext_torch{ver}_{abi}[_{arch}].so``.
 
     When *abi_tag* contains runtime delimiters such as ``:``, ``|``, or ``+``,
     hashes it to a deterministic filename-safe ``abi_<sha256[:16]>`` slug while
@@ -724,6 +738,9 @@ def honest_torch_ext_filename(short_torch_ver: str, abi_tag: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", s_abi):
         digest = hashlib.sha256(s_abi.encode("utf-8")).hexdigest()[:16]
         s_abi = f"abi_{digest}"
+    if arch_tag is not None:
+        norm_arch = normalize_arch_tag(arch_tag) or str(arch_tag).strip()
+        return f"libariax_formers_torch_ext_torch{s_ver}_{s_abi}_{norm_arch}.so"
     return f"libariax_formers_torch_ext_torch{s_ver}_{s_abi}.so"
 
 
@@ -753,6 +770,7 @@ def _find_packaged_wheel_binaries(
     torch_version: str | None = None,
     lib_dir: Path | None = None,
     include_stable_abi3: bool = True,
+    stable_abi3_only: bool = False,
 ) -> tuple[Path | None, Path | None]:
     """Resolve and validate wheel-installed ``ariax_formers/_lib/manifest.json``.
 
@@ -797,9 +815,18 @@ def _find_packaged_wheel_binaries(
             eff_py_abi = "cp" + py_tag.replace(".", "")
 
     core_path: Path | None = None
-    exact_ext: Path | None = None
+    exact_ext_arch: Path | None = None
+    exact_ext_generic: Path | None = None
     stable_ext: Path | None = None
     legacy_ext: Path | None = None
+
+    def _entry_core_dep_ok(ent: dict[str, Any]) -> bool:
+        audit = ent.get("audit")
+        if isinstance(audit, dict):
+            for dep in audit.get("needed", ()):
+                if isinstance(dep, str) and dep.startswith("libariax_formers_core_") and dep != expected_core_name:
+                    return False
+        return True
 
     for entry in entries:
         if not isinstance(entry, dict):
@@ -821,6 +848,8 @@ def _find_packaged_wheel_binaries(
                 continue
             core_path = cand
         elif kind == "torch_ext_stable_abi3" and fn == _PACKAGED_TORCH_EXT_STABLE_ABI3_NAME:
+            if entry.get("arch_tag") not in (None, eff_arch) or not _entry_core_dep_ok(entry):
+                continue
             if "abi_version" in entry and entry["abi_version"] not in (None, 1):
                 continue
             if eff_torch_ver is not None and not is_stable_abi3_eligible(eff_torch_ver):
@@ -829,6 +858,8 @@ def _find_packaged_wheel_binaries(
                 continue
             stable_ext = cand
         elif kind == "torch_ext":
+            if entry.get("arch_tag") not in (None, eff_arch) or not _entry_core_dep_ok(entry):
+                continue
             if "abi_version" in entry and entry["abi_version"] not in (None, 1):
                 continue
             if not _verify_file_sha256(cand, entry.get("sha256")):
@@ -847,7 +878,10 @@ def _find_packaged_wheel_binaries(
                     parsed = _HONEST_TORCH_EXT_RE.match(fn)
                     if parsed is None or parsed.group(1) != short_ver:
                         continue
-                exact_ext = cand
+                if entry.get("arch_tag") == eff_arch:
+                    exact_ext_arch = cand
+                else:
+                    exact_ext_generic = cand
             elif fn == _PACKAGED_TORCH_EXT_ABI3_NAME:
                 if short_ver is not None and "short_torch_ver" in entry and entry["short_torch_ver"] != short_ver:
                     continue
@@ -859,7 +893,9 @@ def _find_packaged_wheel_binaries(
                     continue
                 legacy_ext = cand
 
-    ext_path = exact_ext or (stable_ext if include_stable_abi3 else None) or legacy_ext
+    if stable_abi3_only:
+        return core_path, stable_ext
+    ext_path = exact_ext_arch or exact_ext_generic or (stable_ext if include_stable_abi3 else None) or legacy_ext
     return core_path, ext_path
 
 
@@ -886,6 +922,7 @@ def load_torch_stable_abi3(
         torch_version=torch_ver_str,
         lib_dir=lib_dir,
         include_stable_abi3=True,
+        stable_abi3_only=True,
     )
     if ext_path is None or ext_path.name != _PACKAGED_TORCH_EXT_STABLE_ABI3_NAME or not ext_path.is_file():
         return None
@@ -1458,6 +1495,16 @@ def build_torch_ext(
                     seen_incs.add(flag)
 
         suffix = out_path.suffix
+        if not _afm_env.get_env_bool("AFM_QUIET", default=False) and not _afm_env.no_banner_enabled():
+            try:
+                torch_ver_label = str(spec["short_ver"]).replace("_", ".")
+                sys.stderr.write(
+                    f"[ariax-formers] Compiling native PyTorch bridge for {arch_tag} "
+                    f"(Torch {torch_ver_label} into {out_dir})...\n"
+                )
+                sys.stderr.flush()
+            except Exception:
+                pass
         with tempfile.TemporaryDirectory(dir=str(out_dir)) as td:
             obj_path = Path(td) / "afm_torch_bridge.o"
             tmp_so = Path(td) / f"tmp_ext{suffix}"

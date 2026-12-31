@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Apple Silicon Metal backend package for ``ariax-formers``.
 
@@ -133,9 +133,10 @@ _METAL_OPS_ATTRS: dict[str, tuple[str, str]] = {
     "pack_template_stack_weights": ("ariax_formers.metal._metal_template_stack", "pack_template_stack_weights"),
     "pack_template_stack_weights_from_haiku": ("ariax_formers.metal._metal_template_stack", "pack_template_stack_weights_from_haiku"),
     "template_stack_enabled": ("ariax_formers.metal._metal_template_stack", "template_stack_enabled"),
-    # Experimental native Apple Silicon PyTorch MPS backend (zero eager torch import)
+    # Native Apple Silicon PyTorch MPS backend (zero eager torch import)
     "check_memory_fit": ("ariax_formers.metal._mps_dispatch", "check_memory_fit"),
     "is_mps_native_available": ("ariax_formers.metal._mps_dispatch", "is_mps_native_available"),
+    "mps_enabled": ("ariax_formers.metal._mps_dispatch", "mps_enabled"),
     "mps_experimental_enabled": ("ariax_formers.metal._mps_dispatch", "mps_experimental_enabled"),
 }
 

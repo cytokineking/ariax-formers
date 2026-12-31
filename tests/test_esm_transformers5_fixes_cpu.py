@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CPU regression tests for Fix Track F2 (ESMC / ESM2 / HF ESMFold / ESMFold2 on transformers 5.27.1 & esm 3.5.1).
 
 Covers all 5 live RTX 5090 Lane 4 bugs:
@@ -12,8 +12,8 @@ Covers all 5 live RTX 5090 Lane 4 bugs:
      (plus ``(*args, **kwargs)`` decorator shims) while still rejecting genuinely unknown kwargs.
   4. ``esmc.py`` skips benign inactive ``transformers.utils.output_capturing`` ``OutputRecorder`` hooks
      for default inference (``output_hidden_states=False, output_attentions=False``) and validates
-     ``transformers 5.x`` ``position_embeddings=(cos, sin)``, while still declining on active
-     collectors, ``output_hidden_states=True``, ``output_attentions=True``, or any genuine user hook.
+     ``transformers 5.x`` ``position_embeddings=(cos, sin)``. Hidden-state recording preserves raw
+     block outputs, while attention collectors and genuine user hooks still trigger fallback.
   5. ``esmfold2.py`` & ``esmc.py`` detect and accelerate ``transformers 5.27.1`` ``biohub/ESMFold2-Fast``
      (``transformers.models.esmfold2.modeling_esmfold2.EsmFold2PairUpdateStack`` + ``folding_trunk``
      + ``EsmFold2Transition.mlp.{gate_up_proj,down_proj}``, and ``EsmcModel`` with ``.layers``).
@@ -693,8 +693,20 @@ def test_fix4_esmc_ignores_inactive_transformers_output_recorder_hooks_only(
 
     x = torch.randn(1, 5, 64)
     pos_emb = _default_hf_pos_emb(5, 64, 10000.0, bsz=1, dtype=x.dtype)
+
+    def record_hidden_states() -> list[torch.Tensor]:
+        collector: dict[str, list[torch.Tensor]] = {"hidden_states": []}
+        tok = oc_mod._active_collector.set(collector)
+        try:
+            with torch.no_grad():
+                enc(x, position_embeddings=pos_emb, output_hidden_states=True, return_dict=False)
+        finally:
+            oc_mod._active_collector.reset(tok)
+        return collector["hidden_states"]
+
     with torch.no_grad():
         (ref_out,) = enc(x, position_embeddings=pos_emb, output_hidden_states=False, return_dict=False)
+    ref_states = record_hidden_states()
     enc.stock_calls = 0
 
     afm_contract.reset_dispatch_stats()
@@ -715,33 +727,28 @@ def test_fix4_esmc_ignores_inactive_transformers_output_recorder_hooks_only(
         torch.testing.assert_close(got2, ref_out, atol=1e-4, rtol=1e-4)
         assert afm_contract.get_dispatch_stats()["dispatches"].get("esmc:esm2_hf:cpu") == 2
 
-        # 2) output_hidden_states=True MUST decline with descendant_hook & populate collector.
-        collector: dict[str, list[Any]] = {"hidden_states": []}
-        tok = oc_mod._active_collector.set(collector)
-        try:
-            with torch.no_grad():
-                _ = enc(x, position_embeddings=pos_emb, output_hidden_states=True, return_dict=False)
-        finally:
-            oc_mod._active_collector.reset(tok)
-        assert enc.stock_calls == 1
-        assert len(collector["hidden_states"]) == 2
-        assert afm_contract.get_dispatch_stats()["declines"].get("esmc:esm2_hf:descendant_hook") == 1
+        # 2) OutputRecorder sees each raw block output before the encoder's final norm.
+        states = record_hidden_states()
+        assert enc.stock_calls == 0
+        assert afm_contract.get_dispatch_stats()["dispatches"].get("esmc:esm2_hf:cpu") == 3
+        assert len(states) == len(ref_states) == len(enc.layer)
+        torch.testing.assert_close(states, ref_states, atol=1e-4, rtol=1e-4)
 
-        # 3) Active collector even when output_hidden_states arg omitted MUST decline.
+        # 3) An active attention collector still requires the stock encoder.
         tok = oc_mod._active_collector.set({"attentions": []})
         try:
             with torch.no_grad():
                 _ = enc(x, position_embeddings=pos_emb, return_dict=False)
         finally:
             oc_mod._active_collector.reset(tok)
-        assert enc.stock_calls == 2
-        assert afm_contract.get_dispatch_stats()["declines"].get("esmc:esm2_hf:descendant_hook") == 2
+        assert enc.stock_calls == 1
+        assert afm_contract.get_dispatch_stats()["declines"].get("esmc:esm2_hf:descendant_hook") == 1
 
         # 4) Custom shifted position_embeddings MUST decline cleanly.
         shifted_pos = (pos_emb[0].roll(1, dims=1), pos_emb[1].roll(1, dims=1))
         with torch.no_grad():
             _ = enc(x, position_embeddings=shifted_pos, return_dict=False)
-        assert enc.stock_calls == 3
+        assert enc.stock_calls == 2
         assert afm_contract.get_dispatch_stats()["declines"].get("esmc:esm2_hf:custom_position_embeddings") == 1
 
         # 5) Genuine user forward hook (or pre/backward hook) on layer OR attention.self MUST decline!
@@ -751,7 +758,7 @@ def test_fix4_esmc_ignores_inactive_transformers_output_recorder_hooks_only(
             with torch.no_grad():
                 _ = enc(x, position_embeddings=pos_emb, return_dict=False)
             assert user_fired == [1]
-            assert enc.stock_calls == 4
+            assert enc.stock_calls == 3
         finally:
             uh.remove()
 
@@ -761,14 +768,14 @@ def test_fix4_esmc_ignores_inactive_transformers_output_recorder_hooks_only(
             with torch.no_grad():
                 _ = enc(x, position_embeddings=pos_emb, return_dict=False)
             assert attn_fired == [1]
-            assert enc.stock_calls == 5
+            assert enc.stock_calls == 4
         finally:
             ah.remove()
 
-        # 6) output_attentions=True fails closed (contract_mismatch or descendant_hook).
+        # 6) output_attentions=True falls back to the stock encoder.
         with torch.no_grad():
             _ = enc(x, position_embeddings=pos_emb, output_attentions=True, return_dict=False)
-        assert enc.stock_calls == 6
+        assert enc.stock_calls == 5
     finally:
         esmc_plugin.unpatch_module(enc)
 

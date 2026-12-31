@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Worker W7-A CPU verification suite:
   1. Zero-sync-on-hit, capture-safe mask provenance classifier & LRU cache.
   2. ProteinHunter outer-product separable & all-valid mask tagging.
@@ -329,7 +329,7 @@ int main() {
   static_assert(AFM_PF_OP_TRIMUL_MXFP8 == (1ULL << 29));
   static_assert(AFM_PF_OP_DIFF_SCOND_BROADCAST_B == (1ULL << 30));
   static_assert(AFM_PF_OP_DIFF_PRECOMP_E4M3_BIAS == (1ULL << 31));
-  static_assert(AFM_PF_OP_VALID_MASK == ((1ULL << 38) - 1ULL));
+  static_assert(AFM_PF_OP_VALID_MASK == ((1ULL << 39) - 1ULL));
 
   // 2) Lossless granular telemetry packing inside 56B AfmPfRouteStats.reserved.
   uint64_t packed = afm_pf_pack_route_telemetry(48, 48, 12, 6, 32, 16, 0x05, 8);
@@ -1151,7 +1151,7 @@ def test_regression7_fake_impl_rank3_tiered_tape_and_esmc_rstd():
     )
     assert t_big > t0 > 0
 
-    # D_tri=64 is now supported in Wave 8 native backward; D_tri=128 and H_tri=16 return 0 tape bytes.
+    # D_tri=64 and H_tri=16 are supported in native backward; D_tri=128 and H_tri=17 return 0 tape bytes.
     assert torch_ops._query_pf_bwd_tape_bytes_meta(
         _FakeZRank3(), _FakeSRank2(), base_flags, 4, True,  # type: ignore[arg-type]
         c_z_mid=128, h_tri=4, d_tri=64, h_s=16, d_s=24, vram_budget_bytes=1 << 30,
@@ -1165,6 +1165,11 @@ def test_regression7_fake_impl_rank3_tiered_tape_and_esmc_rstd():
     assert torch_ops._query_pf_bwd_tape_bytes_meta(
         _FakeZRank3(), _FakeSRank2(), base_flags, 4, True,  # type: ignore[arg-type]
         c_z_mid=128, h_tri=16, d_tri=16, h_s=16, d_s=24, vram_budget_bytes=1 << 30,
+        model_kind=int(ModelKind.PROTENIX_V2),
+    ) > 0
+    assert torch_ops._query_pf_bwd_tape_bytes_meta(
+        _FakeZRank3(), _FakeSRank2(), base_flags, 4, True,  # type: ignore[arg-type]
+        c_z_mid=128, h_tri=17, d_tri=16, h_s=16, d_s=24, vram_budget_bytes=1 << 30,
         model_kind=int(ModelKind.PROTENIX_V2),
     ) == 0
 
@@ -1272,7 +1277,8 @@ def test_regression8_protenix_v2_d64_fwd_ok_bwd_falls_back(monkeypatch: pytest.M
     assert mod.orig_calls == 0
     protenix_plugin.unpatch_module(mod)
 
-    # Separate backward gate in convert.py MUST still reject H_tri > 8 (e.g. H_tri=16, D_tri=16)!
+    # Separate auto-routing backward gate in convert.py rejects non-D32 H_tri=16 on C_z=256.
+    monkeypatch.delenv("AFM_ALLOW_WIDE_H16_BWD", raising=False)
     mod_c = _MiniProtenixV2D64Stack().eval()
     for p in mod_c.parameters():
         p.requires_grad_(False)
@@ -1321,7 +1327,7 @@ def test_regression8_protenix_v2_d64_fwd_ok_bwd_falls_back(monkeypatch: pytest.M
     assert conv_native_calls == [False]
     mod_c(s_g, z_g)
     assert conv_native_calls == [False]
-    assert state_c.last_fallback_reason == "native_bwd_unsupported_geometry_or_flags"
+    assert state_c.last_fallback_reason == "wide_h_tri_bwd_disabled_auto"
     assert mod_c.orig_calls == 1
 
 

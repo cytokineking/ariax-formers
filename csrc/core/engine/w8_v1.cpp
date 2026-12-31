@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+// SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 //
 // Host C++20 W8A16 layout planner, precision-firewall validator, CUDA dispatch,
 // and exact host reference quantize/dequantize/SwiGLU-GEMM implementation.

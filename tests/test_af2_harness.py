@@ -9,11 +9,12 @@ import sys
 import types
 from typing import Any
 
-import haiku as hk
-import jax
-import jax.numpy as jnp
 import numpy as np
 import pytest
+
+hk = pytest.importorskip("haiku")
+jax = pytest.importorskip("jax")
+jnp = pytest.importorskip("jax.numpy")
 
 import ariax_formers as afm
 from ariax_formers.cli import build_accel_env

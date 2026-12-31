@@ -1,9 +1,9 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Worker W8-C CPU verification suite for Pairformer Backward Turbo.
 
 Covers:
-  1. Static hygiene (LicenseRef-AriaxBio-SAL-1.1, zero forbidden tokens, balanced
+  1. Static hygiene (LicenseRef-AriaxBio-SAL-1.2, zero forbidden tokens, balanced
      delimiters, backward-compatible public APIs, SMEM <= 48 KiB, zero pad/unpad
      on native-np fast path, B=1 fused dB skip, D=64 dispatch wiring, saved O/LSE
      [L, L, H_tri] doc & D=64 fix).
@@ -51,13 +51,11 @@ TM_HDR = COMMON_DIR / "trimul_c256.cuh"
 TM_TU = COMMON_DIR / "trimul_c256_tu.cu"
 
 
+from _cuda_mock_helpers import find_cxx_compilers
+
+
 def _compilers() -> list[str]:
-    out = []
-    for cand in (shutil.which("clang++"), "/opt/homebrew/bin/g++-16"):
-        if cand and Path(cand).exists():
-            out.append(cand)
-    assert out, "Expected clang++ or /opt/homebrew/bin/g++-16"
-    return out
+    return find_cxx_compilers()
 
 
 def _extract_block(src: str, anchor: str) -> str:
@@ -201,7 +199,7 @@ def test_w8_static_hygiene_and_wiring():
     )
     for path in (BWD_HDR, BWD_TU, TM_HDR, TM_TU):
         txt = path.read_text(encoding="utf-8")
-        assert "LicenseRef-AriaxBio-SAL-1.1" in txt[:400], f"Missing SPDX license in {path}"
+        assert "LicenseRef-AriaxBio-SAL-1.2" in txt[:400], f"Missing SPDX license in {path}"
         for tok in forbidden:
             if tok == "red.global":
                 assert "red.global." not in txt, f"Forbidden token {tok!r} in {path}"
@@ -269,14 +267,6 @@ def test_w8_static_hygiene_and_wiring():
     # Item 6: saved_lse_in doc matches actual [L, L, H_tri] consumer layout.
     assert "ta_lse[2] = {};         // [L, L, H_tri] FP32" in hdr_txt
     assert "saved_lse_in: [L, L, H_tri] FP32" in hdr_txt
-
-    # Static SMEM budgets <= 48 KiB (49,152 B).
-    assert 2 * 64 * 32 * 2 == 8192 <= 49152     # tm_gate_fwd_packed4_padded_vec_kernel
-    assert 4 * 64 * 32 * 2 == 16384 <= 49152    # tm_alg_gate_bwd_pack_padded_vec_kernel<2>
-    assert 64 * 32 * 2 == 4096 <= 49152         # transpose_{cll_to_llc,llc_to_cll}_*_vec_kernel
-    assert (16 * 64 + 16 * 68) * 2 + 16 * 65 * 4 + 2 * 64 * 68 * 2 + 192 == 25984 <= 49152  # apb_db_tiled
-    assert (2 * 32 * 64 * 2 + 2 * 64 * 32) * 2 + 64 == 24640 <= 49152  # triattn_o_lse_tc<64>
-    assert (2 * (2 * 16 * 64) + 2 * 32 * 64 + 2 * 16 * 32) * 2 + 320 == 18752 <= 49152  # triattn_bwd_dkv_tc_d64
 
 
 # -----------------------------------------------------------------------------
@@ -963,7 +953,11 @@ def w8_sim_lib(tmp_path_factory: pytest.TempPathFactory):
                     else run(std::integral_constant<int,16>{}, std::false_type{}, std::false_type{});
                   }
                   launch_cta({(L+31)/32, (L+7)/8, 1}, {32,8,1}, [&]{
-                    triattn_bwd_reduce_db_det_kernel(db_part, static_cast<bf*>(db_out), L, H, n_sp);
+                    if (H <= 8u) {
+                      triattn_bwd_reduce_db_det_kernel<9>(db_part, static_cast<bf*>(db_out), L, H, n_sp);
+                    } else {
+                      triattn_bwd_reduce_db_det_kernel<17>(db_part, static_cast<bf*>(db_out), L, H, n_sp);
+                    }
                   });
                 }
 

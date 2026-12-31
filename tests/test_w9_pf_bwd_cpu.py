@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Worker W9-B CPU verification suite: Replay-Aware Backward, Fast TriAttn dQ+dB, TC SingleAPB BWD.
 
 Covers:
@@ -53,13 +53,11 @@ APB_TU = COMMON_DIR / "single_apb_tu.cu"
 ENG_CPP = ENGINE_DIR / "pairformer_engine.cpp"
 
 
+from _cuda_mock_helpers import ENGINE_FP32_LAUNCHER_STUBS_BODY, find_cxx_compilers
+
+
 def _compilers() -> list[str]:
-    out = []
-    for cand in (shutil.which("clang++"), "/opt/homebrew/bin/g++-16"):
-        if cand and Path(cand).exists():
-            out.append(cand)
-    assert out, "Expected clang++ or /opt/homebrew/bin/g++-16"
-    return out
+    return find_cxx_compilers()
 
 
 def _extract_block(src: str, anchor: str) -> str:
@@ -175,7 +173,7 @@ def _write_cuda_stubs(stub_inc: Path) -> None:
 def test_w9_static_hygiene_and_wiring():
     for path in (BWD_HDR, BWD_TU, APB_HDR, APB_TU, ENG_CPP):
         txt = path.read_text(encoding="utf-8")
-        assert "LicenseRef-AriaxBio-SAL-1.1" in txt[:400], f"Missing SPDX in {path}"
+        assert "LicenseRef-AriaxBio-SAL-1.2" in txt[:400], f"Missing SPDX in {path}"
         for tok in ("cudaMalloc(", "cudaFree(", "cudaDeviceSynchronize", "cudaStreamSynchronize"):
             assert tok not in txt, f"Forbidden {tok!r} in {path}"
 
@@ -593,6 +591,9 @@ def test_w9_engine_replay_olse_live_mock_and_env_ab(tmp_path: Path):
             int32_t pf_boltzgen_mini_trimul_fwd_launch(const PfBoltzGenMiniTriMulParams&, const void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
             int32_t pf_boltzgen_miniformer_stack_fwd_launch(const PfBoltzGenMiniformerLayerParams*, uint32_t, const void*, const void*, void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
             int32_t pf_boltzgen_cond_trans_fwd_launch(const PfBoltzGenCondTransParams&, const void*, const void*, const void*, void*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+            """
+            + ENGINE_FP32_LAUNCHER_STUBS_BODY
+            + r"""
             void pf_diff_set_cublaslt_tile(int) noexcept { }
             int32_t pf_diff_gemm_nt_bf16_lt(cublasHandle_t, int, cudaStream_t, void*, uint64_t, int, int, int, const void*, int, const void*, int, void*, int, float, float) noexcept { return AFM_PF_OK; }
             int32_t pf_kabsch_align_fwd_launch(const float*, const float*, const float*, float*, uint32_t, uint32_t, cudaStream_t) noexcept { return AFM_PF_OK; }
@@ -928,6 +929,9 @@ def test_w9_v1_seq_m_preserved_and_oversized_scratch_aligned(tmp_path: Path):
             int32_t pf_boltzgen_mini_trimul_fwd_launch(const PfBoltzGenMiniTriMulParams&, const void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
             int32_t pf_boltzgen_miniformer_stack_fwd_launch(const PfBoltzGenMiniformerLayerParams*, uint32_t, const void*, const void*, void*, void*, const uint8_t*, const uint8_t*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
             int32_t pf_boltzgen_cond_trans_fwd_launch(const PfBoltzGenCondTransParams&, const void*, const void*, const void*, void*, void*, uint64_t, void*, uint64_t, int, cudaStream_t) noexcept { return AFM_PF_OK; }
+            """
+            + ENGINE_FP32_LAUNCHER_STUBS_BODY
+            + r"""
             void pf_diff_set_cublaslt_tile(int) noexcept { }
             int32_t pf_diff_gemm_nt_bf16_lt(cublasHandle_t, int, cudaStream_t, void*, uint64_t, int, int, int, const void*, int, const void*, int, void*, int, float, float) noexcept { return AFM_PF_OK; }
             int32_t pf_kabsch_align_fwd_launch(const float*, const float*, const float*, float*, uint32_t, uint32_t, cudaStream_t) noexcept { return AFM_PF_OK; }
@@ -1500,7 +1504,11 @@ def _build_fiber_sim_lib(tmp_path: Path) -> ctypes.CDLL:
                     }
                   });
                   launch_cta({(L + 31u) / 32u, (L + 7u) / 8u, 1}, {32, 8, 1}, [&]{
-                    triattn_bwd_reduce_db_det_kernel(db_part, static_cast<bf*>(db_out), L, H, n_sp);
+                    if (H <= 8u) {
+                      triattn_bwd_reduce_db_det_kernel<9>(db_part, static_cast<bf*>(db_out), L, H, n_sp);
+                    } else {
+                      triattn_bwd_reduce_db_det_kernel<17>(db_part, static_cast<bf*>(db_out), L, H, n_sp);
+                    }
                   });
                 }
 
