@@ -337,7 +337,8 @@ def test_vram_budget_clamps_under_preallocate_false_and_preserves_bfc(
     monkeypatch: pytest.MonkeyPatch,
     prealloc_val: str,
 ) -> None:
-    """Under XLA_PYTHON_CLIENT_PREALLOCATE=false with BFC (limit > 0), clamp free to phys_free + reclaim."""
+    """Under XLA_PYTHON_CLIENT_PREALLOCATE=false with BFC (limit > 0), clamp free to
+    phys_free + reclaim minus max(3 GiB, 10% total) non-tape XLA headroom."""
     pytest.importorskip("jax")
     from ariax_formers.jax import build as trunk_build
     from ariax_formers.jax import trunk_ops
@@ -355,18 +356,20 @@ def test_vram_budget_clamps_under_preallocate_false_and_preserves_bfc(
     monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
     monkeypatch.delenv("XLA_CLIENT_MEM_FRACTION", raising=False)
 
-    # 1) Preallocate disabled: shared-GPU external tenant holds 76 GiB -> clamp 70 GiB down to 18 GiB.
+    # 1) Preallocate disabled: shared-GPU external tenant holds 76 GiB -> clamp 70 GiB down to
+    #    18 GiB minus max(3 GiB, 10% * 96 GiB) non-tape XLA headroom.
+    reserve = max(int(3.0 * gib), int(96 * gib * 0.10))
     monkeypatch.setenv("XLA_PYTHON_CLIENT_PREALLOCATE", prealloc_val)
     tot, free = trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO)
     assert tot == 96 * gib
-    assert free == 18 * gib
+    assert free == 18 * gib - reserve
 
-    # 2) Same-process reclaimable ext tape adds to physical availability (18 + 4 = 22 GiB).
+    # 2) Same-process reclaimable ext tape adds to physical availability (18 + 4 - reserve).
     tot_r, free_r = trunk_ops._resolve_vram_budget(
         preset=trunk_build.TC2_TAPE_TIER_AUTO, reclaim_slots=(0,)
     )
     assert tot_r == 96 * gib
-    assert free_r == 22 * gib
+    assert free_r == 22 * gib - reserve
 
     # 3) Zero physical free still floors at 1 (never returns C ABI sentinel 0).
     monkeypatch.setattr(trunk_ops, "_cuda_mem_get_info", lambda *_a: (0, 96 * gib))

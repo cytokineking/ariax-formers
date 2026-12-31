@@ -542,22 +542,19 @@ __device__ __forceinline__ float warp_max(float v) {
   return v;
 }
 __device__ __forceinline__ uint4 quad_transpose_m(const uint32_t (&src)[4], int lane) {
-  const int row = lane & 3;
-  const int quad_base = lane & ~3;
-  const uint32_t quad_mask = 0xfu << quad_base;
-  uint32_t dst[4];
+  const int t4 = lane & 3;
+  uint32_t outw[4];
 #pragma unroll
-  for (int step = 0; step < 4; ++step) {
-    const int src_reg = (row - step) & 3;
-    const int col = (row + step) & 3;
-    const uint32_t tx = (src_reg == 0) ? src[0] : ((src_reg == 1) ? src[1] : ((src_reg == 2) ? src[2] : src[3]));
-    const uint32_t rx = (step == 0) ? tx : __shfl_sync(quad_mask, tx, quad_base | col);
-    if (col == 0) dst[0] = rx;
-    else if (col == 1) dst[1] = rx;
-    else if (col == 2) dst[2] = rx;
-    else dst[3] = rx;
+  for (int k = 0; k < 4; ++k) {
+    const int sidx = (t4 - k) & 3, didx = (t4 + k) & 3;
+    uint32_t send = src[0];
+#pragma unroll
+    for (int i = 1; i < 4; ++i) send = (sidx == i) ? src[i] : send;
+    const uint32_t recv = __shfl_sync(0xfu << (lane & ~3), send, (lane & ~3) | didx);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) if (didx == i) outw[i] = recv;
   }
-  return make_uint4(dst[0], dst[1], dst[2], dst[3]);
+  return make_uint4(outw[0], outw[1], outw[2], outw[3]);
 }
 __device__ __forceinline__ void release_ring_stage(
     int bar_id, uint32_t empty_bar, int lane, int& stage, int& phase, int nstages) {
@@ -626,28 +623,34 @@ __device__ __forceinline__ void ln_fwd_moments_128(
     const uint32_t (&xa)[8][4], float eps,
     float& mu0, float& rstd0, float& mu1, float& rstd1) {
   constexpr float kInvChan = 1.0f / static_cast<float>(C);
-  float sum_row[2] = {0.f, 0.f};
+  float s0 = 0.f, s1 = 0.f;
 #pragma unroll
   for (int grp = 0; grp < 8; ++grp) {
-    const float2 lo0 = bf2f(xa[grp][0]), lo1 = bf2f(xa[grp][2]);
-    const float2 hi0 = bf2f(xa[grp][1]), hi1 = bf2f(xa[grp][3]);
-    sum_row[0] += (lo0.x + lo0.y) + (lo1.x + lo1.y);
-    sum_row[1] += (hi0.x + hi0.y) + (hi1.x + hi1.y);
+    const float2 lo0 = bf2f(xa[grp][0]); s0 += lo0.x + lo0.y;
+    const float2 lo1 = bf2f(xa[grp][2]); s0 += lo1.x + lo1.y;
+    const float2 hi0 = bf2f(xa[grp][1]); s1 += hi0.x + hi0.y;
+    const float2 hi1 = bf2f(xa[grp][3]); s1 += hi1.x + hi1.y;
   }
-  mu0 = quad_sum(sum_row[0]) * kInvChan;
-  mu1 = quad_sum(sum_row[1]) * kInvChan;
-  float var_row[2] = {0.f, 0.f};
+  mu0 = quad_sum(s0) * kInvChan;
+  mu1 = quad_sum(s1) * kInvChan;
+  float v0 = 0.f, v1 = 0.f;
 #pragma unroll
   for (int grp = 0; grp < 8; ++grp) {
-    const float2 lo0 = bf2f(xa[grp][0]), lo1 = bf2f(xa[grp][2]);
-    const float2 hi0 = bf2f(xa[grp][1]), hi1 = bf2f(xa[grp][3]);
-    const float d0x = lo0.x - mu0, d0y = lo0.y - mu0, d1x = lo1.x - mu0, d1y = lo1.y - mu0;
-    const float e0x = hi0.x - mu1, e0y = hi0.y - mu1, e1x = hi1.x - mu1, e1y = hi1.y - mu1;
-    var_row[0] += d0x * d0x + d0y * d0y + d1x * d1x + d1y * d1y;
-    var_row[1] += e0x * e0x + e0y * e0y + e1x * e1x + e1y * e1y;
+    const float2 lo0 = bf2f(xa[grp][0]);
+    const float d0x = lo0.x - mu0, d0y = lo0.y - mu0;
+    v0 += d0x * d0x + d0y * d0y;
+    const float2 lo1 = bf2f(xa[grp][2]);
+    const float d1x = lo1.x - mu0, d1y = lo1.y - mu0;
+    v0 += d1x * d1x + d1y * d1y;
+    const float2 hi0 = bf2f(xa[grp][1]);
+    const float e0x = hi0.x - mu1, e0y = hi0.y - mu1;
+    v1 += e0x * e0x + e0y * e0y;
+    const float2 hi1 = bf2f(xa[grp][3]);
+    const float e1x = hi1.x - mu1, e1y = hi1.y - mu1;
+    v1 += e1x * e1x + e1y * e1y;
   }
-  rstd0 = rsqrtf(quad_sum(var_row[0]) * kInvChan + eps);
-  rstd1 = rsqrtf(quad_sum(var_row[1]) * kInvChan + eps);
+  rstd0 = rsqrtf(quad_sum(v0) * kInvChan + eps);
+  rstd1 = rsqrtf(quad_sum(v1) * kInvChan + eps);
 }
 __device__ __forceinline__ void ln_affine_pack_128(
     const uint32_t (&src)[8][4], uint32_t (&dst)[8][4],
@@ -881,6 +884,7 @@ __device__ __forceinline__ void init_mask_bits(
     uint32_t* s_m, int L, const uint8_t* __restrict__ MASK, int tid) {
   if (tid < 32) {
     const int nw = min((L + 31) >> 5, kMaskWords);
+    const int n_words = min(kMaskWords, ((L + 127) & ~127) >> 5);
     uint32_t has_dead = 0u;
     uint32_t any_live = 0u;
     if (MASK == nullptr) {
@@ -889,7 +893,7 @@ __device__ __forceinline__ void init_mask_bits(
         const int rem = L - i * 32;
         s_m[i] = (rem >= 32) ? 0xffffffffu : ((1u << rem) - 1u);
       }
-      for (int i = nw + tid; i < kMaskWords; i += 32) s_m[i] = 0u;
+      for (int i = nw + tid; i < n_words; i += 32) s_m[i] = 0u;
     } else {
       for (int i = 0; i < nw; ++i) {
         const int idx = i * 32 + tid;
@@ -901,7 +905,7 @@ __device__ __forceinline__ void init_mask_bits(
         any_live |= m;
         if (tid == 0) s_m[i] = m;
       }
-      for (int i = nw + tid; i < kMaskWords; i += 32) s_m[i] = 0u;
+      for (int i = nw + tid; i < n_words; i += 32) s_m[i] = 0u;
     }
     if (tid == 0) {
       s_m[kMaskWords] = has_dead;
@@ -1436,7 +1440,7 @@ __global__ void __launch_bounds__(w8_f1p::THREADS, 1) w8_f1_flat_p_kernel(
     ln_affine_pack_128(xa, ya, gb, gb + C, t4, mu0, r0, mu1, r1, live0, live1);
     const CUtensorMap* omaps[4] = {&tma_q, &tma_k, &tma_v, &tma_g};
     float accs[2][64];
-    auto issue = [&](float (&acc)[64], int c) {
+    auto issue = [&](float (&acc)[64], int c) __attribute__((always_inline)) {
       wg_fence();
 #pragma unroll
       for (int grp = 0; grp < 8; ++grp)
@@ -1619,7 +1623,7 @@ __global__ void __launch_bounds__(w8_f23::THREADS, 2) w8_f2f3_kernel(
     return;
   }
 
-  auto load_bias_tile = [&](int h, int j, int st) {
+  auto load_bias_tile = [&](int h, int j, int st) __attribute__((always_inline)) {
     if (bias_tma_ok) {
       if (Tt == 0) {
         expect_tx(bb(w, st), BT * 2);
@@ -1645,7 +1649,7 @@ __global__ void __launch_bounds__(w8_f23::THREADS, 2) w8_f2f3_kernel(
       if (Tt == 0) arrive(bb(w, st));
     }
   };
-  auto load_kv_stage = [&](int h, int j, int st) {
+  auto load_kv_stage = [&](int h, int j, int st) __attribute__((always_inline)) {
     if (Tt == 0) {
       expect_tx(bkv(w, st), KV_STG * 2);
       // K[row_i] and V[row_i] are reused across all qt_used Q-tile CTAs; keep normal L2 residency.
@@ -2673,7 +2677,7 @@ __global__ void __launch_bounds__(w8_dq::THREADS, 2) w8_b2_dq_b3_kernel(
       load_3d_ef(&tma_q, sQ + kh * PT, bqld, kh * 64, qt * BM, row_i);
   }
 
-  auto load_bias_tile = [&](int h, int j, int st) {
+  auto load_bias_tile = [&](int h, int j, int st) __attribute__((always_inline)) {
     if (bias_tma_ok) {
       if (Tt == 0) {
         expect_tx(bb(w, st), BT * 2);
@@ -2699,7 +2703,7 @@ __global__ void __launch_bounds__(w8_dq::THREADS, 2) w8_b2_dq_b3_kernel(
       if (Tt == 0) arrive(bb(w, st));
     }
   };
-  auto load_kv_stage = [&](int h, int j, int st) {
+  auto load_kv_stage = [&](int h, int j, int st) __attribute__((always_inline)) {
     if (Tt == 0) {
       expect_tx(bkv(w, st), KV_STG * 2);
       // K[row_i] and V[row_i] are reused across all qt_used Q-tile CTAs; keep normal L2 residency.
@@ -2839,7 +2843,7 @@ __global__ void __launch_bounds__(w8_dq::THREADS, 2) w8_b2_dq_b3_kernel(
         named_sync(1 + w, 128);
       }
       const uint32_t kaddr = sK_(w, st), vaddr = sV_(w, st);
-      auto run_tail_mma = [&](float (&arr)[NE], uint32_t addr, uint32_t sd, const uint32_t (&op)[2][4]) {
+      auto run_tail_mma = [&](float (&arr)[NE], uint32_t addr, uint32_t sd, const uint32_t (&op)[2][4]) __attribute__((always_inline)) {
         wg_fence();
         if constexpr (TAIL_N == 8) {
           float tmp[4]; for (int i = 0; i < 4; ++i) tmp[i] = sd ? arr[i] : 0.f;
@@ -2971,7 +2975,7 @@ __global__ void __launch_bounds__(w8_dq::THREADS, 2) w8_b2_dq_b3_kernel(
           u0 = fmaf(dy_k, wa.x, u0); u1 = fmaf(dy_k, wa.y, u1);
           u2 = fmaf(dy_k, wb.x, u2); u3 = fmaf(dy_k, wb.y, u3);
         }
-        auto fin_b3 = [&](float du_v, int in_c, float& do_out, float& dg_out) {
+        auto fin_b3 = [&](float du_v, int in_c, float& do_out, float& dg_out) __attribute__((always_inline)) {
           float g_v = __bfloat162float(__ldg(G_RAW + r_out * C + in_c));
           if (GB != nullptr) g_v += __ldg(GB + in_c);
           const float o_v = __bfloat162float(__ldg(O_RAW + r_out * C + in_c));
@@ -3167,7 +3171,7 @@ __global__ void __launch_bounds__(w8_dkv::THREADS, 1) w8_b2_dkv_r4_kernel(
       load_3d_ef(&tma_v, sV_(r), bkv, h * D, kt * BK, rn);
     }
   }
-  auto issue_s = [&](int s, int st) {
+  auto issue_s = [&](int s, int st) __attribute__((always_inline)) {
     if (tid == 0) {
       const int qlen = min(BQ, L - s * BQ);
       const uint32_t lb_pad = static_cast<uint32_t>(((qlen + 3) & ~3) * 4);
@@ -3187,7 +3191,7 @@ __global__ void __launch_bounds__(w8_dkv::THREADS, 1) w8_b2_dkv_r4_kernel(
       }
     }
   };
-  auto load_bias_fallback = [&](int s, int st) {
+  auto load_bias_fallback = [&](int s, int st) __attribute__((always_inline)) {
     if (!bias_tma_ok) {
       const bf* bh = B_RAW + static_cast<long>(h) * L * bias_ld;
       const uint32_t dst_base = sB_(st);
@@ -3250,7 +3254,7 @@ __global__ void __launch_bounds__(w8_dkv::THREADS, 1) w8_b2_dkv_r4_kernel(
       named_sync(1 + w, 128);
     }
 
-    auto db_daisy_impl = [&](auto ni_c, const float* dp_arr) {
+    auto db_daisy_impl = [&](auto ni_c, const float* dp_arr) __attribute__((always_inline)) {
       constexpr int NI_cnt = decltype(ni_c)::value;
       if (w == 0) wait(dbe(db_slot), db_ph ^ 1);
       else wait(dbst(db_slot, w - 1), db_ph);
@@ -3664,7 +3668,7 @@ __global__ void __launch_bounds__(w8_b1::THREADS, 2) w8_b1_bm128_kernel(
   tc2::trunk::l2_pdl::pdl_wait();
 
   const CUtensorMap* dm[4] = {&tma_d0, &tma_d1, &tma_d2, &tma_d3};
-  auto issue_rw = [&](int step) {
+  auto issue_rw = [&](int step) __attribute__((always_inline)) {
     if (tid == 0) {
       const int a = step >> 1, kh = step & 1, sl = step & 1, sp = (step >> 1) & 1;
       if (step >= 2) {
@@ -3758,7 +3762,7 @@ __global__ void __launch_bounds__(w8_b1::THREADS, 2) w8_b1_bm128_kernel(
   }
 
   wait(bx, 0);
-  auto chunk = [&](int c16) { return sX + (c16 >> 3) * BM * 128 + lrow * 128 + (((c16 & 7) ^ (lrow & 7)) << 4); };
+  auto chunk = [&](int c16) __attribute__((always_inline)) { return sX + (c16 >> 3) * BM * 128 + lrow * 128 + (((c16 & 7) ^ (lrow & 7)) << 4); };
   float sx[2] = {0.f, 0.f};
 #pragma unroll
   for (int kb = 0; kb < 8; ++kb) {
@@ -3950,7 +3954,7 @@ __global__ void __launch_bounds__(w8_rrf::THREADS, 1) w8_fwd_rrf_kernel(
   const int Tt = tid - 128 * wg, wi = Tt >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
 
-  auto load_w128 = [&](const CUtensorMap* wm, uint32_t dst_base, uint32_t bar) {
+  auto load_w128 = [&](const CUtensorMap* wm, uint32_t dst_base, uint32_t bar) __attribute__((always_inline)) {
     for (int oh = 0; oh < 2; ++oh)
       for (int kh = 0; kh < 2; ++kh)
         load_2d(wm, dst_base + static_cast<uint32_t>((oh * 2 + kh) * 8192), bar, kh * 64, oh * 64);
@@ -4224,7 +4228,7 @@ __global__ void __launch_bounds__(w8_rrf::THREADS, 1) w8_fwd_rrf_kernel(
         float s[32];
         uint32_t p[16];
 
-        auto read_bias_slot = [&](int kt, float* dst, int n_i2) {
+        auto read_bias_slot = [&](int kt, float* dst, int n_i2) __attribute__((always_inline)) {
           if (bias_tma_ok) {
             wait(bar_bf(bst), bph);
             const uint32_t bt = sBs(bst, w);
@@ -4255,7 +4259,7 @@ __global__ void __launch_bounds__(w8_rrf::THREADS, 1) w8_fwd_rrf_kernel(
           }
         };
 
-        auto load_bias_g = [&](int kt) {
+        auto load_bias_g = [&](int kt) __attribute__((always_inline)) {
           read_bias_slot(kt, s, 4);
           wg_fence();
           const uint32_t ka = kh_base + static_cast<uint32_t>(kt * 4096);
@@ -4263,7 +4267,7 @@ __global__ void __launch_bounds__(w8_rrf::THREADS, 1) w8_fwd_rrf_kernel(
           mma_rs_n64<0>(s, qa[hl][1], desc_k64(ka + 32), 1u);
           wg_commit();
         };
-        auto pv_full = [&](int kt) {
+        auto pv_full = [&](int kt) __attribute__((always_inline)) {
           const uint32_t va = vh_base + static_cast<uint32_t>(kt * 4096);
 #pragma unroll
           for (int kk = 0; kk < 4; ++kk) {
@@ -4272,7 +4276,7 @@ __global__ void __launch_bounds__(w8_rrf::THREADS, 1) w8_fwd_rrf_kernel(
           }
           wg_commit();
         };
-        auto softmax_full = [&](int kt, bool wait_pv) {
+        auto softmax_full = [&](int kt, bool wait_pv) __attribute__((always_inline)) {
           if (__builtin_expect(has_dead, 0)) {
             const uint32_t km0 = s_mask[2 * kt], km1 = s_mask[2 * kt + 1];
 #pragma unroll
@@ -5556,7 +5560,7 @@ __global__ void __launch_bounds__(w8_afb2::THREADS, 1) w8_bwd_afb_2cta_kernel(
   const uint32_t ds_sm = sDS + static_cast<uint32_t>(w) * TILE_BF;
   const uint32_t b_sm = sB + static_cast<uint32_t>(w) * TILE_BF;
 
-  auto run_pass = [&](auto kn_c, int p_idx, int k0) {
+  auto run_pass = [&](auto kn_c, int p_idx, int k0) __attribute__((always_inline)) {
     constexpr int KN_TILE = decltype(kn_c)::value;
     constexpr int NE = KN_TILE / 2;
     constexpr int NI = KN_TILE / 8;
@@ -5567,7 +5571,7 @@ __global__ void __launch_bounds__(w8_afb2::THREADS, 1) w8_bwd_afb_2cta_kernel(
     float dk[16], dv[16];
 #pragma unroll
     for (int i = 0; i < 16; ++i) { dk[i] = 0.f; dv[i] = 0.f; }
-    auto k_live = [&](int kl) -> bool {
+    auto k_live = [&](int kl) __attribute__((always_inline)) -> bool {
       const int g = k0 + kl;
       return (kl < kn_valid) && (g < L) && (!has_dead || mask_bit(s_mask, g));
     };
@@ -5718,7 +5722,7 @@ __global__ void __launch_bounds__(w8_afb2::THREADS, 1) w8_bwd_afb_2cta_kernel(
       wg_commit(); wg_wait<0>(); fence_regs(dk); fence_regs(dq_tile);
 
       // Accumulate dQ into shared sDQ[208,32] FP32 (lockstep w=0 then w=1 via named_sync(1, 256)!)
-      auto write_dq = [&](bool assign) {
+      auto write_dq = [&](bool assign) __attribute__((always_inline)) {
 #pragma unroll
         for (int hf = 0; hf < 2; ++hf) {
           const int rl = 16 * wi + g8 + 8 * hf;
@@ -6826,7 +6830,7 @@ __global__ void __launch_bounds__(w8_kr2_gh::THREADS, 1) w8_b2_kr2_gh_kernel(
           fence_proxy_async();
           named_sync(3 + w, 128);
         }
-        auto flush_dq = [&](const float dq_tile[16]) {
+        auto flush_dq = [&](const float dq_tile[16]) __attribute__((always_inline)) {
           // Accumulate dq_tile into on-chip sDQ_all(w, s) — ZERO dq_ws memset, ZERO dq_ws atomics!
           const int sr = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), sc8 = lane >> 4;
           const int q_r0 = s * BQ + 16 * wi + g8, q_r1 = q_r0 + 8;
@@ -7668,7 +7672,7 @@ __global__ void __launch_bounds__(w8_f23_v2::THREADS, 2) w8_f2f3_v2_kernel(
     return;
   }
 
-  auto load_bias_tile = [&](int h, int j, int st) {
+  auto load_bias_tile = [&](int h, int j, int st) __attribute__((always_inline)) {
     if (bias_tma_ok) {
       if (Tt == 0) {
         expect_tx(bb(w, st), BT * 2);
@@ -7700,7 +7704,7 @@ __global__ void __launch_bounds__(w8_f23_v2::THREADS, 2) w8_f2f3_v2_kernel(
   const uint64_t pol_el = f2_opt ? l2_policy_el() : 0ULL;
   const uint64_t pol_ef = (f2_opt || y_ef_on) ? l2_policy_ef() : 0ULL;
 
-  auto load_kv_stage = [&](int h, int j, int st) {
+  auto load_kv_stage = [&](int h, int j, int st) __attribute__((always_inline)) {
     if (Tt == 0) {
       expect_tx(bkv(w, st), KV_STG * 2);
       if (f2_opt) {
@@ -7752,7 +7756,7 @@ __global__ void __launch_bounds__(w8_f23_v2::THREADS, 2) w8_f2f3_v2_kernel(
     float s[32];
     uint32_t p[16];
 
-    auto softmax_full = [&](uint32_t km0, uint32_t km1, bool tile_dead) {
+    auto softmax_full = [&](uint32_t km0, uint32_t km1, bool tile_dead) __attribute__((always_inline)) {
       if (__builtin_expect(tile_dead, 0)) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -7815,7 +7819,7 @@ __global__ void __launch_bounds__(w8_f23_v2::THREADS, 2) w8_f2f3_v2_kernel(
       }
     };
 
-    auto pv_full = [&](int st_pv) {
+    auto pv_full = [&](int st_pv) __attribute__((always_inline)) {
       const uint32_t vaddr = sV_(w, st_pv);
       wg_fence();
 #pragma unroll
@@ -8269,7 +8273,7 @@ __global__ void __launch_bounds__(w8_b1_v2::THREADS, 2) w8_b1_bm128_v2_kernel(
   __syncthreads();
   tc2::trunk::l2_pdl::pdl_wait();
 
-  auto issue_rw = [&](int t_q, int step, bool wait_emp) {
+  auto issue_rw = [&](int t_q, int step, bool wait_emp) __attribute__((always_inline)) {
     if (tid == 0) {
       const int a = step >> 1, kh = step & 1, sl = step & 1, sp = (step >> 1) & 1;
       if (wait_emp) {
@@ -8367,7 +8371,7 @@ __global__ void __launch_bounds__(w8_b1_v2::THREADS, 2) w8_b1_bm128_v2_kernel(
 
     wait(bx, bx_ph); bx_ph ^= 1;
     if (!has_next && tid == 0) tc2::trunk::l2_pdl::pdl_launch_dependents();
-    auto chunk = [&](int c16) { return sX + (c16 >> 3) * BM * 128 + lrow * 128 + (((c16 & 7) ^ (lrow & 7)) << 4); };
+    auto chunk = [&](int c16) __attribute__((always_inline)) { return sX + (c16 >> 3) * BM * 128 + lrow * 128 + (((c16 & 7) ^ (lrow & 7)) << 4); };
     float sx[2] = {0.f, 0.f};
 #pragma unroll
     for (int kb = 0; kb < 8; ++kb) {

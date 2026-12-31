@@ -978,6 +978,9 @@ def test_trunk_ops_wheel_avail_cmdbuf_narrow_and_slab_slicing(
             self.size = arr.size
             self.shape = arr.shape
 
+        def __getitem__(self, sl):
+            return self._arr[sl]
+
     class _PaddedBuffer(np.ndarray):
         # Use a real array for lax.slice_in_dim with a deterministic 128-byte offset.
         def unsafe_buffer_pointer(self):
@@ -1208,3 +1211,610 @@ def test_explicit_api_targets_marker_suppresses_wrapped_package_autoload(
     wrapper_mod.__ariax_formers_explicit_api_targets__ = "*"
     assert sc._package_uses_explicit_api("boltz.model.modules.trunkv2") is True
     assert sc._package_uses_explicit_api("protenix.model.modules.pairformer") is True
+
+
+def test_pep562_lazy_module_never_triggers_getattr_in_explicit_api_checks(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """PEP 562 lazy modules (e.g. haiku.experimental.flax) must never trigger __getattr__
+    during sys.modules explicit-API scans, while subsequent marker modules are still detected."""
+    from ariax_formers._hook import sitecustomize as sc
+    from ariax_formers.core import env as afm_env
+
+    getattr_calls: list[str] = []
+    lazy_mod = types.ModuleType("haiku.experimental.flax")
+
+    def _lazy_getattr(name: str):
+        getattr_calls.append(name)
+        raise ImportError(f"Flax integration requires flax to be installed (attr={name})")
+
+    lazy_mod.__getattr__ = _lazy_getattr  # type: ignore[attr-defined]
+    marker_mod = types.ModuleType("zzz_late_explicit_wrapper")
+    marker_mod.__ariax_formers_explicit_api_targets__ = ("colabdesign",)
+
+    monkeypatch.delitem(sys.modules, "bindcraft", raising=False)
+    monkeypatch.delitem(sys.modules, "colabdesign", raising=False)
+    monkeypatch.delitem(sys.modules, "functions", raising=False)
+    monkeypatch.setitem(sys.modules, "haiku.experimental.flax", lazy_mod)
+    monkeypatch.setitem(sys.modules, "zzz_late_explicit_wrapper", marker_mod)
+
+    assert sc._package_uses_explicit_api("bindcraft.af.alphafold.model.modules") is False
+    assert sc._package_uses_explicit_api("haiku.experimental.flax") is False
+    assert afm_env.package_uses_explicit_api("haiku.experimental.flax") is False
+    assert afm_env.package_uses_explicit_api("bindcraft") is False
+    finder = sc._AriaxAutoPatchFinder(
+        triggers={"bindcraft.af.alphafold.model.modules": [("bindcraft2", None)]},
+        strict=False,
+    )
+    assert finder.find_spec("bindcraft.af.alphafold.model.modules", None) is None
+    assert sc._package_uses_explicit_api("colabdesign.af.model") is True
+    assert getattr_calls == []
+
+    # Non-ModuleType mock with class-level marker still works without triggering __getattr__.
+    class _MockRoot:
+        __ariax_formers_explicit_api__ = True
+
+        def __getattr__(self, name: str):
+            getattr_calls.append(f"mock:{name}")
+            raise AssertionError(f"unexpected __getattr__({name})")
+
+    monkeypatch.setitem(sys.modules, "mock_explicit_root", _MockRoot())
+    assert sc._package_uses_explicit_api("mock_explicit_root.sub") is True
+    assert afm_env.package_uses_explicit_api("mock_explicit_root.sub") is True
+    assert getattr_calls == []
+
+    # Defense-in-depth guards on af2._compiler_settings and jax.build loaded tag probes.
+    from ariax_formers import af2
+    from ariax_formers.jax import build as trunk_build
+
+    raising_jax = types.ModuleType("jax")
+    raising_jax.__getattr__ = lambda name: (_ for _ in ()).throw(ImportError(f"lazy jax {name}"))  # type: ignore[attr-defined]
+    raising_jaxlib = types.ModuleType("jaxlib")
+    raising_jaxlib.__getattr__ = lambda name: (_ for _ in ()).throw(ImportError(f"lazy jaxlib {name}"))  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "jax", raising_jax)
+    monkeypatch.setitem(sys.modules, "jaxlib", raising_jaxlib)
+    monkeypatch.delitem(sys.modules, "jax.ffi", raising=False)
+    assert isinstance(af2._compiler_settings(), dict)
+    assert trunk_build._jax_version_tag_loaded() == "nojax"
+    assert trunk_build._jaxlib_abi_tag_loaded() == "jax:nojax|jaxlib:missing"
+
+
+def test_trunk_ops_tape_recovery_bfc_pool_growth_and_recompute_rank(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify BFC pool_bytes credit, no double-charging resident weights on growth,
+    2.5 GiB cold floor, and recompute-rank tie-breaker against T2Z/T3 beating T4."""
+    import numpy as np
+
+    stubbed_jax = importlib.util.find_spec("jax") is None
+    if stubbed_jax:
+        fake_jax = types.ModuleType("jax")
+        fake_jax.ffi = types.SimpleNamespace(
+            ffi_call=lambda *a, **kw: None,
+            pycapsule=lambda fn: fn,
+            register_ffi_target=lambda *a, **kw: None,
+        )
+        fake_jax.numpy = np
+        fake_jax.Array = np.ndarray
+        fake_jax.jit = lambda fn, **_kw: fn
+        fake_jax.custom_vjp = lambda fn, **_kw: types.SimpleNamespace(defvjp=lambda _f, _b: fn)
+        fake_jax.tree_util = types.SimpleNamespace(
+            register_pytree_node_class=lambda cls: cls,
+            register_pytree_node=lambda *a, **kw: None,
+        )
+        fake_jax.core = types.SimpleNamespace(Tracer=type("_T", (), {}), trace_ctx=types.SimpleNamespace(trace=None))
+        fake_jax.lax = types.SimpleNamespace(slice_in_dim=lambda x, s, e: x[s:e])
+        fake_jax.config = types.SimpleNamespace(jax_default_device=None)
+        fake_jax.default_backend = lambda: "cpu"
+        fake_jax.devices = lambda *_a, **_kw: []
+        fake_jaxlib = types.ModuleType("jaxlib")
+        fake_jaxlib.xla_client = types.SimpleNamespace(
+            CustomCallTargetTraits=types.SimpleNamespace(COMMAND_BUFFER_COMPATIBLE=1)
+        )
+        monkeypatch.setitem(sys.modules, "jax", fake_jax)
+        monkeypatch.setitem(sys.modules, "jax.ffi", fake_jax.ffi)
+        monkeypatch.setitem(sys.modules, "jax.numpy", np)
+        monkeypatch.setitem(sys.modules, "jaxlib", fake_jaxlib)
+        monkeypatch.delitem(sys.modules, "ariax_formers.jax.trunk_ops", raising=False)
+        monkeypatch.delitem(sys.modules, "ariax_formers.jax.prng_pack", raising=False)
+
+    from ariax_formers.jax import build as trunk_build, trunk_ops
+
+    try:
+        gib = 1 << 30
+        monkeypatch.setenv("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+        monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
+        monkeypatch.delenv("XLA_CLIENT_MEM_FRACTION", raising=False)
+        monkeypatch.setattr(trunk_ops, "_target_cuda_ordinal", lambda _dev: 0)
+        monkeypatch.setattr(trunk_ops, "_same_process_ext_mapped_bytes", lambda _ord, _slots: 0)
+        monkeypatch.setattr(trunk_ops, "_cuda_mem_get_info", lambda *_a: (18 * gib, 96 * gib))
+
+        def _set_stats(stats: dict[str, int]) -> None:
+            dev = types.SimpleNamespace(id=0, memory_stats=lambda: stats)
+            monkeypatch.setattr(trunk_ops, "_target_cuda_device", lambda: dev)
+            monkeypatch.setattr(trunk_ops, "_gpu_device_for_ordinal", lambda _ord: dev)
+
+        # 1) Cold/platform allocator (pool_bytes == 0) clamps to CUDA free minus non-tape reserve.
+        reserve = max(int(3.0 * gib), int(96 * gib * 0.10))
+        _set_stats({"bytes_limit": 72 * gib, "bytes_in_use": 2 * gib})
+        assert trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO) == (96 * gib, 18 * gib - reserve)
+
+        # 2) Warm BFC retained pool credits internal free pool (30 - 2 = 28 GiB -> 18 + 28 - reserve).
+        _set_stats({"bytes_limit": 72 * gib, "bytes_in_use": 2 * gib, "pool_bytes": 30 * gib})
+        assert trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO) == (96 * gib, 46 * gib - reserve)
+
+        # 3) pool_bytes > bytes_limit caps at bytes_limit - bytes_in_use (70 GiB).
+        _set_stats({"bytes_limit": 72 * gib, "bytes_in_use": 2 * gib, "pool_bytes": 80 * gib})
+        assert trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO) == (96 * gib, 70 * gib)
+
+        # 4) Zero free + zero pool still floors at 1.
+        monkeypatch.setattr(trunk_ops, "_cuda_mem_get_info", lambda *_a: (0, 96 * gib))
+        _set_stats({"bytes_limit": 72 * gib, "bytes_in_use": 2 * gib, "pool_bytes": 0})
+        assert trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO) == (96 * gib, 1)
+
+        # 5) _ext_non_tape_overhead_bytes: 2.5 GiB cold floor and no double-charge on resident growth.
+        monkeypatch.setattr(trunk_ops, "_external_tape_reserve_override_bytes", lambda: None)
+        weight_b = int(1.15 * gib)
+        rec0_b = int(0.10 * gib)
+        sc_b = int(0.60 * gib)
+        har_b = int(0.10 * gib)
+        plan = types.SimpleNamespace(
+            total_tape_bytes=int(19.6 * gib),
+            peak_scratch_bytes=sc_b,
+            raw_plan=types.SimpleNamespace(weight_slab_bytes=weight_b, rec0_carry_bytes=rec0_b),
+        )
+        heads_272 = max(1 << 30, 36 * (272 * 272 * 128 * 2))
+        cold_ov = trunk_ops._ext_non_tape_overhead_bytes(
+            phys_total=int(31.36 * gib),
+            L=272, num_blocks=48, n_msa=2, plan=plan,
+            extra_tape_bytes=0, extra_scratch_bytes=0, extra_harness_bytes=har_b,
+            jax_in_use_bytes=0, mapped_main_bytes=0, mapped_extra_bytes=0,
+        )
+        assert cold_ov == int(2.5 * gib) + heads_272 + weight_b + rec0_b + sc_b + har_b
+
+        grow_ov = trunk_ops._ext_non_tape_overhead_bytes(
+            phys_total=int(31.36 * gib),
+            L=272, num_blocks=48, n_msa=2, plan=plan,
+            extra_tape_bytes=0, extra_scratch_bytes=0, extra_harness_bytes=har_b,
+            jax_in_use_bytes=int(2.0 * gib), mapped_main_bytes=0, mapped_extra_bytes=int(1.6 * gib),
+            is_growing=True,
+        )
+        assert grow_ov == int(1.5 * gib) + heads_272 + rec0_b + sc_b + har_b
+
+        reuse_ov = trunk_ops._ext_non_tape_overhead_bytes(
+            phys_total=int(31.36 * gib),
+            L=272, num_blocks=48, n_msa=2, plan=plan,
+            extra_tape_bytes=0, extra_scratch_bytes=0, extra_harness_bytes=har_b,
+            jax_in_use_bytes=int(2.0 * gib), mapped_main_bytes=int(20 * gib), mapped_extra_bytes=int(1.6 * gib),
+            is_growing=False,
+        )
+        assert reuse_ov == (1 * gib) + heads_272 + rec0_b + sc_b + har_b
+
+        # 6) _main_plan_recompute_rank: recomputing T2Z/T3 external plan never beats full-save T4 JAX plan.
+        def _mk_plan(blocks: list[tuple[int, int]], tape_b: int):
+            return types.SimpleNamespace(
+                total_tape_bytes=tape_b,
+                raw_plan=types.SimpleNamespace(
+                    num_blocks=len(blocks),
+                    blocks=[types.SimpleNamespace(tier_effective=t, save_mask=m) for t, m in blocks],
+                ),
+            )
+
+        t4_mask = trunk_build.TC2_SAVE_MASK_T4_FULL
+        t3_mask = trunk_build.TC2_SAVE_MASK_T3_TM
+        t2_mask = trunk_build.TC2_SAVE_MASK_T2_LITE
+        p_jax_t4 = _mk_plan([(4, t4_mask)] * 48, 22 * gib)
+        p_ext_t3 = _mk_plan([(3, t3_mask)] * 48, 19 * gib)
+        p_ext_t2 = _mk_plan([(2, t2_mask)] * 48, 14 * gib)
+        p_ext_t4 = _mk_plan([(4, t4_mask)] * 48, 22 * gib)
+        p_jax_mixed = _mk_plan([(4, t4_mask)] * 40 + [(3, t3_mask)] * 8, 20 * gib)
+
+        assert trunk_ops._main_t1_blocks(p_ext_t2) == trunk_ops._main_t1_blocks(p_jax_t4) == 0
+        assert not (trunk_ops._main_plan_recompute_rank(p_ext_t2) <= trunk_ops._main_plan_recompute_rank(p_jax_t4))
+        assert not (trunk_ops._main_plan_recompute_rank(p_ext_t3) <= trunk_ops._main_plan_recompute_rank(p_jax_t4))
+        assert trunk_ops._main_plan_recompute_rank(p_ext_t4) <= trunk_ops._main_plan_recompute_rank(p_jax_t4)
+        assert trunk_ops._main_plan_recompute_rank(p_ext_t4) <= trunk_ops._main_plan_recompute_rank(p_jax_mixed)
+    finally:
+        if stubbed_jax:
+            sys.modules.pop("ariax_formers.jax.trunk_ops", None)
+            sys.modules.pop("ariax_formers.jax.prng_pack", None)
+
+
+def test_af2_common_host_memoization_and_skip_slice(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """_detect_host_extra_mask_empty skips slicing when n_ext >= shape[axis], and
+    _wrap_colabdesign_get_model memoizes concrete immutable extra_msa_mask checks."""
+    import numpy as np
+    from ariax_formers.plugins import _af2_common, _slab_cache
+
+    class _NoSliceArray:
+        def __init__(self, shape, dtype="float32"):
+            self.shape = shape
+            self.dtype = dtype
+            self.ndim = len(shape)
+
+        def __getitem__(self, _idx):
+            raise AssertionError("must not slice when n_ext >= shape[axis]")
+
+    class _FakeBackend:
+        name = "cuda"
+        supports_coarse_hooks = lambda self: True
+        is_native_enabled = lambda self: True
+        supports_precision = lambda self, precision=None: (True, "ok")
+        supports_zero_copy_pair_step = lambda self: True
+        issue_extra_mask_proven_empty = lambda self: True
+
+    backend = _FakeBackend()
+    cfg = types.SimpleNamespace(
+        model=types.SimpleNamespace(
+            global_config=None,
+            embeddings_and_evoformer=types.SimpleNamespace(num_extra_msa=16),
+        )
+    )
+    zero_calls: list[object] = []
+
+    def _fake_all_zero(arr):
+        zero_calls.append(arr)
+        return True
+
+    monkeypatch.setattr(_af2_common, "_is_concrete_all_zero", _fake_all_zero)
+    no_slice = _NoSliceArray((4, 12))
+    assert _af2_common._detect_host_extra_mask_empty({"extra_msa_mask": no_slice}, cfg, backend) is True
+    assert zero_calls == [no_slice]
+
+    # Repeated _host_prepare calls with the same immutable extra_msa_mask invoke _is_concrete_all_zero once.
+    zero_calls.clear()
+    tracer_walk_calls: list[int] = []
+
+    class _FakeJit:
+        def __init__(self, fn):
+            self.__wrapped__ = fn
+            self._fn = fn
+
+        def __call__(self, *args, **kwargs):
+            return self._fn(*args, **kwargs)
+
+    class _FakeJaxArray:
+        def __init__(self, shape, dtype="float32"):
+            self.shape = shape
+            self.dtype = dtype
+            self.ndim = len(shape)
+            self.nbytes = 4 * int(np.prod(shape))
+
+    fake_jax = types.ModuleType("jax")
+    fake_jax.Array = _FakeJaxArray
+    fake_jax.jit = lambda fn: _FakeJit(fn)
+    fake_jax.value_and_grad = lambda fn, **kw: fn
+    fake_jax.tree_util = types.SimpleNamespace(register_pytree_node=lambda *a, **kw: None)
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+
+    fake_slabs = _slab_cache.PackedModelSlabs(evo="evo_slab", arch_id=89, model_family="multimer")
+    monkeypatch.setattr(_af2_common, "default_af2_backend", lambda: backend)
+    monkeypatch.setattr(_af2_common, "_backend_coarse", lambda _b: True)
+    monkeypatch.setattr(_af2_common.afm_backends, "backend_supports_precision", lambda _b: (True, "ok"))
+    monkeypatch.setattr(_af2_common, "_prepack_colabdesign_model_params", lambda *a, **kw: None)
+    monkeypatch.setattr(_af2_common, "_in_active_jax_trace", lambda: False)
+    monkeypatch.setattr(
+        _af2_common, "_tree_has_tracer", lambda _t: (tracer_walk_calls.append(1), False)[1]
+    )
+    monkeypatch.setattr(_af2_common, "get_or_pack_model_slabs", lambda *a, **kw: fake_slabs)
+    monkeypatch.setattr(_af2_common, "_wrap_extra_empty_for_jit", lambda v: v)
+
+    hooked = _af2_common._wrap_colabdesign_get_model(
+        lambda self, cfg, *a, **kw: {
+            "fn": _FakeJit(lambda p, mp, inp, k: "ok"),
+            "grad_fn": None,
+            "prev_fn": None,
+        },
+        plugin_name="colabdesign",
+        strict=True,
+    )
+    res = hooked(object(), cfg)
+    em_jax = _FakeJaxArray((4, 12))
+    for _ in range(3):
+        assert res["fn"]({"seq": 1}, {"w": 1}, {"extra_msa_mask": em_jax}, 0) == "ok"
+    assert len(zero_calls) == 1
+    assert tracer_walk_calls == []
+
+    # NumPy arrays (even read-only views that may share a writable alias) are NEVER cached.
+    em_ro = np.zeros((4, 12), dtype=np.float32)
+    em_ro.setflags(write=False)
+    em_rw = np.zeros((4, 12), dtype=np.float32)
+    assert res["fn"]({"seq": 1}, {"w": 1}, {"extra_msa_mask": em_ro}, 0) == "ok"
+    assert res["fn"]({"seq": 1}, {"w": 1}, {"extra_msa_mask": em_ro}, 0) == "ok"
+    assert res["fn"]({"seq": 1}, {"w": 1}, {"extra_msa_mask": em_rw}, 0) == "ok"
+    assert res["fn"]({"seq": 1}, {"w": 1}, {"extra_msa_mask": em_rw}, 0) == "ok"
+    assert len(zero_calls) == 5
+
+
+def test_slab_pad_bytes_gated_on_jaxlib_lt_0_6(monkeypatch: pytest.MonkeyPatch):
+    """Bug 2A regression: _slab_pad_bytes returns 256 only on jaxlib < 0.6 (or override=1),
+    0 on jaxlib >= 0.6 so traced slice_evo_slab_blocks succeeds zero-copy."""
+    import numpy as np
+
+    class _FakeTracer:
+        def __init__(self, arr):
+            self._arr = arr
+            self.ndim = arr.ndim
+            self.dtype = arr.dtype
+            self.size = arr.size
+            self.shape = arr.shape
+
+        def __getitem__(self, sl):
+            return self._arr[sl]
+
+    stubbed_jax = importlib.util.find_spec("jax") is None
+    if stubbed_jax:
+        fake_jax = types.ModuleType("jax")
+        fake_jax.ffi = types.SimpleNamespace(
+            ffi_call=lambda *a, **kw: None,
+            pycapsule=lambda fn: fn,
+            register_ffi_target=lambda *a, **kw: None,
+        )
+        fake_jax.numpy = np
+        fake_jax.Array = np.ndarray
+        fake_jax.jit = lambda fn, **_kw: fn
+        fake_jax.custom_vjp = lambda fn, **_kw: types.SimpleNamespace(defvjp=lambda _f, _b: fn)
+        fake_jax.tree_util = types.SimpleNamespace(
+            register_pytree_node_class=lambda cls: cls,
+            register_pytree_node=lambda *a, **kw: None,
+        )
+        fake_jax.core = types.SimpleNamespace(Tracer=_FakeTracer, trace_ctx=types.SimpleNamespace(trace=None))
+        fake_jax.lax = types.SimpleNamespace(slice_in_dim=lambda x, s, e: x[s:e])
+        fake_jax.config = types.SimpleNamespace(jax_default_device=None)
+        fake_jax.default_backend = lambda: "cpu"
+        fake_jax.devices = lambda *_a, **_kw: []
+        monkeypatch.setitem(sys.modules, "jax", fake_jax)
+        monkeypatch.setitem(sys.modules, "jax.ffi", fake_jax.ffi)
+        monkeypatch.setitem(sys.modules, "jax.numpy", np)
+        monkeypatch.delitem(sys.modules, "ariax_formers.jax.trunk_ops", raising=False)
+        monkeypatch.delitem(sys.modules, "ariax_formers.jax.prng_pack", raising=False)
+
+    from ariax_formers.jax import trunk_ops
+
+    try:
+        monkeypatch.delenv("AFM_SLAB_ALIGN_PAD", raising=False)
+        monkeypatch.setattr(trunk_ops, "_is_in_jax_trace", lambda: False)
+        sentinel = object()
+        monkeypatch.setattr(trunk_ops, "_is_jax_tracer", lambda x: x is sentinel)
+
+        def _mod_with_ver(name: str, ver: str | None) -> types.ModuleType:
+            m = types.ModuleType(name)
+            if ver is not None:
+                m.__version__ = ver
+            return m
+
+        # jaxlib 0.11.2 / 0.6.0 / 0.6.0rc1 -> no pad even when tracing.
+        for ver in ("0.11.2", "0.6.0", "0.6.0rc1"):
+            monkeypatch.setitem(sys.modules, "jaxlib", _mod_with_ver("jaxlib", ver))
+            monkeypatch.setitem(sys.modules, "jax", _mod_with_ver("jax", ver))
+            assert trunk_ops._jaxlib_needs_align_pad() is False
+            assert trunk_ops._slab_pad_bytes([sentinel]) == 0
+            assert trunk_ops._slab_pad_bytes([object()]) == 0
+
+        # jaxlib 0.5.3 / 0.5.3.dev0 -> +256B only when tracing, 0 for concrete args.
+        for ver in ("0.5.3", "0.5.3.dev0"):
+            monkeypatch.setitem(sys.modules, "jaxlib", _mod_with_ver("jaxlib", ver))
+            monkeypatch.setitem(sys.modules, "jax", _mod_with_ver("jax", ver))
+            assert trunk_ops._jaxlib_needs_align_pad() is True
+            assert trunk_ops._slab_pad_bytes([sentinel]) == trunk_ops._XLA_ALIGN_PAD_BYTES
+            assert trunk_ops._slab_pad_bytes([object()]) == 0
+
+        # Missing jaxlib.__version__ falls back to jax.__version__.
+        monkeypatch.setitem(sys.modules, "jaxlib", _mod_with_ver("jaxlib", None))
+        monkeypatch.setitem(sys.modules, "jax", _mod_with_ver("jax", "0.5.3"))
+        assert trunk_ops._jaxlib_needs_align_pad() is True
+        assert trunk_ops._slab_pad_bytes([sentinel]) == trunk_ops._XLA_ALIGN_PAD_BYTES
+        monkeypatch.setitem(sys.modules, "jax", _mod_with_ver("jax", "0.11.2"))
+        assert trunk_ops._jaxlib_needs_align_pad() is False
+        assert trunk_ops._slab_pad_bytes([sentinel]) == 0
+
+        # Env override AFM_SLAB_ALIGN_PAD wins over detected version.
+        monkeypatch.setitem(sys.modules, "jaxlib", _mod_with_ver("jaxlib", "0.11.2"))
+        monkeypatch.setenv("AFM_SLAB_ALIGN_PAD", "1")
+        assert trunk_ops._jaxlib_needs_align_pad() is True
+        assert trunk_ops._slab_pad_bytes([sentinel]) == trunk_ops._XLA_ALIGN_PAD_BYTES
+        monkeypatch.setitem(sys.modules, "jaxlib", _mod_with_ver("jaxlib", "0.5.3"))
+        monkeypatch.setenv("AFM_SLAB_ALIGN_PAD", "0")
+        assert trunk_ops._jaxlib_needs_align_pad() is False
+        assert trunk_ops._slab_pad_bytes([sentinel]) == 0
+
+        # Traced slice_evo_slab_blocks: exact slab succeeds on 0.11.2 (0 pad), padded rejects on 0.5.3.
+        monkeypatch.delenv("AFM_SLAB_ALIGN_PAD", raising=False)
+        monkeypatch.setattr(trunk_ops, "_is_jax_tracer", lambda x: isinstance(x, _FakeTracer))
+        nb, aid = 2, 89
+        data_off = trunk_ops._wl_data_offset(nb)
+        blk_bytes = trunk_ops._wl_block_bytes(aid)
+        expected = data_off + nb * blk_bytes
+        exact = np.zeros(expected, dtype=np.uint8)
+        padded = np.zeros(expected + trunk_ops._XLA_ALIGN_PAD_BYTES, dtype=np.uint8)
+        if stubbed_jax:
+            sliced = trunk_ops.slice_evo_slab_blocks(_FakeTracer(exact), nb, arch_id=aid)
+            assert sliced.shape == (nb, blk_bytes)
+            with pytest.raises(ValueError, match="padded traced"):
+                trunk_ops.slice_evo_slab_blocks(_FakeTracer(padded), nb, arch_id=aid)
+        else:
+            monkeypatch.undo()
+            monkeypatch.delenv("AFM_SLAB_ALIGN_PAD", raising=False)
+            jaxpr = trunk_ops.jax.make_jaxpr(
+                lambda x: trunk_ops.slice_evo_slab_blocks(x, nb, arch_id=aid)
+            )(exact)
+            assert jaxpr.out_avals[0].shape == (nb, blk_bytes)
+            with pytest.raises(ValueError, match="padded traced"):
+                trunk_ops.jax.make_jaxpr(
+                    lambda x: trunk_ops.slice_evo_slab_blocks(x, nb, arch_id=aid)
+                )(padded)
+    finally:
+        if stubbed_jax:
+            sys.modules.pop("ariax_formers.jax.trunk_ops", None)
+            sys.modules.pop("ariax_formers.jax.prng_pack", None)
+
+
+def test_tier1_apply_delegates_traced_params_to_orig_apply(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Bug 2B regression: _tier1_apply preserves orig_apply's PjitFunction boundary when
+    params_arg contains a tracer (no get_or_pack_model_slabs call, no raw_apply unwrapping),
+    and keeps Tier-1 host packing + _get_jitted for concrete params."""
+    from ariax_formers.plugins import _af2_common, _slab_cache
+
+    calls: list[tuple[str, object]] = []
+    pack_calls: list[object] = []
+    jit_calls: list[str] = []
+
+    def _raw_apply(params, key, feat):
+        calls.append(("raw", _af2_common.current_trace_slabs()))
+        return {"params": params, "key": key, "feat": feat}
+
+    class _FakePjit:
+        def __init__(self, fn):
+            self.__wrapped__ = fn
+            self._fn = fn
+
+        def __call__(self, *args, **kwargs):
+            calls.append(("orig_pjit", args[0]))
+            return self._fn(*args, **kwargs)
+
+    class _FakeRunner:
+        def __init__(self):
+            self.config = types.SimpleNamespace(
+                model=types.SimpleNamespace(num_recycle=0, global_config=None)
+            )
+            self.mode = ()
+            self.apply = _FakePjit(_raw_apply)
+
+    class _FakeBackend:
+        name = "cuda"
+        supports_coarse_hooks = lambda self: True
+        is_native_enabled = lambda self: True
+        supports_precision = lambda self, precision=None: (True, "ok")
+        supports_zero_copy_pair_step = lambda self: True
+
+    fake_jax = types.ModuleType("jax")
+    fake_jax.jit = lambda fn: (jit_calls.append("jit"), fn)[1]
+    fake_jax.tree_util = types.SimpleNamespace(register_pytree_node=lambda *a, **kw: None)
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+
+    traced_params = {"w": "TRACER"}
+    concrete_params = {"w": "CONCRETE"}
+    fake_slabs = _slab_cache.PackedModelSlabs(evo="evo_slab", arch_id=90, model_family="multimer")
+    monkeypatch.setattr(_af2_common, "default_af2_backend", lambda: _FakeBackend())
+    monkeypatch.setattr(_af2_common, "_backend_coarse", lambda _b: True)
+    monkeypatch.setattr(_af2_common, "_safe_is_native_enabled", lambda _b: True)
+    monkeypatch.setattr(_af2_common.afm_backends, "backend_supports_precision", lambda _b: (True, "ok"))
+    monkeypatch.setattr(_af2_common, "force_bf16_enabled", lambda: True)
+    monkeypatch.setattr(_af2_common, "current_trace_slabs", _af2_common.current_trace_slabs)
+    monkeypatch.setattr(_af2_common, "_in_run_model_predict", lambda: False)
+    monkeypatch.setattr(_af2_common, "_tree_has_tracer", lambda t: t is traced_params)
+    monkeypatch.setattr(
+        _af2_common,
+        "get_or_pack_model_slabs",
+        lambda p, **_kw: (pack_calls.append(p), fake_slabs)[1],
+    )
+    monkeypatch.setattr(_af2_common, "_batch_needs_pair_steps", lambda *_a, **_kw: False)
+    monkeypatch.setattr(_af2_common, "_detect_host_extra_mask_empty", lambda *_a, **_kw: True)
+    monkeypatch.setattr(_af2_common, "_wrap_extra_empty_for_jit", lambda v: v)
+
+    runner = _FakeRunner()
+    _af2_common._ensure_run_model_apply_wrapped(runner, plugin_name="bindcraft2", strict=True)
+
+    # Case 1: traced params_arg -> delegates straight to orig_apply without packing.
+    out_traced = runner.apply(traced_params, 0, {"msa_feat": 1})
+    assert out_traced["params"] is traced_params
+    assert pack_calls == []
+    assert jit_calls == []
+    assert calls == [("orig_pjit", traced_params), ("raw", None)]
+
+    # Case 2: concrete params_arg -> packs on host and invokes _get_jitted with slab scope.
+    calls.clear()
+    out_conc = runner.apply(concrete_params, 0, {"msa_feat": 1})
+    assert out_conc["params"] is concrete_params
+    assert pack_calls == [concrete_params]
+    assert jit_calls == ["jit"]
+    assert calls == [("raw", fake_slabs)]
+
+
+def test_vram_budget_prealloc_off_reserves_non_tape_headroom_l40s(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Bug 3 regression: under XLA_PYTHON_CLIENT_PREALLOCATE=false on a 46 GiB L40S with
+    phys_free=32 GiB, reserve 4.6 GiB non-tape headroom (free <= 27.4 GiB) while still
+    crediting warm BFC pool_bytes."""
+    stubbed_jax = importlib.util.find_spec("jax") is None
+    if stubbed_jax:
+        import numpy as np
+
+        fake_jax = types.ModuleType("jax")
+        fake_jax.ffi = types.SimpleNamespace(
+            ffi_call=lambda *a, **kw: None,
+            pycapsule=lambda fn: fn,
+            register_ffi_target=lambda *a, **kw: None,
+        )
+        fake_jax.numpy = np
+        fake_jax.Array = np.ndarray
+        fake_jax.jit = lambda fn, **_kw: fn
+        fake_jax.custom_vjp = lambda fn, **_kw: types.SimpleNamespace(defvjp=lambda _f, _b: fn)
+        fake_jax.tree_util = types.SimpleNamespace(
+            register_pytree_node_class=lambda cls: cls,
+            register_pytree_node=lambda *a, **kw: None,
+        )
+        fake_jax.core = types.SimpleNamespace(Tracer=object, trace_ctx=types.SimpleNamespace(trace=None))
+        fake_jax.lax = types.SimpleNamespace(slice_in_dim=lambda x, s, e: x[s:e])
+        fake_jax.config = types.SimpleNamespace(jax_default_device=None)
+        fake_jax.default_backend = lambda: "cpu"
+        fake_jax.devices = lambda *_a, **_kw: []
+        monkeypatch.setitem(sys.modules, "jax", fake_jax)
+        monkeypatch.setitem(sys.modules, "jax.ffi", fake_jax.ffi)
+        monkeypatch.setitem(sys.modules, "jax.numpy", np)
+        monkeypatch.delitem(sys.modules, "ariax_formers.jax.trunk_ops", raising=False)
+        monkeypatch.delitem(sys.modules, "ariax_formers.jax.prng_pack", raising=False)
+
+    from ariax_formers.jax import build as trunk_build, trunk_ops
+
+    try:
+        gib = 1 << 30
+        monkeypatch.setenv("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+        monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
+        monkeypatch.delenv("XLA_CLIENT_MEM_FRACTION", raising=False)
+        monkeypatch.setattr(trunk_ops, "_cuda_mem_get_info", lambda *_a: (32 * gib, 46 * gib))
+        monkeypatch.setattr(trunk_ops, "_same_process_ext_mapped_bytes", lambda *_a: 0)
+        monkeypatch.setattr(trunk_ops, "_target_cuda_ordinal", lambda _dev: 0)
+
+        # Cold BFC (pool_bytes=0): 46 GiB L40S reserves 4.6 GiB -> 32 - 4.6 = 27.4 GiB.
+        l40s_cold = types.SimpleNamespace(
+            id=0,
+            memory_stats=lambda: {"bytes_limit": 34 * gib, "bytes_in_use": 1 * gib, "pool_bytes": 0},
+        )
+        monkeypatch.setattr(trunk_ops, "_target_cuda_device", lambda: l40s_cold)
+        monkeypatch.setattr(trunk_ops, "_gpu_device_for_ordinal", lambda _ord: l40s_cold)
+        tot, free = trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO)
+        reserve_l40s = int(46 * gib * 0.10)
+        assert tot == 46 * gib
+        assert free == 32 * gib - reserve_l40s
+        assert free / gib < 27.41
+
+        # Warm BFC (pool_bytes=6 GiB, in_use=1 GiB -> bfc_free=5 GiB): phys_avail = 37 GiB -> 32.4 GiB.
+        l40s_warm = types.SimpleNamespace(
+            id=0,
+            memory_stats=lambda: {"bytes_limit": 34 * gib, "bytes_in_use": 1 * gib, "pool_bytes": 6 * gib},
+        )
+        monkeypatch.setattr(trunk_ops, "_target_cuda_device", lambda: l40s_warm)
+        monkeypatch.setattr(trunk_ops, "_gpu_device_for_ordinal", lambda _ord: l40s_warm)
+        _, free_warm = trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO)
+        assert free_warm == 37 * gib - reserve_l40s
+
+        # Smaller GPU (24 GiB) hits the 3.0 GiB floor (max(3 GiB, 2.4 GiB) == 3.0 GiB).
+        monkeypatch.setattr(trunk_ops, "_cuda_mem_get_info", lambda *_a: (16 * gib, 24 * gib))
+        small_dev = types.SimpleNamespace(
+            id=0,
+            memory_stats=lambda: {"bytes_limit": 18 * gib, "bytes_in_use": 1 * gib, "pool_bytes": 0},
+        )
+        monkeypatch.setattr(trunk_ops, "_target_cuda_device", lambda: small_dev)
+        monkeypatch.setattr(trunk_ops, "_gpu_device_for_ordinal", lambda _ord: small_dev)
+        _, free_small = trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO)
+        assert free_small == 13 * gib
+    finally:
+        if stubbed_jax:
+            sys.modules.pop("ariax_formers.jax.trunk_ops", None)
+            sys.modules.pop("ariax_formers.jax.prng_pack", None)

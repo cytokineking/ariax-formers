@@ -2049,7 +2049,7 @@ __global__ void __launch_bounds__(THREADS, 1) w10_ta_f1_only_kernel(
       if (++st == NX) { st = 0; ph ^= 1; }
       continue;
     }
-    auto tile_addr = [&](int tile_col) {
+    auto tile_addr = [&](int tile_col) __attribute__((always_inline)) {
       const uint32_t panel_off = static_cast<uint32_t>(tile_col >> 3) * (BM * 128u);
       const uint32_t swz_col = static_cast<uint32_t>((tile_col & 7) ^ (lrow & 7)) << 4;
       return xs + panel_off + static_cast<uint32_t>(lrow) * 128u + swz_col;
@@ -2114,7 +2114,7 @@ __global__ void __launch_bounds__(THREADS, 1) w10_ta_f1_only_kernel(
     }
     const CUtensorMap* out_maps[4] = {&tma_q, &tma_k, &tma_v, &tma_g};
     float accs[2][64];
-    auto launch_proj = [&](float (&dst)[64], int proj_idx) {
+    auto launch_proj = [&](float (&dst)[64], int proj_idx) __attribute__((always_inline)) {
       wg_fence();
 #pragma unroll
       for (int grp = 0; grp < 8; ++grp) {

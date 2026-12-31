@@ -261,20 +261,12 @@ template <int N> __device__ __forceinline__ void wg_wait() {
 template <int N>
 __device__ __forceinline__ void fence_regs(float (&vals)[N]) {
 #pragma unroll
-  for (int idx = 0; idx < N; ++idx) {
-    float tmp = vals[idx];
-    asm volatile("" : "+f"(tmp) :: "memory");
-    vals[idx] = tmp;
-  }
+  for (int idx = 0; idx < N; ++idx) asm volatile("" : "+f"(vals[idx]) :: "memory");
 }
 template <int N>
 __device__ __forceinline__ void fence_regs(uint32_t (&vals)[N]) {
 #pragma unroll
-  for (int idx = 0; idx < N; ++idx) {
-    uint32_t tmp = vals[idx];
-    asm volatile("" : "+r"(tmp) :: "memory");
-    vals[idx] = tmp;
-  }
+  for (int idx = 0; idx < N; ++idx) asm volatile("" : "+r"(vals[idx]) :: "memory");
 }
 
 __device__ __forceinline__ void red_add_v2_f32(float* ptr, float a, float b) {
@@ -427,30 +419,20 @@ __device__ __forceinline__ float quad_sum(float val) {
   const float pair = val + __shfl_xor_sync(0xffffffffu, val, 1);
   return pair + __shfl_xor_sync(0xffffffffu, pair, 2);
 }
-// XOR-involution 4x4 register transpose across each 4-lane quad: out_q[p] = in_p[q].
 __device__ __forceinline__ uint4 quad_transpose_m(const uint32_t (&src)[4], int lane_id) {
-  const int quad_pos = lane_id & 3;
-  const uint32_t sync_mask = 0xfu << static_cast<uint32_t>(lane_id & ~3);
-  uint32_t dst[4] = {0u, 0u, 0u, 0u};
+  const int t4 = lane_id & 3;
+  uint32_t outw[4];
 #pragma unroll
-  for (int slot = 0; slot < 4; ++slot) {
-    if (quad_pos == slot) dst[slot] = src[slot];
+  for (int k = 0; k < 4; ++k) {
+    const int sidx = (t4 - k) & 3, didx = (t4 + k) & 3;
+    uint32_t send = src[0];
+#pragma unroll
+    for (int i = 1; i < 4; ++i) send = (sidx == i) ? src[i] : send;
+    const uint32_t recv = __shfl_sync(0xfu << (lane_id & ~3), send, (lane_id & ~3) | didx);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) if (didx == i) outw[i] = recv;
   }
-#pragma unroll
-  for (int xor_dist = 1; xor_dist < 4; ++xor_dist) {
-    const int peer = quad_pos ^ xor_dist;
-    uint32_t payload = src[0];
-#pragma unroll
-    for (int slot = 1; slot < 4; ++slot) {
-      if (peer == slot) payload = src[slot];
-    }
-    const uint32_t incoming = __shfl_xor_sync(sync_mask, payload, xor_dist);
-#pragma unroll
-    for (int slot = 0; slot < 4; ++slot) {
-      if (peer == slot) dst[slot] = incoming;
-    }
-  }
-  return make_uint4(dst[0], dst[1], dst[2], dst[3]);
+  return make_uint4(outw[0], outw[1], outw[2], outw[3]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1182,7 +1164,7 @@ __global__ void __launch_bounds__(gb::THREADS, 1) ta_fused_gate_bwd_wgmma(
     const uint32_t stage_g = stage_y + static_cast<uint32_t>(gb::XT * 2);
     const uint32_t stage_o = stage_g + static_cast<uint32_t>(gb::XT * 2);
 
-    auto emit_chunk = [&](const CUtensorMap* dst_map, uint32_t smem_base, int use_tr, bool use_reduce) {
+    auto emit_chunk = [&](const CUtensorMap* dst_map, uint32_t smem_base, int use_tr, bool use_reduce) __attribute__((always_inline)) {
       if (!cg.valid) return;
       for (int kh = 0; kh < 2; ++kh) {
         const uint32_t src = smem_base + static_cast<uint32_t>(kh * gb::BM * 128 + lm.wg_slot * 64 * 128);

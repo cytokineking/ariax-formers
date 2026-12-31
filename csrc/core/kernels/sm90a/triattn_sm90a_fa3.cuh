@@ -348,22 +348,19 @@ __device__ __forceinline__ bool row_has_nonfin_u64(uint32_t sL_addr, uint32_t sD
   return __any_sync(0xFFFFFFFFu, bad) != 0;
 }
 __device__ __forceinline__ uint4 quad_transpose_m(const uint32_t (&src)[4], int lane) {
-  const int row = lane & 3;
-  const int quad_base = lane & ~3;
-  const uint32_t quad_mask = 0xfu << quad_base;
-  uint32_t dst[4];
+  const int t4 = lane & 3;
+  uint32_t outw[4];
 #pragma unroll
-  for (int step = 0; step < 4; ++step) {
-    const int src_reg = (row - step) & 3;
-    const int col = (row + step) & 3;
-    const uint32_t tx = (src_reg == 0) ? src[0] : ((src_reg == 1) ? src[1] : ((src_reg == 2) ? src[2] : src[3]));
-    const uint32_t rx = (step == 0) ? tx : __shfl_sync(quad_mask, tx, quad_base | col);
-    if (col == 0) dst[0] = rx;
-    else if (col == 1) dst[1] = rx;
-    else if (col == 2) dst[2] = rx;
-    else dst[3] = rx;
+  for (int k = 0; k < 4; ++k) {
+    const int sidx = (t4 - k) & 3, didx = (t4 + k) & 3;
+    uint32_t send = src[0];
+#pragma unroll
+    for (int i = 1; i < 4; ++i) send = (sidx == i) ? src[i] : send;
+    const uint32_t recv = __shfl_sync(0xfu << (lane & ~3), send, (lane & ~3) | didx);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) if (didx == i) outw[i] = recv;
   }
-  return make_uint4(dst[0], dst[1], dst[2], dst[3]);
+  return make_uint4(outw[0], outw[1], outw[2], outw[3]);
 }
 __device__ __forceinline__ void load_bias_tile_transposed_f32(
     uint32_t bt_addr, int tq, int tch, float (&dst)[32]) {
@@ -645,7 +642,7 @@ __global__ void __launch_bounds__(256, 1) fa3_b2_kr2_bk128_kernel(
   int kv_ph = 0, q_ph0 = 0, q_ph1 = 0, b_ph0 = 0, b_ph1 = 0;
   bool db_in0 = false, db_in1 = false, dq_in0 = false, dq_in1 = false;
 
-  auto fire_qd = [&](int g, int h, int qt, int s) {
+  auto fire_qd = [&](int g, int h, int qt, int s) __attribute__((always_inline)) {
     if (tid == 0) {
       const int qlen = min(BQ, L - qt * BQ);
       const uint32_t lb = static_cast<uint32_t>(((qlen + 3) & ~3) * 4);
@@ -660,7 +657,7 @@ __global__ void __launch_bounds__(256, 1) fa3_b2_kr2_bk128_kernel(
       }
     }
   };
-  auto fire_b = [&](int h, int kt, int qt, int d) {
+  auto fire_b = [&](int h, int kt, int qt, int d) __attribute__((always_inline)) {
     if (T == 0 && kt * 64 < L) {
       expect_tx(bfb(w, d), BT);
       load_3d(&tma_b, sB(w, d), bfb(w, d), kt * 64, qt * BQ, h);
@@ -1232,7 +1229,7 @@ __global__ void __launch_bounds__(512, 1) fa3_b2_kr1_bk256_kernel(
   int kv_ph = 0, q_ph0 = 0, q_ph1 = 0, b_ph = 0;
   bool fl_db = false, fl_dq0 = false, fl_dq1 = false;
 
-  auto fire_qd = [&](int n, int h, int qt, int s) {
+  auto fire_qd = [&](int n, int h, int qt, int s) __attribute__((always_inline)) {
     if (tid == 0) {
       const int qlen = min(BQ, L - qt * BQ);
       const uint32_t lb = static_cast<uint32_t>(((qlen + 3) & ~3) * 4);
@@ -1752,7 +1749,7 @@ __device__ __forceinline__ void fa3_b2_rs64_run(
   const uint32_t bf_bar = sBase + OFF_BAR;
   auto nf_bar = [&](int s) { return bf_bar + 8u * (1 + s); };
 
-  auto next_live_n = [&](int n) -> int {
+  auto next_live_n = [&](int n) __attribute__((always_inline)) -> int {
     if constexpr (!LIVE_DEAD) {
       return n;
     } else {
@@ -1775,7 +1772,7 @@ __device__ __forceinline__ void fa3_b2_rs64_run(
     expect_tx(bf_bar, BT);
     load_3d(&bmap, sB, bf_bar, k0, q0, h);
   }
-  auto fire_n = [&](int n, int s) {
+  auto fire_n = [&](int n, int s) __attribute__((always_inline)) {
     if (T == 0) {
       expect_tx(nf_bar(s), 4 * QT + 2 * lb);
       load_3d(&qmap, sQ(s), nf_bar(s), h * D, q0, n);
@@ -1787,7 +1784,7 @@ __device__ __forceinline__ void fa3_b2_rs64_run(
       load_1d_bulk(sDl(s), DELTA + li, lb, nf_bar(s));
     }
   };
-  auto sanitize_stage = [&](int s) {
+  auto sanitize_stage = [&](int s) __attribute__((always_inline)) {
     if constexpr (LIVE_DEAD) {
       sanitize_tile64(raw + (sQ(s) - sBase), q_m_lo, q_m_hi, T);
       sanitize_tile64(raw + (sD(s) - sBase), q_m_lo, q_m_hi, T);

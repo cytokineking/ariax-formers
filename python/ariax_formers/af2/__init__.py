@@ -542,7 +542,11 @@ def _compiler_settings() -> dict[str, Any]:
         value = os.environ.get(name)
         if value:
             settings[name + "_sha256"] = hashlib.sha256(value.encode()).hexdigest()
-    config = getattr(sys.modules.get("jax"), "config", None)
+    jax_mod = sys.modules.get("jax")
+    try:
+        config = getattr(jax_mod, "config", None) if jax_mod is not None else None
+    except Exception:
+        config = None
     for key in (
         "jax_enable_x64",
         "jax_default_matmul_precision",
@@ -550,7 +554,10 @@ def _compiler_settings() -> dict[str, Any]:
         "jax_threefry_partitionable",
         "jax_enable_compilation_cache",
     ):
-        value = getattr(config, key, os.environ.get(key.upper()))
+        try:
+            value = getattr(config, key, os.environ.get(key.upper()))
+        except Exception:
+            value = os.environ.get(key.upper())
         if value is not None:
             settings[key] = str(value)
     return settings

@@ -48,6 +48,7 @@ from ariax_formers.plugins._slab_cache import (
     GLOBAL_HOST_SLAB_CACHE,
     HostSlabCache,
     PackedModelSlabs,
+    _is_array_or_base_writeable,
     current_trace_slabs,
     trace_slab_scope,
 )
@@ -2789,14 +2790,23 @@ def _detect_host_extra_mask_empty(batch: Mapping[str, Any], config: Any, backend
         n_ext = int(num_extra)
         if n_ext <= 0:
             return _issue()
-        if ndim == 2:
+        axis = 0 if ndim == 2 else -2
+        if n_ext >= int(raw_em.shape[axis]):
+            em_slice = raw_em
+        elif ndim == 2:
             em_slice = raw_em[:n_ext]
         elif ndim == 3:
             em_slice = raw_em[:, :n_ext, :]
         else:
             em_slice = raw_em[..., :n_ext, :]
     elif num_extra is not None:
-        em_slice = raw_em[: int(num_extra)]
+        n_ext = int(num_extra)
+        if n_ext <= 0:
+            return _issue()
+        if _is_tensor_like(raw_em) and ndim >= 1 and n_ext >= int(raw_em.shape[0]):
+            em_slice = raw_em
+        else:
+            em_slice = raw_em[:n_ext]
     else:
         em_slice = raw_em
     if _is_concrete_all_zero(em_slice):
@@ -5733,8 +5743,6 @@ def _ensure_run_model_apply_wrapped(self: Any, *, plugin_name: str, strict: bool
 
         return _fn
 
-    _apply_with_scope = _make_apply_with_scope(is_pred=False, slabs_proven_frozen=False)
-    _apply_with_scope_pred = _make_apply_with_scope(is_pred=True, slabs_proven_frozen=False)
     _apply_with_scope_frozen = _make_apply_with_scope(is_pred=False, slabs_proven_frozen=True)
     _apply_with_scope_pred_frozen = _make_apply_with_scope(is_pred=True, slabs_proven_frozen=True)
 
@@ -5770,6 +5778,11 @@ def _ensure_run_model_apply_wrapped(self: Any, *, plugin_name: str, strict: bool
             rest_kwargs = {k: v for k, v in apply_kwargs.items() if k != "params"}
 
         if params_arg is not None and params_arg:
+            # Preserve orig_apply's PjitFunction boundary when params_arg is traced (e.g.
+            # BindCraft2 calling runner.apply inside an outer jax.jit); stripping it into
+            # raw_apply merges recycles into one DynamicJaxprTrace and triggers duplicate tapes.
+            if _tree_has_tracer(params_arg):
+                return orig_apply(*apply_args, **apply_kwargs)
             cfg = getattr(self, "config", None)
             model_cfg = _cfg_get(cfg, "model", None)
             gc = _cfg_get(model_cfg, "global_config", None) if model_cfg is not None else _cfg_get(cfg, "global_config", None)
@@ -5844,9 +5857,6 @@ def _ensure_run_model_apply_wrapped(self: Any, *, plugin_name: str, strict: bool
                             _fail_open(plugin_name, "apply:static_kwargs_present", strict=False, soft=True)
                             return orig_apply(*apply_args, **apply_kwargs)
                         # NEVER mutate feat! Pass slabs/pair_steps/extra_empty as separate traced PyTree args.
-                        if _tree_has_tracer(params_arg):
-                            fn = _apply_with_scope_pred if is_pred else _apply_with_scope
-                            return fn(params_arg, slabs, pair_steps, extra_empty, *rest_args, **rest_kwargs)
                         return _get_jitted(is_pred)(params_arg, slabs, pair_steps, extra_empty, *rest_args, **rest_kwargs)
                 except Exception as exc:
                     _fail_open(plugin_name, f"apply:runtime:{type(exc).__name__}:{exc}", strict=strict, exc=exc)
@@ -6207,6 +6217,76 @@ def _wrap_colabdesign_get_model(
         scoped_full = _make_scoped(model_raw, in_stopped_recycle=False)
         scoped_prev = _make_scoped(prev_raw, in_stopped_recycle=True) if callable(prev_raw) else None
         jit_holder: dict[str, Any] = {"fn": None, "grad_fn": None, "prev_fn": None}
+        # Small bounded identity cache for concrete immutable extra_msa_mask arrays (zero repeat D2H syncs).
+        extra_empty_cache: list[tuple[Any, bool, Any, bool, int | None, Any]] = []
+
+        def _maybe_weakref(obj: Any) -> tuple[Any, bool]:
+            try:
+                return weakref.ref(obj), True
+            except TypeError:
+                return obj, False
+
+        def _extract_num_extra_msa() -> int | None:
+            emb_cfg = _cfg_get(cfg, "embeddings_and_evoformer", None)
+            if emb_cfg is None:
+                model_cfg = _cfg_get(cfg, "model", None)
+                if model_cfg is not None:
+                    emb_cfg = _cfg_get(model_cfg, "embeddings_and_evoformer", None)
+            raw = _cfg_get(emb_cfg, "num_extra_msa", None) if emb_cfg is not None else None
+            return int(raw) if raw is not None else None
+
+        def _is_immutable_jax_array(obj: Any) -> bool:
+            jax_mod = sys.modules.get("jax")
+            if jax_mod is not None:
+                try:
+                    jax_array = object.__getattribute__(jax_mod, "__dict__").get("Array")
+                except Exception:
+                    jax_array = None
+                if isinstance(jax_array, type) and isinstance(obj, jax_array):
+                    return True
+            mod_name = getattr(type(obj), "__module__", "")
+            return mod_name == "jax" or mod_name.startswith("jax.") or mod_name.startswith("jaxlib.")
+
+        def _cached_extra_empty(inputs: Mapping[str, Any], eff_backend: Any) -> Any:
+            raw_em = inputs.get("extra_msa_mask")
+            cacheable = (
+                raw_em is not None
+                and not _sample_msa_may_create_extra(inputs, cfg)
+                and _is_tensor_like(raw_em)
+                and not _is_jax_tracer(raw_em)
+                and _is_immutable_jax_array(raw_em)
+                and not _is_array_or_base_writeable(raw_em)
+            )
+            if not cacheable:
+                return _wrap_extra_empty_for_jit(_detect_host_extra_mask_empty(inputs, cfg, eff_backend))
+            n_ext = _extract_num_extra_msa()
+            alive: list[tuple[Any, bool, Any, bool, int | None, Any]] = []
+            hit_found = False
+            hit_val: Any = None
+            for entry in extra_empty_cache:
+                em_ref, em_weak, be_ref, be_weak, c_next, c_val = entry
+                c_em = em_ref() if em_weak else em_ref
+                c_be = be_ref() if be_weak else be_ref
+                if c_em is None or c_be is None:
+                    continue
+                alive.append(entry)
+                if not hit_found and c_em is raw_em and c_be is eff_backend and c_next == n_ext:
+                    hit_found = True
+                    hit_val = c_val
+            extra_empty_cache[:] = alive
+            if hit_found:
+                return hit_val
+            wrapped = _wrap_extra_empty_for_jit(_detect_host_extra_mask_empty(inputs, cfg, eff_backend))
+            em_ref, em_weak = _maybe_weakref(raw_em)
+            if not em_weak:
+                nbytes = getattr(raw_em, "nbytes", None)
+                if nbytes is None or int(nbytes) > (1 << 20):
+                    return wrapped
+            be_ref, be_weak = _maybe_weakref(eff_backend)
+            if len(extra_empty_cache) >= 4:
+                extra_empty_cache.pop(0)
+            extra_empty_cache.append((em_ref, em_weak, be_ref, be_weak, n_ext, wrapped))
+            return wrapped
 
         def _host_prepare(model_params: Any, inputs: Any) -> tuple[bool, Any, Any, Any]:
             if _is_half_dtype_float16(gc):
@@ -6222,7 +6302,7 @@ def _wrap_colabdesign_get_model(
                 return False, None, None, None
             if not isinstance(model_params, Mapping) or not model_params:
                 return False, None, None, None
-            if _tree_has_tracer(model_params) or current_trace_slabs() is not None:
+            if (_in_active_jax_trace() and _tree_has_tracer(model_params)) or current_trace_slabs() is not None:
                 return False, None, None, None
             slabs = get_or_pack_model_slabs(
                 model_params,
@@ -6250,9 +6330,7 @@ def _wrap_colabdesign_get_model(
                         strict=strict,
                         plugin_name=plugin_name,
                     )
-                extra_empty = _wrap_extra_empty_for_jit(
-                    _detect_host_extra_mask_empty(inputs, cfg, eff_backend)
-                )
+                extra_empty = _cached_extra_empty(inputs, eff_backend)
             return True, slabs, pair_steps, extra_empty
 
         @functools.wraps(orig_fn_jit)

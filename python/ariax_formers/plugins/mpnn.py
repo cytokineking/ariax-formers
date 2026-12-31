@@ -1920,6 +1920,7 @@ class MpnnPlugin(UpstreamPlugin):
     def patch(self, *, strict: bool = False) -> PatchResult:
         import importlib
         import sys
+        import types
 
         if not afm_env.native_trunk_enabled():
             return PatchResult(self.name, active=False, reason="disabled_by_env")
@@ -1934,7 +1935,14 @@ class MpnnPlugin(UpstreamPlugin):
         # Inspect it ONLY if already loaded in sys.modules and defining ProteinMPNN.sample.
         loaded_mu = sys.modules.get("model_utils")
         if loaded_mu is not None:
-            cls = getattr(loaded_mu, "ProteinMPNN", None)
+            try:
+                cls = (
+                    object.__getattribute__(loaded_mu, "__dict__").get("ProteinMPNN")
+                    if isinstance(loaded_mu, types.ModuleType)
+                    else getattr(loaded_mu, "ProteinMPNN", None)
+                )
+            except Exception:
+                cls = None
             if isinstance(cls, type) and hasattr(cls, "sample"):
                 if afm_env.package_uses_explicit_api("model_utils") or afm_env.package_uses_explicit_api(
                     getattr(cls, "__module__", "")

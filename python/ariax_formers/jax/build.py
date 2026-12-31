@@ -877,7 +877,10 @@ def _jax_version_tag_loaded() -> str:
     jax_mod = sys.modules.get("jax")
     if jax_mod is None:
         return "nojax"
-    ver = getattr(jax_mod, "__version__", None)
+    try:
+        ver = getattr(jax_mod, "__version__", None)
+    except Exception:
+        ver = None
     return str(ver) if ver else "nojax"
 
 
@@ -923,11 +926,17 @@ def _jaxlib_abi_tag_loaded() -> str:
     """Return jaxlib/FFI ABI tag from already-loaded ``sys.modules`` without importing."""
     parts = [f"jax:{_jax_version_tag_loaded()}"]
     jaxlib_mod = sys.modules.get("jaxlib")
-    jaxlib_ver = getattr(jaxlib_mod, "__version__", None) if jaxlib_mod is not None else None
+    try:
+        jaxlib_ver = getattr(jaxlib_mod, "__version__", None) if jaxlib_mod is not None else None
+    except Exception:
+        jaxlib_ver = None
     parts.append(f"jaxlib:{jaxlib_ver}" if jaxlib_ver else "jaxlib:missing")
     jax_ffi_mod = sys.modules.get("jax.ffi")
     if jax_ffi_mod is not None:
-        ffi_tag = _read_xla_ffi_api_tag(jax_ffi_mod)
+        try:
+            ffi_tag = _read_xla_ffi_api_tag(jax_ffi_mod)
+        except Exception:
+            ffi_tag = None
         if ffi_tag is not None:
             parts.append(ffi_tag)
     return "|".join(parts)

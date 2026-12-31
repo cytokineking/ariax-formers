@@ -235,12 +235,10 @@ TC2_PR_DEVI void tile_store16(uint32_t stg, bf* dst, size_t ld, int ef = 0) {
                         static_cast<uint32_t>(gk) * 16u), ef);
   }
 }
-TC2_PR_DEVI uint32_t apply_keep_u8_bf16x2(uint32_t packed_pair, uint32_t mask_lo, uint32_t mask_hi, float inv_keep_rate) {
-  float out_lo = 0.0f;
-  float out_hi = 0.0f;
-  if (mask_lo != 0u) out_lo = bf16lo(packed_pair) * inv_keep_rate;
-  if (mask_hi != 0u) out_hi = bf16hi(packed_pair) * inv_keep_rate;
-  return pack_bf16(out_lo, out_hi);
+TC2_PR_DEVI uint32_t apply_keep_u8_bf16x2(uint32_t w, uint32_t k0, uint32_t k1, float inv_kr) {
+  const float lo = k0 ? (bf16lo(w) * inv_kr) : 0.f;
+  const float hi = k1 ? (bf16hi(w) * inv_kr) : 0.f;
+  return pack_bf16(lo, hi);
 }
 
 // -----------------------------------------------------------------------------
@@ -565,15 +563,67 @@ struct WTile {
     }
   };
 
-  template <class Hook = NoHook>
-  TC2_PR_DEVI void run_fast(uint32_t s0, int nk, const GemmOps& o, const Hook& hook = Hook()) {
+  TC2_PR_DEVI static void prefetch_stage(
+      uint32_t stage_addr, uint32_t dst_a0, uint32_t dst_b0,
+      const char*& ptr_a, const char*& ptr_b,
+      size_t step_a_bytes, size_t step_b_bytes, size_t advance_k_a) {
     static constexpr int kLoadsA = (4 * BM) / NTHR;
     static constexpr int kLoadsB = (4 * BN) / NTHR;
-    static constexpr int kKSub = BK / 16;
     static constexpr int kGroupsPerRow = BM / 8;
     static constexpr int kRowsPerIter = NTHR / kGroupsPerRow;
     static constexpr uint32_t kStrideB = static_cast<uint32_t>(NTHR) * 16u;
     static constexpr uint32_t kStrideA = AM ? static_cast<uint32_t>(kRowsPerIter * BM * 2) : kStrideB;
+#pragma unroll
+    for (int it = 0; it < kLoadsA; ++it) {
+      cp_async16_nb(stage_addr + dst_a0 + static_cast<uint32_t>(it) * kStrideA,
+                    ptr_a + static_cast<size_t>(it) * step_a_bytes);
+    }
+#pragma unroll
+    for (int it = 0; it < kLoadsB; ++it) {
+      cp_async16_nb(stage_addr + dst_b0 + static_cast<uint32_t>(it) * kStrideB,
+                    ptr_b + static_cast<size_t>(it) * step_b_bytes);
+    }
+    ptr_a += advance_k_a;
+    ptr_b += 64u;
+  }
+
+  TC2_PR_DEVI static void fetch_mma_operands(
+      uint32_t (&a_frag)[2][MT][4], uint32_t (&b_frag)[2][NP][4],
+      int slot, uint32_t stage_addr, int ks,
+      const uint32_t (&a_koff)[BK / 16], const uint32_t (&b_koff)[BK / 16],
+      const uint32_t (&a_moff)[MT]) {
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      if constexpr (AM) {
+        ldsm_x4_t(a_frag[slot][mt], stage_addr + a_moff[mt] + static_cast<uint32_t>(ks * (16 * BM * 2)));
+      } else {
+        ldsm_x4(a_frag[slot][mt], stage_addr + a_koff[ks] + static_cast<uint32_t>(mt * 1024));
+      }
+    }
+#pragma unroll
+    for (int np = 0; np < NP; ++np) {
+      ldsm_x4(b_frag[slot][np], stage_addr + b_koff[ks] + static_cast<uint32_t>(np * 1024));
+    }
+  }
+
+  TC2_PR_DEVI void accumulate_tile(
+      const uint32_t (&a_frag)[2][MT][4], const uint32_t (&b_frag)[2][NP][4], int slot) {
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+      for (int np = 0; np < NP; ++np) {
+        const uint32_t* bv = b_frag[slot][np];
+        mma16816(acc[mt][2 * np + 0], a_frag[slot][mt], bv[0], bv[1]);
+        mma16816(acc[mt][2 * np + 1], a_frag[slot][mt], bv[2], bv[3]);
+      }
+    }
+  }
+
+  template <class Hook = NoHook>
+  TC2_PR_DEVI void run_fast(uint32_t s0, int nk, const GemmOps& o, const Hook& hook = Hook()) {
+    static constexpr int kKSub = BK / 16;
+    static constexpr int kGroupsPerRow = BM / 8;
+    static constexpr int kRowsPerIter = NTHR / kGroupsPerRow;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
@@ -609,21 +659,6 @@ struct WTile {
       advance_k_a = 64u;
     }
 
-    auto prefetch_stage = [&](uint32_t stage_addr) {
-#pragma unroll
-      for (int it = 0; it < kLoadsA; ++it) {
-        cp_async16_nb(stage_addr + dst_a0 + static_cast<uint32_t>(it) * kStrideA,
-                      ptr_a + static_cast<size_t>(it) * step_a_bytes);
-      }
-#pragma unroll
-      for (int it = 0; it < kLoadsB; ++it) {
-        cp_async16_nb(stage_addr + dst_b0 + static_cast<uint32_t>(it) * kStrideB,
-                      ptr_b + static_cast<size_t>(it) * step_b_bytes);
-      }
-      ptr_a += advance_k_a;
-      ptr_b += 64u;
-    };
-
     const int grp_idx = lane >> 3;
     const int row_in_grp = lane & 7;
     uint32_t a_koff[kKSub];
@@ -653,31 +688,6 @@ struct WTile {
 
     uint32_t a_frag[2][MT][4];
     uint32_t b_frag[2][NP][4];
-    auto fetch_mma_operands = [&](int slot, uint32_t stage_addr, int ks) {
-#pragma unroll
-      for (int mt = 0; mt < MT; ++mt) {
-        if constexpr (AM) {
-          ldsm_x4_t(a_frag[slot][mt], stage_addr + a_moff[mt] + static_cast<uint32_t>(ks * (16 * BM * 2)));
-        } else {
-          ldsm_x4(a_frag[slot][mt], stage_addr + a_koff[ks] + static_cast<uint32_t>(mt * 1024));
-        }
-      }
-#pragma unroll
-      for (int np = 0; np < NP; ++np) {
-        ldsm_x4(b_frag[slot][np], stage_addr + b_koff[ks] + static_cast<uint32_t>(np * 1024));
-      }
-    };
-    auto accumulate_tile = [&](int slot) {
-#pragma unroll
-      for (int mt = 0; mt < MT; ++mt) {
-#pragma unroll
-        for (int np = 0; np < NP; ++np) {
-          const uint32_t* bv = b_frag[slot][np];
-          mma16816(acc[mt][2 * np + 0], a_frag[slot][mt], bv[0], bv[1]);
-          mma16816(acc[mt][2 * np + 1], a_frag[slot][mt], bv[2], bv[3]);
-        }
-      }
-    };
 
     RingCursor ring{
         s0,
@@ -688,7 +698,7 @@ struct WTile {
     for (int pre = 0; pre < ST - 1; ++pre) {
       if (pre < nk) {
         const uint32_t st_addr = s0 + static_cast<uint32_t>(pre * STAGE);
-        prefetch_stage(st_addr);
+        prefetch_stage(st_addr, dst_a0, dst_b0, ptr_a, ptr_b, step_a_bytes, step_b_bytes, advance_k_a);
         hook.load(st_addr, pre);
       }
       cp_async_commit();
@@ -696,7 +706,7 @@ struct WTile {
     cp_async_wait<ST - 2>();
     hook.transform(s0);
     __syncthreads();
-    fetch_mma_operands(0, ring.read_ptr, 0);
+    fetch_mma_operands(a_frag, b_frag, 0, ring.read_ptr, 0, a_koff, b_koff, a_moff);
 
 #pragma unroll 1
     for (int k_tile = 0; k_tile < nk; ++k_tile) {
@@ -710,17 +720,17 @@ struct WTile {
           __syncthreads();
           const int fetch_k = k_tile + (ST - 1);
           if (fetch_k < nk) {
-            prefetch_stage(ring.write_ptr);
+            prefetch_stage(ring.write_ptr, dst_a0, dst_b0, ptr_a, ptr_b, step_a_bytes, step_b_bytes, advance_k_a);
             hook.load(ring.write_ptr, fetch_k);
           }
           cp_async_commit();
           ring.write_ptr = ring.step(ring.write_ptr);
           ring.read_ptr = ring.step(ring.read_ptr);
-          if (k_tile + 1 < nk) fetch_mma_operands(next_slot, ring.read_ptr, 0);
+          if (k_tile + 1 < nk) fetch_mma_operands(a_frag, b_frag, next_slot, ring.read_ptr, 0, a_koff, b_koff, a_moff);
         } else {
-          fetch_mma_operands(next_slot, ring.read_ptr, ks + 1);
+          fetch_mma_operands(a_frag, b_frag, next_slot, ring.read_ptr, ks + 1, a_koff, b_koff, a_moff);
         }
-        accumulate_tile(ks & 1);
+        accumulate_tile(a_frag, b_frag, ks & 1);
       }
     }
     cp_async_wait<0>();
@@ -3757,25 +3767,27 @@ TC2_PR_DEVI void k3_residual_pass_opt(
   }
 }
 
+template <class TP>
+TC2_PR_DEVI float k3w_load_smem_bf16(uint32_t s0, int tok_lane, int k_tile, int k_row) {
+  unsigned short raw_bf16 = 0u;
+  const uint32_t addr = s0 + static_cast<uint32_t>(k_tile) * static_cast<uint32_t>(TP::STAGE) +
+                        wmmaj<TP::BM>(k_row, tok_lane >> 3) + static_cast<uint32_t>((tok_lane & 7) * 2);
+  asm volatile("ld.shared.u16 %0, [%1];\n" : "=h"(raw_bf16) : "r"(addr) : "memory");
+  return __uint_as_float(static_cast<uint32_t>(raw_bf16) << 16);
+}
+
 template <class TP, bool CMP>
 TC2_PR_DEVI void finalize_k3w_in_stats(uint32_t s0, const K3wOptParams& p, int t0, int tile_n) {
   const uint32_t xs_base = s0 + static_cast<uint32_t>(TP::SMEM);
   const int k_tiles = p.Hc >> 5;
   const int tok_lane = static_cast<int>(threadIdx.x) & 127;
   const int half_k = static_cast<int>(threadIdx.x) >> 7;
-  auto load_smem_bf16 = [&](int k_tile, int k_row) -> float {
-    unsigned short raw_bf16 = 0u;
-    const uint32_t addr = s0 + static_cast<uint32_t>(k_tile) * static_cast<uint32_t>(TP::STAGE) +
-                          wmmaj<TP::BM>(k_row, tok_lane >> 3) + static_cast<uint32_t>((tok_lane & 7) * 2);
-    asm volatile("ld.shared.u16 %0, [%1];\n" : "=h"(raw_bf16) : "r"(addr) : "memory");
-    return __uint_as_float(static_cast<uint32_t>(raw_bf16) << 16);
-  };
   float partial_sum = 0.0f;
 #pragma unroll 1
   for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
 #pragma unroll
     for (int sub = 0; sub < 16; ++sub) {
-      partial_sum += load_smem_bf16(k_tile, 16 * half_k + sub);
+      partial_sum += k3w_load_smem_bf16<TP>(s0, tok_lane, k_tile, 16 * half_k + sub);
     }
   }
   sts32(xs_base + static_cast<uint32_t>((half_k * 128 + tok_lane) * 4), __float_as_uint(partial_sum));
@@ -3789,7 +3801,7 @@ TC2_PR_DEVI void finalize_k3w_in_stats(uint32_t s0, const K3wOptParams& p, int t
   for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
 #pragma unroll
     for (int sub = 0; sub < 16; ++sub) {
-      const float diff = load_smem_bf16(k_tile, 16 * half_k + sub) - row_mean;
+      const float diff = k3w_load_smem_bf16<TP>(s0, tok_lane, k_tile, 16 * half_k + sub) - row_mean;
       partial_sq = fmaf(diff, diff, partial_sq);
     }
   }

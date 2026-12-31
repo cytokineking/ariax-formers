@@ -1015,17 +1015,17 @@ tc2_ta_oc_core_fwd_kernel(const FwdCoreParams p) {
   }
 
   const int qrow = warp * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);
-  auto process_k_tile = [&](int k_tile, bool is_tail, uint32_t key_mask) {
+  // 1) Predicate-free main K-tile loop (all 32 keys guaranteed live!)
+  for (int j = 0; j < NJ_FULL; ++j) {
 #pragma unroll
-    for (int row_i = 0; row_i < R; ++row_i) {
-      const int seq_step = k_tile * R + row_i;
-      const int ring_slot = seq_step % NKV;
+    for (int r = 0; r < R; ++r) {
+      const int s = j * R + r, st = s % NKV;
       cp_async_wait<NKV - 2>();
       __syncthreads();
-      issue_s(seq_step + NKV - 1);
-      const uint32_t bb = sbase + G::OFF_B + (k_tile % G::NB) * G::B_BYTES;
+      issue_s(s + NKV - 1);
+      const uint32_t bb = sbase + G::OFF_B + (j % G::NB) * G::B_BYTES;
       if constexpr (!G::B2_SMEM) {
-        if (row_i == 0) {
+        if (r == 0) {
 #pragma unroll
           for (int nt = 0; nt < 4; ++nt) {
             const uint32_t u0 = lds32_ro(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
@@ -1037,37 +1037,57 @@ tc2_ta_oc_core_fwd_kernel(const FwdCoreParams p) {
           }
         }
       }
-      const uint32_t kbase = sbase + G::OFF_KV + ring_slot * G::KV_BYTES;
+      const uint32_t kbase = sbase + G::OFF_KV + st * G::KV_BYTES;
       if constexpr (G::Q_REG) {
-        if (is_tail) {
-          fwd_step_opt<G, true>(p.scl, qa_reg[row_i], kbase, bb, b2_reg, key_mask, lane, warp, acc[row_i], m[row_i], l[row_i]);
-        } else {
-          fwd_step_opt<G, false>(p.scl, qa_reg[row_i], kbase, bb, b2_reg, 0xffffffffu, lane, warp, acc[row_i], m[row_i], l[row_i]);
-        }
+        fwd_step_opt<G, false>(p.scl, qa_reg[r], kbase, bb, b2_reg, 0xffffffffu, lane, warp, acc[r], m[r], l[r]);
       } else {
-        const uint32_t qaddr = sbase + G::OFF_Q + row_i * G::Q_BYTES;
+        const uint32_t qaddr = sbase + G::OFF_Q + r * G::Q_BYTES;
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
           ldsm_x4(qa_reg[0][ks], qaddr + swz32(qrow, 2 * ks + (lane >> 4)));
         }
-        if (is_tail) {
-          fwd_step_opt<G, true>(p.scl, qa_reg[0], kbase, bb, b2_reg, key_mask, lane, warp, acc[row_i], m[row_i], l[row_i]);
-        } else {
-          fwd_step_opt<G, false>(p.scl, qa_reg[0], kbase, bb, b2_reg, 0xffffffffu, lane, warp, acc[row_i], m[row_i], l[row_i]);
-        }
+        fwd_step_opt<G, false>(p.scl, qa_reg[0], kbase, bb, b2_reg, 0xffffffffu, lane, warp, acc[r], m[r], l[r]);
       }
     }
-  };
-  // 1) Predicate-free main K-tile loop (all 32 keys guaranteed live!)
-  for (int j = 0; j < NJ_FULL; ++j) {
-    process_k_tile(j, false, 0xffffffffu);
   }
 
   // 2) Peeled final K-tail iteration (only emitted when K_TAIL == true!)
   if constexpr (G::K_TAIL) {
     if (NJ_FULL < NJ) {
-      const uint32_t kbm = (1u << (L - NJ_FULL * BN)) - 1u;
-      process_k_tile(NJ_FULL, true, kbm);
+      const int j = NJ_FULL;
+      const uint32_t kbm = (1u << (L - j * BN)) - 1u;
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const int s = j * R + r, st = s % NKV;
+        cp_async_wait<NKV - 2>();
+        __syncthreads();
+        issue_s(s + NKV - 1);
+        const uint32_t bb = sbase + G::OFF_B + (j % G::NB) * G::B_BYTES;
+        if constexpr (!G::B2_SMEM) {
+          if (r == 0) {
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+              const uint32_t u0 = lds32_ro(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
+              const uint32_t u1 = lds32_ro(bb + swz32(warp * 16 + (lane >> 2) + 8, nt) + (lane & 3) * 4);
+              b2_reg[nt][0] = bf16lo(u0) * kLog2E;
+              b2_reg[nt][1] = bf16hi(u0) * kLog2E;
+              b2_reg[nt][2] = bf16lo(u1) * kLog2E;
+              b2_reg[nt][3] = bf16hi(u1) * kLog2E;
+            }
+          }
+        }
+        const uint32_t kbase = sbase + G::OFF_KV + st * G::KV_BYTES;
+        if constexpr (G::Q_REG) {
+          fwd_step_opt<G, true>(p.scl, qa_reg[r], kbase, bb, b2_reg, kbm, lane, warp, acc[r], m[r], l[r]);
+        } else {
+          const uint32_t qaddr = sbase + G::OFF_Q + r * G::Q_BYTES;
+#pragma unroll
+          for (int ks = 0; ks < 2; ++ks) {
+            ldsm_x4(qa_reg[0][ks], qaddr + swz32(qrow, 2 * ks + (lane >> 4)));
+          }
+          fwd_step_opt<G, true>(p.scl, qa_reg[0], kbase, bb, b2_reg, kbm, lane, warp, acc[r], m[r], l[r]);
+        }
+      }
     }
   }
 
@@ -4712,17 +4732,16 @@ tc2_ta_oc_fwd_bm64_compact_kernel(
     for (int i = 0; i < 4; ++i) acc[r][i][0] = acc[r][i][1] = acc[r][i][2] = acc[r][i][3] = 0.f;
   }
   using G = tc2_ta_oc_core::FwdOptCfg<64, 2, NKV, 4, true, USE_B2_SMEM, Q_TAIL, K_TAIL, 1>;
-  auto run_compact_row_tile = [&](int k_tile, bool is_tail, uint32_t key_mask) {
+  for (int j = 0; j < NJ_FULL; ++j) {
 #pragma unroll
-    for (int row_i = 0; row_i < R; ++row_i) {
-      const int seq_step = k_tile * R + row_i;
-      const int ring_slot = seq_step % NKV;
+    for (int r = 0; r < R; ++r) {
+      const int s = j * R + r, st = s % NKV;
       cp_async_wait<NKV - 2>();
       __syncthreads();
-      issue_s(seq_step + NKV - 1);
-      const uint32_t bb = sbase + OFF_B + (k_tile % NB) * B_BYTES;
+      issue_s(s + NKV - 1);
+      const uint32_t bb = sbase + OFF_B + (j % NB) * B_BYTES;
       if constexpr (!USE_B2_SMEM) {
-        if (row_i == 0) {
+        if (r == 0) {
 #pragma unroll
           for (int nt = 0; nt < 4; ++nt) {
             const uint32_t u0 = lds32_v(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
@@ -4734,22 +4753,37 @@ tc2_ta_oc_fwd_bm64_compact_kernel(
           }
         }
       }
-      if (is_tail) {
-        tc2_ta_oc_core::fwd_step_opt<G, true, false>(kScl32, qa[row_i], sbase + OFF_KV + ring_slot * KV_BYTES, bb, b2_reg,
-                                                     key_mask, lane, warp, acc[row_i], m[row_i], l[row_i]);
-      } else {
-        tc2_ta_oc_core::fwd_step_opt<G, false, false>(kScl32, qa[row_i], sbase + OFF_KV + ring_slot * KV_BYTES, bb, b2_reg,
-                                                      0xffffffffu, lane, warp, acc[row_i], m[row_i], l[row_i]);
-      }
+      tc2_ta_oc_core::fwd_step_opt<G, false, false>(kScl32, qa[r], sbase + OFF_KV + st * KV_BYTES, bb, b2_reg,
+                                                    0xffffffffu, lane, warp, acc[r], m[r], l[r]);
     }
-  };
-  for (int j = 0; j < NJ_FULL; ++j) {
-    run_compact_row_tile(j, false, 0xffffffffu);
   }
   if constexpr (K_TAIL) {
     if (NJ_FULL < NJ) {
-      const uint32_t kbm = (1u << (L - NJ_FULL * BN)) - 1u;
-      run_compact_row_tile(NJ_FULL, true, kbm);
+      const int j = NJ_FULL;
+      const uint32_t kbm = (1u << (L - j * BN)) - 1u;
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const int s = j * R + r, st = s % NKV;
+        cp_async_wait<NKV - 2>();
+        __syncthreads();
+        issue_s(s + NKV - 1);
+        const uint32_t bb = sbase + OFF_B + (j % NB) * B_BYTES;
+        if constexpr (!USE_B2_SMEM) {
+          if (r == 0) {
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+              const uint32_t u0 = lds32_v(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
+              const uint32_t u1 = lds32_v(bb + swz32(warp * 16 + (lane >> 2) + 8, nt) + (lane & 3) * 4);
+              b2_reg[nt][0] = __fmul_rn(bf16lo(u0), kLog2E);
+              b2_reg[nt][1] = __fmul_rn(bf16hi(u0), kLog2E);
+              b2_reg[nt][2] = __fmul_rn(bf16lo(u1), kLog2E);
+              b2_reg[nt][3] = __fmul_rn(bf16hi(u1), kLog2E);
+            }
+          }
+        }
+        tc2_ta_oc_core::fwd_step_opt<G, true, false>(kScl32, qa[r], sbase + OFF_KV + st * KV_BYTES, bb, b2_reg,
+                                                     kbm, lane, warp, acc[r], m[r], l[r]);
+      }
     }
   }
 
@@ -5095,17 +5129,16 @@ tc2_ta_oc_fwd_bm64_het_kernel(
     for (int i = 0; i < 4; ++i) acc[r][i][0] = acc[r][i][1] = acc[r][i][2] = acc[r][i][3] = 0.f;
   }
   using G = tc2_ta_oc_core::FwdOptCfg<64, 2, NKV, 4, true, USE_B2_SMEM, true, true, 1>;
-  auto run_het_row_tile = [&](int k_tile, bool is_tail, uint32_t key_mask) {
+  for (int j = 0; j < NJ_FULL; ++j) {
 #pragma unroll
-    for (int row_i = 0; row_i < R; ++row_i) {
-      const int seq_step = k_tile * R + row_i;
-      const int ring_slot = seq_step % NKV;
+    for (int r = 0; r < R; ++r) {
+      const int s = j * R + r, st = s % NKV;
       cp_async_wait<NKV - 2>();
       __syncthreads();
-      issue_s(seq_step + NKV - 1);
-      const uint32_t bb = sbase + OFF_B + (k_tile % NB) * B_BYTES;
+      issue_s(s + NKV - 1);
+      const uint32_t bb = sbase + OFF_B + (j % NB) * B_BYTES;
       if constexpr (!USE_B2_SMEM) {
-        if (row_i == 0) {
+        if (r == 0) {
 #pragma unroll
           for (int nt = 0; nt < 4; ++nt) {
             const uint32_t u0 = lds32_v(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
@@ -5117,21 +5150,36 @@ tc2_ta_oc_fwd_bm64_het_kernel(
           }
         }
       }
-      if (is_tail) {
-        tc2_ta_oc_core::fwd_step_opt<G, true, false>(kScl32, qa[row_i], sbase + OFF_KV + ring_slot * KV_BYTES, bb, b2_reg,
-                                                     key_mask, lane, warp, acc[row_i], m[row_i], l[row_i]);
-      } else {
-        tc2_ta_oc_core::fwd_step_opt<G, false, false>(kScl32, qa[row_i], sbase + OFF_KV + ring_slot * KV_BYTES, bb, b2_reg,
-                                                      0xffffffffu, lane, warp, acc[row_i], m[row_i], l[row_i]);
-      }
+      tc2_ta_oc_core::fwd_step_opt<G, false, false>(kScl32, qa[r], sbase + OFF_KV + st * KV_BYTES, bb, b2_reg,
+                                                    0xffffffffu, lane, warp, acc[r], m[r], l[r]);
     }
-  };
-  for (int j = 0; j < NJ_FULL; ++j) {
-    run_het_row_tile(j, false, 0xffffffffu);
   }
   if (NJ_FULL < NJ) {
-    const uint32_t kbm = (1u << (L - NJ_FULL * BN)) - 1u;
-    run_het_row_tile(NJ_FULL, true, kbm);
+    const int j = NJ_FULL;
+    const uint32_t kbm = (1u << (L - j * BN)) - 1u;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const int s = j * R + r, st = s % NKV;
+      cp_async_wait<NKV - 2>();
+      __syncthreads();
+      issue_s(s + NKV - 1);
+      const uint32_t bb = sbase + OFF_B + (j % NB) * B_BYTES;
+      if constexpr (!USE_B2_SMEM) {
+        if (r == 0) {
+#pragma unroll
+          for (int nt = 0; nt < 4; ++nt) {
+            const uint32_t u0 = lds32_v(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
+            const uint32_t u1 = lds32_v(bb + swz32(warp * 16 + (lane >> 2) + 8, nt) + (lane & 3) * 4);
+            b2_reg[nt][0] = __fmul_rn(bf16lo(u0), kLog2E);
+            b2_reg[nt][1] = __fmul_rn(bf16hi(u0), kLog2E);
+            b2_reg[nt][2] = __fmul_rn(bf16lo(u1), kLog2E);
+            b2_reg[nt][3] = __fmul_rn(bf16hi(u1), kLog2E);
+          }
+        }
+      }
+      tc2_ta_oc_core::fwd_step_opt<G, true, false>(kScl32, qa[r], sbase + OFF_KV + st * KV_BYTES, bb, b2_reg,
+                                                   kbm, lane, warp, acc[r], m[r], l[r]);
+    }
   }
   const int g8 = lane >> 2, q4 = lane & 3;
   const unsigned qmask = 0xfu << (threadIdx.x & 28u);

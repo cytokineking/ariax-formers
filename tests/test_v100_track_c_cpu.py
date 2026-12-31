@@ -904,8 +904,8 @@ def test_trunk_ops_v101_vram_contention_4_hunks(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.60")
     assert trunk_ops._xla_mem_fraction() == 0.60
 
-    # Hunk 2: Cold compile #1 with mapped_extra_bytes > 0 & mapped_main_bytes == 0
-    # keeps full >= 3.5 GiB ctx_and_safety and does NOT subtract jax_in_use_bytes from weights.
+    # Hunk 2: With the extra slot already mapped, growing the main slot reserves
+    # 1.5 GiB here. The 2 GiB in use covers the full 1.154 GiB weight slab.
     weight_bytes = int(1.154 * gib)
     rec0_bytes = int(0.10 * gib)
     scratch_bytes = int(0.60 * gib)
@@ -916,7 +916,7 @@ def test_trunk_ops_v101_vram_contention_4_hunks(monkeypatch: pytest.MonkeyPatch)
         weight_bytes=weight_bytes,
         rec0_bytes=rec0_bytes,
     )
-    ov_cold_ext1 = trunk_ops._ext_non_tape_overhead_bytes(
+    ov_growing = trunk_ops._ext_non_tape_overhead_bytes(
         phys_total=int(31.36 * gib),
         L=272,
         num_blocks=48,
@@ -930,10 +930,10 @@ def test_trunk_ops_v101_vram_contention_4_hunks(monkeypatch: pytest.MonkeyPatch)
         mapped_extra_bytes=int(1.61 * gib),
     )
     heads_272 = max(1 << 30, 36 * (272 * 272 * 128 * 2))
-    expected_cold_272 = int(3.5 * gib) + heads_272 + weight_bytes + rec0_bytes + scratch_bytes + harness_bytes
-    assert ov_cold_ext1 == expected_cold_272
+    expected_growing_272 = int(1.5 * gib) + heads_272 + rec0_bytes + scratch_bytes + harness_bytes
+    assert ov_growing == expected_growing_272
 
-    # 96 GB PRO 6000 regression check: max(3.5 GiB, 4% * 95 GiB) == 3.80 GiB (unchanged).
+    # With no mapped slots on the 96 GB PRO 6000, 4% of 95 GiB exceeds the 2.5 GiB cold floor.
     phys_95 = int(95 * gib)
     ov_95 = trunk_ops._ext_non_tape_overhead_bytes(
         phys_total=phys_95,

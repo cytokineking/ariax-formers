@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Sequence
+import types
+from typing import Any, Sequence
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -53,6 +54,28 @@ def kernel_env_raw(legacy: str) -> str | None:
     return get_env_raw(canonical_name(legacy), (legacy,))
 
 
+def _safe_module_attr(mod: Any, name: str, default: Any = None) -> Any:
+    """Read *name* from *mod*'s own ``__dict__`` without triggering PEP 562 ``__getattr__``."""
+    if mod is None:
+        return default
+    try:
+        ns = object.__getattribute__(mod, "__dict__")
+    except Exception:
+        ns = None
+    if isinstance(ns, dict) and name in ns:
+        return ns[name]
+    if isinstance(mod, types.ModuleType):
+        return default
+    for cls in type(mod).__mro__:
+        try:
+            cls_ns = object.__getattribute__(cls, "__dict__")
+        except Exception:
+            continue
+        if name in cls_ns:
+            return cls_ns[name]
+    return default
+
+
 def package_uses_explicit_api(package_name: str | None) -> bool:
     """Return True if an already-loaded package root declares ``__ariax_formers_explicit_api__``."""
     if not package_name:
@@ -61,7 +84,7 @@ def package_uses_explicit_api(package_name: str | None) -> bool:
     root = sys.modules.get(root_name)
     if root is None:
         return False
-    return bool(getattr(root, "__ariax_formers_explicit_api__", False))
+    return bool(_safe_module_attr(root, "__ariax_formers_explicit_api__", False))
 
 
 def get_env_str(

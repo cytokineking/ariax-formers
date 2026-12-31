@@ -21,6 +21,7 @@ from __future__ import annotations
 import atexit
 import os
 import sys
+import types
 from typing import Any
 
 _THIS_FILE = os.path.realpath(__file__)
@@ -155,23 +156,45 @@ def _is_env_truthy(var: str) -> bool:
     return os.environ.get(var, "").strip().lower() in _TRUTHY
 
 
+def _safe_module_attr(mod: Any, name: str, default: Any = None) -> Any:
+    """Read *name* from *mod*'s own ``__dict__`` without triggering PEP 562 ``__getattr__``."""
+    if mod is None:
+        return default
+    try:
+        ns = object.__getattribute__(mod, "__dict__")
+    except Exception:
+        ns = None
+    if isinstance(ns, dict) and name in ns:
+        return ns[name]
+    if isinstance(mod, types.ModuleType):
+        return default
+    for cls in type(mod).__mro__:
+        try:
+            cls_ns = object.__getattribute__(cls, "__dict__")
+        except Exception:
+            continue
+        if name in cls_ns:
+            return cls_ns[name]
+    return default
+
+
 def _package_uses_explicit_api(fullname: str) -> bool:
     """Return True if *fullname* or a loaded host package declares explicit Tier-1 ownership."""
     root_name = fullname.split(".", 1)[0]
     root = sys.modules.get(root_name)
-    if root is not None and bool(getattr(root, "__ariax_formers_explicit_api__", False)):
+    if root is not None and bool(_safe_module_attr(root, "__ariax_formers_explicit_api__", False)):
         return True
     mod = sys.modules.get(fullname)
-    if mod is not None and bool(getattr(mod, "__ariax_formers_explicit_api__", False)):
+    if mod is not None and bool(_safe_module_attr(mod, "__ariax_formers_explicit_api__", False)):
         return True
     for host_name in _EXPLICIT_API_HOST_PACKAGES.get(root_name, ()):
         host = sys.modules.get(host_name)
-        if host is not None and bool(getattr(host, "__ariax_formers_explicit_api__", False)):
+        if host is not None and bool(_safe_module_attr(host, "__ariax_formers_explicit_api__", False)):
             return True
     for loaded in tuple(sys.modules.values()):
         if loaded is None:
             continue
-        targets = getattr(loaded, "__ariax_formers_explicit_api_targets__", None)
+        targets = _safe_module_attr(loaded, "__ariax_formers_explicit_api_targets__", None)
         if not targets:
             continue
         if isinstance(targets, str):

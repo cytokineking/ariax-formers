@@ -345,20 +345,12 @@ template <int N> __device__ __forceinline__ void wg_wait() {
 template <int N>
 __device__ __forceinline__ void fence_regs(float (&vals)[N]) {
 #pragma unroll
-  for (int idx = 0; idx < N; ++idx) {
-    float tmp = vals[idx];
-    asm volatile("" : "+f"(tmp) :: "memory");
-    vals[idx] = tmp;
-  }
+  for (int idx = 0; idx < N; ++idx) asm volatile("" : "+f"(vals[idx]) :: "memory");
 }
 template <int N>
 __device__ __forceinline__ void fence_regs(uint32_t (&vals)[N]) {
 #pragma unroll
-  for (int idx = 0; idx < N; ++idx) {
-    uint32_t tmp = vals[idx];
-    asm volatile("" : "+r"(tmp) :: "memory");
-    vals[idx] = tmp;
-  }
+  for (int idx = 0; idx < N; ++idx) asm volatile("" : "+r"(vals[idx]) :: "memory");
 }
 __device__ __forceinline__ void red_add_f32(float* ptr, float a) {
   asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;\n" :: "l"(ptr), "f"(a) : "memory");
@@ -585,30 +577,20 @@ __device__ __forceinline__ float quad_max(float val) {
   const float pair = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, 1));
   return fmaxf(pair, __shfl_xor_sync(0xffffffffu, pair, 2));
 }
-// XOR-involution 4x4 register transpose across each 4-lane quad: out_q[p] = in_p[q].
 __device__ __forceinline__ uint4 quad_transpose_m(const uint32_t (&src)[4], int lane_id) {
-  const int quad_pos = lane_id & 3;
-  const uint32_t sync_mask = 0xfu << static_cast<uint32_t>(lane_id & ~3);
-  uint32_t dst[4] = {0u, 0u, 0u, 0u};
+  const int t4 = lane_id & 3;
+  uint32_t outw[4];
 #pragma unroll
-  for (int slot = 0; slot < 4; ++slot) {
-    if (quad_pos == slot) dst[slot] = src[slot];
+  for (int k = 0; k < 4; ++k) {
+    const int sidx = (t4 - k) & 3, didx = (t4 + k) & 3;
+    uint32_t send = src[0];
+#pragma unroll
+    for (int i = 1; i < 4; ++i) send = (sidx == i) ? src[i] : send;
+    const uint32_t recv = __shfl_sync(0xfu << (lane_id & ~3), send, (lane_id & ~3) | didx);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) if (didx == i) outw[i] = recv;
   }
-#pragma unroll
-  for (int xor_dist = 1; xor_dist < 4; ++xor_dist) {
-    const int peer = quad_pos ^ xor_dist;
-    uint32_t payload = src[0];
-#pragma unroll
-    for (int slot = 1; slot < 4; ++slot) {
-      if (peer == slot) payload = src[slot];
-    }
-    const uint32_t incoming = __shfl_xor_sync(sync_mask, payload, xor_dist);
-#pragma unroll
-    for (int slot = 0; slot < 4; ++slot) {
-      if (peer == slot) dst[slot] = incoming;
-    }
-  }
-  return make_uint4(dst[0], dst[1], dst[2], dst[3]);
+  return make_uint4(outw[0], outw[1], outw[2], outw[3]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,7 +1067,7 @@ __global__ void __launch_bounds__(rrf::THREADS, 1) ta_onchip_fwd_row_resident(
   const int T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
 
-  auto load_w128 = [&](const CUtensorMap* wm, uint32_t dst_base, uint32_t bar) {
+  auto load_w128 = [&](const CUtensorMap* wm, uint32_t dst_base, uint32_t bar) __attribute__((always_inline)) {
     for (int oh = 0; oh < 2; ++oh)
       for (int kh = 0; kh < 2; ++kh)
         load_2d(wm, dst_base + static_cast<uint32_t>((oh * 2 + kh) * 8192), bar, kh * 64, oh * 64);
@@ -1409,7 +1391,7 @@ __global__ void __launch_bounds__(rrf::THREADS, 1) ta_onchip_fwd_row_resident(
         float s[32];
         uint32_t p[16];
 
-        auto load_bias_g = [&](int kt) {
+        auto load_bias_g = [&](int kt) __attribute__((always_inline)) {
           wait(bar_bf(bst), bph);
           const uint32_t bt = sBs(bst, w);
 #pragma unroll
@@ -1429,7 +1411,7 @@ __global__ void __launch_bounds__(rrf::THREADS, 1) ta_onchip_fwd_row_resident(
           wg_commit();
         };
 
-        auto pv_full = [&](int kt) {
+        auto pv_full = [&](int kt) __attribute__((always_inline)) {
           const uint32_t va = vh_base + static_cast<uint32_t>(kt * 4096);
 #pragma unroll
           for (int kk = 0; kk < 4; ++kk) {
@@ -1439,7 +1421,7 @@ __global__ void __launch_bounds__(rrf::THREADS, 1) ta_onchip_fwd_row_resident(
           wg_commit();
         };
 
-        auto softmax_full = [&](bool wait_pv) {
+        auto softmax_full = [&](bool wait_pv) __attribute__((always_inline)) {
           float mx0 = -INFINITY, mx1 = -INFINITY;
 #pragma unroll
           for (int i = 0; i < 8; ++i) {
@@ -2238,7 +2220,7 @@ __global__ void __launch_bounds__(flat_fr::THREADS, 1) ta_flat_front_wgmma(
     apply_ln_fwd_pair(x_frag, norm_frag, ln_buf, lm.sub, eps, live0, live1);
 
     float proj_acc[2][64];
-    auto dispatch_proj = [&](float (&dst)[64], int proj_id) {
+    auto dispatch_proj = [&](float (&dst)[64], int proj_id) __attribute__((always_inline)) {
       wg_fence();
 #pragma unroll
       for (int kb = 0; kb < 8; ++kb) {
@@ -2405,7 +2387,7 @@ __global__ void __launch_bounds__(flat_fr::THREADS, 1) ta_flat_recompute_qkvg_wg
     apply_ln_fwd_pair(x_frag, norm_frag, ln_buf, lm.sub, eps, live0, live1);
 
     float proj_acc[2][64];
-    auto dispatch_proj = [&](float (&dst)[64], int proj_id) {
+    auto dispatch_proj = [&](float (&dst)[64], int proj_id) __attribute__((always_inline)) {
       wg_fence();
 #pragma unroll
       for (int kb = 0; kb < 8; ++kb) {
@@ -2560,7 +2542,7 @@ __global__ void __launch_bounds__(f64::THREADS, 1) ta_flat_fwd_core_wgmma64(
   float o[16], m[2] = {-INFINITY, -INFINITY}, l_r[2] = {0.f, 0.f}, s[32];
   uint32_t p[16];
 
-  auto G_full = [&]() {
+  auto G_full = [&]() __attribute__((always_inline)) {
     wait(bar_b_full(b_cons.slot), static_cast<uint32_t>(b_cons.phase));
     load_bias_sw128_tile(b_lane_base + static_cast<uint32_t>(b_cons.slot * f64::BT * 2),
                          lm.m_col8, row_xor, false, s);
@@ -2576,7 +2558,7 @@ __global__ void __launch_bounds__(f64::THREADS, 1) ta_flat_fwd_core_wgmma64(
     wg_commit();
     kv_cons.step(f64::NKV);
   };
-  auto PV_full = [&]() {
+  auto PV_full = [&]() __attribute__((always_inline)) {
     const uint32_t vaddr = base_kv + static_cast<uint32_t>(((pv_slot * f64::R + lm.wg_slot) * f64::STG + f64::KVT) * 2);
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
@@ -2585,12 +2567,12 @@ __global__ void __launch_bounds__(f64::THREADS, 1) ta_flat_fwd_core_wgmma64(
     }
     wg_commit();
   };
-  auto release = [&]() {
+  auto release = [&]() __attribute__((always_inline)) {
     __syncwarp();
     if (lm.lane == 0) arrive(bar_kv_free(pv_slot));
     if (++pv_slot == f64::NKV) pv_slot = 0;
   };
-  auto X_step = [&](bool wait_pv) {
+  auto X_step = [&](bool wait_pv) __attribute__((always_inline)) {
     float m0 = -INFINITY, m1 = -INFINITY;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -2914,7 +2896,7 @@ __global__ void __launch_bounds__(kvres::THREADS, 1) ta_flat_fwd_core_kvres(
 #pragma unroll
       for (int i = 0; i < 16; ++i) o[i] = 0.f;
 
-      auto G_full = [&](int j) {
+      auto G_full = [&](int j) __attribute__((always_inline)) {
         wait(bfu(bs), bph);
         const uint32_t btile = sB + bs * BT * 2 + lrow * 128;
         load_bias_sw128_tile(sB + static_cast<uint32_t>(bs * BT * 2 + lrow * 128),
@@ -2929,7 +2911,7 @@ __global__ void __launch_bounds__(kvres::THREADS, 1) ta_flat_fwd_core_kvres(
         mma_rs_n64<0>(s, qa[1], desc_k64(ka + 32), 1u);
         wg_commit();
       };
-      auto PV_full = [&](int j) {
+      auto PV_full = [&](int j) __attribute__((always_inline)) {
         const uint32_t va = sVw + static_cast<uint32_t>(j * 4096);
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
@@ -2938,7 +2920,7 @@ __global__ void __launch_bounds__(kvres::THREADS, 1) ta_flat_fwd_core_kvres(
         }
         wg_commit();
       };
-      auto X_step = [&](bool wait_pv) {
+      auto X_step = [&](bool wait_pv) __attribute__((always_inline)) {
         float m0 = -INFINITY, m1 = -INFINITY;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -4472,7 +4454,7 @@ __global__ void __launch_bounds__(afb::THREADS, 1) ta_onchip_bwd_core_atomicfree
     //    p=1: w=0 -> [128, 128+KN1_A), w=1 -> [128+KN1_A, L) (KN1_B <= 64, narrowed n32/n40/n64!)
     const bf* b_h = BIAS_RAW + static_cast<long>(h) * L * L;
     float* db_h = DBIAS_F32 + static_cast<long>(h) * L * L;
-    auto run_key_pass = [&](int p_idx, int k0, int kn_valid, auto kn_tag) {
+    auto run_key_pass = [&](int p_idx, int k0, int kn_valid, auto kn_tag) __attribute__((always_inline)) {
       constexpr int KN_TILE = decltype(kn_tag)::value;
       if (kn_valid <= 0) return;
       float dk[16], dv[16];
@@ -4920,7 +4902,7 @@ __global__ void __launch_bounds__(afb2::THREADS, 1) ta_onchip_bwd_core_af_v2(
 
     const bf* b_h = BIAS_RAW + static_cast<long>(h) * L * L;
     float* db_h = DBIAS_F32 + static_cast<long>(h) * L * L;
-    auto run_key_pass = [&](int p_idx, int k0, int kn_valid, auto kn_tag) {
+    auto run_key_pass = [&](int p_idx, int k0, int kn_valid, auto kn_tag) __attribute__((always_inline)) {
       constexpr int KN_TILE = decltype(kn_tag)::value;
       float dk[16], dv[16];
 #pragma unroll
@@ -6669,7 +6651,7 @@ __global__ void __launch_bounds__(rrb::THREADS, 1) ta_onchip_bwd_row_fused(
     // Helper: accumulate dH[208, 32] @ W_h[32, 128] -> sGZ[208, 128] (BF16 in SMEM).
     // Uses W_h ([32, 128] = 8 KiB) loaded in sW! All 384 threads cooperate via 1 warp per 16-row?
     // Even faster: WGMMA across wg=1,2! (sH in sK/sV/sDO/sDQ [208, 32], W_h [32, 128] in sW -> sGZ += dH @ W_h!)
-    auto load_wh_k128 = [&](const bf* wptr, int row_off) {
+    auto load_wh_k128 = [&](const bf* wptr, int row_off) __attribute__((always_inline)) {
       // Loads [32, 128] BF16 (row_off..row_off+31) into sWh(0)=[32,64] and sWh(1)=[32,64] (128B swizzle, 8 KiB total).
       for (int idx = tid; idx < 32 * 16; idx += THREADS) {
         const int r = idx >> 4, c16 = idx & 15;
@@ -6680,7 +6662,7 @@ __global__ void __launch_bounds__(rrb::THREADS, 1) ta_onchip_bwd_row_fused(
     };
 
     // Helper: compute H = sY @ W_h^T ([L, 128] @ [128, 32] -> [L, 32] BF16) using warp m16n8k16 (12 warps -> exact, zero OOB!).
-    auto proj_sY_to_h = [&](const bf* wptr, int h_row_off, uint32_t sDst) {
+    auto proj_sY_to_h = [&](const bf* wptr, int h_row_off, uint32_t sDst) __attribute__((always_inline)) {
       load_wh_k128(wptr, h_row_off);
       __syncthreads();
       // 12 warps split rows j in 16-row chunks (13 chunks at L=208!).
@@ -6736,7 +6718,7 @@ __global__ void __launch_bounds__(rrb::THREADS, 1) ta_onchip_bwd_row_fused(
     };
 
     // Helper: accumulate sGZ += sSrc[L, 32] @ W_h[32, 128] (W_h already loaded in sWh(0..1)!).
-    auto accum_h_to_sGZ = [&](uint32_t sSrc) {
+    auto accum_h_to_sGZ = [&](uint32_t sSrc) __attribute__((always_inline)) {
       // 12 warps split rows j in 16-row chunks! Each warp accumulates 16x128 (4 groups of 32 cols)!
       for (int j0 = gwid * 16; j0 < L; j0 += 12 * 16) {
         uint32_t ha[2][4];
@@ -6923,7 +6905,7 @@ __global__ void __launch_bounds__(rrb::THREADS, 1) ta_onchip_bwd_row_fused(
       //     Wait: to avoid clobbering sW during core, load Wk/Wv at end of each pass!
       const bf* b_h = BIAS_RAW + static_cast<long>(h) * L * L;
       float* db_h = DBIAS_F32 + static_cast<long>(h) * L * L;
-      auto run_core_pass = [&](int k0, int kn_valid, auto kn_tag, bool do_accum_dq) {
+      auto run_core_pass = [&](int k0, int kn_valid, auto kn_tag, bool do_accum_dq) __attribute__((always_inline)) {
         constexpr int KN_TILE = decltype(kn_tag)::value;
         if (wg == 0 || kn_valid <= 0) return;
         float dk[16], dv[16];
@@ -7245,7 +7227,7 @@ __global__ void __launch_bounds__(rrb::THREADS, 1) ta_onchip_bwd_row_fused(
       };
 
       // Accumulate a staged [r_len, 32] dK/dV slice from sSrc directly into sGZ (sW is free here).
-      auto accum_slice_to_sGZ = [&](uint32_t sSrc, int r_start, int r_len) {
+      auto accum_slice_to_sGZ = [&](uint32_t sSrc, int r_start, int r_len) __attribute__((always_inline)) {
         if (r_len <= 0) return;
         for (int rl0 = gwid * 16; rl0 < r_len; rl0 += 12 * 16) {
           uint32_t ha[2][4];

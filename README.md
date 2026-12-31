@@ -92,7 +92,7 @@ Unsupported hardware or shapes fail open cleanly to unmodified PyTorch or JAX. S
 | [Protein-Hunter Case Study](docs/CASE_STUDY_PROTEIN-HUNTER.md) | How 84 lines of Python match a 6.7 MB C++/CUDA rewrite in 25% less VRAM |
 | [Hardware Matrix](docs/HARDWARE_MATRIX.md) | Chip-by-model support matrix, OS/driver requirements, and packaging details |
 | [Architecture](docs/ARCHITECTURE.md) | Shared native CUDA core, C-ABI contracts, Cloud TPU & Apple Metal backends, and contract testing |
-| [CHANGELOG.md](CHANGELOG.md) | Release notes for `v1.1.0` and `v1.0.0` |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes for `v1.1.1`, `v1.1.0`, and `v1.0.0` |
 
 ## Contributing & License
 

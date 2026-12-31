@@ -284,12 +284,10 @@ TC2_WF_DEVI int ta_f1_channel(int s) {
 TC2_WF_DEVI uint32_t ta_b1_woff(uint32_t row, uint32_t chunk) {
   return row * 128u + ((chunk ^ (row & 7u)) << 4);
 }
-TC2_WF_DEVI uint32_t apply_keep_u8_bf16x2(uint32_t packed_pair, uint32_t mask_lo, uint32_t mask_hi, float inv_keep_rate) {
-  float out_lo = 0.0f;
-  float out_hi = 0.0f;
-  if (mask_lo != 0u) out_lo = bf16lo(packed_pair) * inv_keep_rate;
-  if (mask_hi != 0u) out_hi = bf16hi(packed_pair) * inv_keep_rate;
-  return pack_bf16(out_lo, out_hi);
+TC2_WF_DEVI uint32_t apply_keep_u8_bf16x2(uint32_t w, uint32_t k0, uint32_t k1, float inv_kr) {
+  const float lo = k0 ? (bf16lo(w) * inv_kr) : 0.f;
+  const float hi = k1 ? (bf16hi(w) * inv_kr) : 0.f;
+  return pack_bf16(lo, hi);
 }
 TC2_WF_DEVI uint4 apply_keep_u8_u4(uint4 v, uint2 kv, float inv_kr) {
   return make_uint4(

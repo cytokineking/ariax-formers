@@ -267,20 +267,12 @@ template <int N> __device__ __forceinline__ void wg_wait() {
 template <int N>
 __device__ __forceinline__ void fence_regs(float (&vals)[N]) {
 #pragma unroll
-  for (int idx = 0; idx < N; ++idx) {
-    float tmp = vals[idx];
-    asm volatile("" : "+f"(tmp) :: "memory");
-    vals[idx] = tmp;
-  }
+  for (int idx = 0; idx < N; ++idx) asm volatile("" : "+f"(vals[idx]) :: "memory");
 }
 template <int N>
 __device__ __forceinline__ void fence_regs(uint32_t (&vals)[N]) {
 #pragma unroll
-  for (int idx = 0; idx < N; ++idx) {
-    uint32_t tmp = vals[idx];
-    asm volatile("" : "+r"(tmp) :: "memory");
-    vals[idx] = tmp;
-  }
+  for (int idx = 0; idx < N; ++idx) asm volatile("" : "+r"(vals[idx]) :: "memory");
 }
 
 __device__ __forceinline__ uint64_t gdesc(
@@ -429,29 +421,20 @@ __device__ __forceinline__ float quad_max(float val) {
 // XOR-involution 4x4 register transpose across each 4-lane quad: out_q[p] = in_p[q].
 template <bool QUAD_ONLY_MASK>
 __device__ __forceinline__ uint4 transpose_quad_4x4(const uint32_t (&src)[4], int lane_id) {
-  const uint32_t lane_quad_base = static_cast<uint32_t>(lane_id & ~3);
-  const int quad_pos = lane_id & 3;
-  const uint32_t sync_mask = QUAD_ONLY_MASK ? (0xfu << lane_quad_base) : 0xffffffffu;
-  uint32_t dst[4] = {0u, 0u, 0u, 0u};
+  const int t4 = lane_id & 3;
+  const uint32_t sync_mask = QUAD_ONLY_MASK ? (0xfu << static_cast<uint32_t>(lane_id & ~3)) : 0xffffffffu;
+  uint32_t outw[4];
 #pragma unroll
-  for (int slot = 0; slot < 4; ++slot) {
-    if (quad_pos == slot) dst[slot] = src[slot];
+  for (int k = 0; k < 4; ++k) {
+    const int sidx = (t4 - k) & 3, didx = (t4 + k) & 3;
+    uint32_t send = src[0];
+#pragma unroll
+    for (int i = 1; i < 4; ++i) send = (sidx == i) ? src[i] : send;
+    const uint32_t recv = __shfl_sync(sync_mask, send, (lane_id & ~3) | didx);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) if (didx == i) outw[i] = recv;
   }
-#pragma unroll
-  for (int xor_dist = 1; xor_dist < 4; ++xor_dist) {
-    const int peer = quad_pos ^ xor_dist;
-    uint32_t payload = src[0];
-#pragma unroll
-    for (int slot = 1; slot < 4; ++slot) {
-      if (peer == slot) payload = src[slot];
-    }
-    const uint32_t incoming = __shfl_xor_sync(sync_mask, payload, xor_dist);
-#pragma unroll
-    for (int slot = 0; slot < 4; ++slot) {
-      if (peer == slot) dst[slot] = incoming;
-    }
-  }
-  return make_uint4(dst[0], dst[1], dst[2], dst[3]);
+  return make_uint4(outw[0], outw[1], outw[2], outw[3]);
 }
 __device__ __forceinline__ uint4 quad_transpose(const uint32_t (&in)[4], int lane) {
   return transpose_quad_4x4<false>(in, lane);
@@ -880,7 +863,7 @@ __global__ void __launch_bounds__(fr::THREADS, 1) ta_short_front_wgmma(
     apply_ln_fwd_pair(x_frag, norm_frag, ln_params, lm.sub, eps, live_lo, live_hi);
 
     float proj_acc[2][64];
-    auto dispatch_proj = [&](float (&dst)[64], int proj_id) {
+    auto dispatch_proj = [&](float (&dst)[64], int proj_id) __attribute__((always_inline)) {
       wg_fence();
 #pragma unroll
       for (int kb = 0; kb < 8; ++kb) {
@@ -1228,12 +1211,12 @@ __global__ void __launch_bounds__(f64::THREADS, 1) ta_short_fwd_wgmma64(
   float scores[32];
   uint32_t prob_frag[16];
 
-  auto release_kv = [&]() {
+  auto release_kv = [&]() __attribute__((always_inline)) {
     __syncwarp();
     if (lm.lane == 0) arrive(bar_kv_free(pv_slot));
     if (++pv_slot == f64::NKV) pv_slot = 0;
   };
-  auto issue_qk_full = [&]() {
+  auto issue_qk_full = [&]() __attribute__((always_inline)) {
     wait(bar_b_full(b_cons.slot), static_cast<uint32_t>(b_cons.phase));
     const uint32_t tile_b = b_lane_base + static_cast<uint32_t>(b_cons.slot * f64::BT * 2);
     load_bias_sw128(tile_b, lm.m_col8, row_xor, false, scores);
@@ -1251,7 +1234,7 @@ __global__ void __launch_bounds__(f64::THREADS, 1) ta_short_fwd_wgmma64(
     wg_commit();
     kv_cons.step(f64::NKV);
   };
-  auto issue_pv_full = [&]() {
+  auto issue_pv_full = [&]() __attribute__((always_inline)) {
     const uint32_t v_addr = base_kv + static_cast<uint32_t>(((pv_slot * f64::R + lm.wg_slot) * f64::STG + f64::KVT) * 2);
 #pragma unroll
     for (int step = 0; step < f64::BN / 16; ++step) {
@@ -1262,7 +1245,7 @@ __global__ void __launch_bounds__(f64::THREADS, 1) ta_short_fwd_wgmma64(
     }
     wg_commit();
   };
-  auto pack_probs_full = [&]() {
+  auto pack_probs_full = [&]() __attribute__((always_inline)) {
 #pragma unroll
     for (int grp = 0; grp < 8; ++grp) {
       prob_frag[grp * 2 + 0] = pack2(scores[grp * 4 + 0], scores[grp * 4 + 1]);
@@ -1896,7 +1879,7 @@ __global__ void __launch_bounds__(gb::THREADS, 1) ta_short_gate_bwd_wgmma(
     const uint32_t stage_g = stage_y + static_cast<uint32_t>(gb::XT * 2);
     const uint32_t stage_o = stage_g + static_cast<uint32_t>(gb::XT * 2);
 
-    auto emit_chunk = [&](const CUtensorMap* dst_map, uint32_t smem_base, int use_tr, bool use_reduce) {
+    auto emit_chunk = [&](const CUtensorMap* dst_map, uint32_t smem_base, int use_tr, bool use_reduce) __attribute__((always_inline)) {
       if (!cg.valid) return;
       for (int kh = 0; kh < 2; ++kh) {
         const uint32_t src = smem_base + static_cast<uint32_t>(kh * gb::BM * 128 + lm.wg_slot * 64 * 128);
@@ -2289,7 +2272,7 @@ __global__ void __launch_bounds__(kv64::THREADS, 1) ta_short_bwd_kv64_exact(
   RingCursor cons{0, 0};
   int mma_slot = 0;
 
-  auto issue_scores = [&]() {
+  auto issue_scores = [&]() __attribute__((always_inline)) {
     wait(bar_s_full(cons.slot), static_cast<uint32_t>(cons.phase));
     load_bias_sw128(slot_bias(cons.slot), t_col8, t_qrow, true, s_tile);
     wg_fence();
@@ -2300,7 +2283,7 @@ __global__ void __launch_bounds__(kv64::THREADS, 1) ta_short_bwd_kv64_exact(
     mma_rs_n64<0>(dp_tile, v_frag[1], desc_k64(q_addr + static_cast<uint32_t>(kv64::QT * 2 + 32)), 1u);
     wg_commit();
   };
-  auto issue_dkv = [&]() {
+  auto issue_dkv = [&]() __attribute__((always_inline)) {
     const uint32_t q_addr = slot_q(mma_slot, lm.wg_slot);
 #pragma unroll
     for (int step = 0; step < kv64::BQ / 16; ++step) {
@@ -2316,7 +2299,7 @@ __global__ void __launch_bounds__(kv64::THREADS, 1) ta_short_bwd_kv64_exact(
     }
     wg_commit();
   };
-  auto eval_softmax_ds = [&](int q_valid) {
+  auto eval_softmax_ds = [&](int q_valid) __attribute__((always_inline)) {
     const uint32_t stat_addr = slot_stats(cons.slot, lm.wg_slot);
 #pragma unroll
     for (int grp = 0; grp < 8; ++grp) {
@@ -2336,14 +2319,14 @@ __global__ void __launch_bounds__(kv64::THREADS, 1) ta_short_bwd_kv64_exact(
       }
     }
   };
-  auto quantize_p_ds = [&]() {
+  auto quantize_p_ds = [&]() __attribute__((always_inline)) {
 #pragma unroll
     for (int idx = 0; idx < 16; ++idx) {
       p_pack[idx] = pack2(s_tile[idx * 2], s_tile[idx * 2 + 1]);
       ds_pack[idx] = pack2(dp_tile[idx * 2], dp_tile[idx * 2 + 1]);
     }
   };
-  auto release_stage = [&]() {
+  auto release_stage = [&]() __attribute__((always_inline)) {
     fence_proxy_async();
     __syncwarp();
     if (lm.lane == 0) arrive(bar_s_free(mma_slot));
@@ -2685,11 +2668,11 @@ __global__ void __launch_bounds__(q8::THREADS, 1) ta_short_bwd_q8(
   int db_seq = 0;
   int cur_b = 0, cur_h = 0, cur_qt = 0, cur_g = 0;
 
-  auto fetch_q_frag = [&](uint32_t tile_base, int ks, uint32_t (&dst)[4]) {
+  auto fetch_q_frag = [&](uint32_t tile_base, int ks, uint32_t (&dst)[4]) __attribute__((always_inline)) {
     const uint32_t swz = static_cast<uint32_t>((ks * 2 + lm.m_col8) ^ ((lm.m_row >> 1) & 3)) << 4;
     ldsm_x4(tile_base + q_row_off + swz, dst);
   };
-  auto issue_scores = [&](int local_r) {
+  auto issue_scores = [&](int local_r) __attribute__((always_inline)) {
     if (local_r == 0) wait(bar_s_full(cons.slot), static_cast<uint32_t>(cons.phase));
     const int rr = lm.wg_slot * q8::RW + local_r;
     load_bias_sw128(slot_bias(cons.slot) + static_cast<uint32_t>(lm.m_row * 128),
@@ -2709,7 +2692,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) ta_short_bwd_q8(
     mma_rs_n64<0>(dp_tile, do_frag[1], desc_k64(v_base + 32u), 1u);
     wg_commit();
   };
-  auto issue_dq = [&](int local_r) {
+  auto issue_dq = [&](int local_r) __attribute__((always_inline)) {
     const int rr = lm.wg_slot * q8::RW + local_r;
     const uint32_t k_base = slot_k(mma_slot, rr);
 #pragma unroll
@@ -2722,7 +2705,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) ta_short_bwd_q8(
     }
     wg_commit();
   };
-  auto eval_ds = [&](int local_r, int k_valid) {
+  auto eval_ds = [&](int local_r, int k_valid) __attribute__((always_inline)) {
     const int q_local = cur_qt * q8::BQ + lm.warp_in_wg * 16 + lm.group;
     const bool ok0 = (q_local < S);
     const bool ok1 = (q_local + 8 < S);
@@ -2745,13 +2728,13 @@ __global__ void __launch_bounds__(q8::THREADS, 1) ta_short_bwd_q8(
       db_tile[idx] = fmaf(ds_val, active_w, db_tile[idx]);
     }
   };
-  auto quantize_ds = [&]() {
+  auto quantize_ds = [&]() __attribute__((always_inline)) {
 #pragma unroll
     for (int idx = 0; idx < 16; ++idx) {
       ds_pack[idx] = pack2(dp_tile[idx * 2], dp_tile[idx * 2 + 1]);
     }
   };
-  auto flush_dbias = [&]() {
+  auto flush_dbias = [&]() __attribute__((always_inline)) {
     if (lm.wg_slot == 1) wait(bar_db_free, static_cast<uint32_t>((db_seq & 1) ^ 1));
     else wait(bar_db_mid, static_cast<uint32_t>(db_seq & 1));
 #pragma unroll
@@ -2781,7 +2764,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) ta_short_bwd_q8(
 #pragma unroll
     for (int idx = 0; idx < 32; ++idx) db_tile[idx] = 0.f;
   };
-  auto release_stage = [&]() {
+  auto release_stage = [&]() __attribute__((always_inline)) {
     fence_proxy_async();
     __syncwarp();
     if (lm.lane == 0) arrive(bar_s_free(mma_slot));
@@ -3234,7 +3217,7 @@ __global__ void __launch_bounds__(128) ta_short_head_bwd_tail(
   }
   // Pass 2: accumulate m1, m2 for LN backward one 32-col chunk at a time (0 B stack spills!).
   float m1[2] = {0.f, 0.f}, m2[2] = {0.f, 0.f};
-  auto compute_gy_chunk = [&](int ng, float (&gy)[4][4]) {
+  auto compute_gy_chunk = [&](int ng, float (&gy)[4][4]) __attribute__((always_inline)) {
 #pragma unroll
     for (int q = 0; q < 4; ++q) gy[q][0] = gy[q][1] = gy[q][2] = gy[q][3] = 0.f;
     for (int m = 0; m < 4; ++m) {

@@ -320,16 +320,17 @@ TC2_TA_DEVI void online_softmax_apply_16x32(
 
 TC2_TA_DEVI void gemm_mma_f3_16x128x128(
     float (&acc)[16][4], const uint32_t (&a_frags)[8][4], const uint32_t (&w_base)[4]) {
-  uint4 prefetched = lds128_ro(w_base[0]);
+  uint4 b_reg[2];
+  b_reg[0] = lds128_ro(w_base[0]);
 #pragma unroll
   for (int k_blk = 0; k_blk < 4; ++k_blk) {
 #pragma unroll
     for (int tile_n = 0; tile_n < 16; ++tile_n) {
-      const uint4 cur_b = prefetched;
       const int flat = k_blk * 16 + tile_n;
+      const uint4& cur_b = b_reg[flat & 1];
       if (flat < 63) {
         const int next_idx = flat + 1;
-        prefetched = lds128_ro(w_base[next_idx >> 4] + (next_idx & 15) * 8 * 256);
+        b_reg[next_idx & 1] = lds128_ro(w_base[next_idx >> 4] + (next_idx & 15) * 8 * 256);
       }
       mma16816(acc[tile_n], a_frags[2 * k_blk], cur_b.x, cur_b.y);
       mma16816(acc[tile_n], a_frags[2 * k_blk + 1], cur_b.z, cur_b.w);
@@ -795,17 +796,17 @@ tc2_ta_opt_fwd_kernel(const FwdCoreParams p) {
   }
 
   const int qrow = warp * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);
-  auto process_k_tile = [&](int k_tile, bool is_tail, uint32_t key_mask) {
+  // 1) Predicate-free main K-tile loop (all 32 keys guaranteed live!)
+  for (int j = 0; j < NJ_FULL; ++j) {
 #pragma unroll
-    for (int row_i = 0; row_i < R; ++row_i) {
-      const int seq_step = k_tile * R + row_i;
-      const int ring_slot = seq_step % NKV;
+    for (int r = 0; r < R; ++r) {
+      const int s = j * R + r, st = s % NKV;
       cp_async_wait<NKV - 2>();
       __syncthreads();
-      issue_s(seq_step + NKV - 1);
-      const uint32_t bb = sbase + G::OFF_B + (k_tile % G::NB) * G::B_BYTES;
+      issue_s(s + NKV - 1);
+      const uint32_t bb = sbase + G::OFF_B + (j % G::NB) * G::B_BYTES;
       if constexpr (!G::B2_SMEM) {
-        if (row_i == 0) {
+        if (r == 0) {
 #pragma unroll
           for (int nt = 0; nt < 4; ++nt) {
             const uint32_t u0 = lds32_ro(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
@@ -817,37 +818,57 @@ tc2_ta_opt_fwd_kernel(const FwdCoreParams p) {
           }
         }
       }
-      const uint32_t kbase = sbase + G::OFF_KV + ring_slot * G::KV_BYTES;
+      const uint32_t kbase = sbase + G::OFF_KV + st * G::KV_BYTES;
       if constexpr (G::Q_REG) {
-        if (is_tail) {
-          fwd_step_opt<G, true>(p.scl, qa_reg[row_i], kbase, bb, b2_reg, key_mask, lane, warp, acc[row_i], m[row_i], l[row_i]);
-        } else {
-          fwd_step_opt<G, false>(p.scl, qa_reg[row_i], kbase, bb, b2_reg, 0xffffffffu, lane, warp, acc[row_i], m[row_i], l[row_i]);
-        }
+        fwd_step_opt<G, false>(p.scl, qa_reg[r], kbase, bb, b2_reg, 0xffffffffu, lane, warp, acc[r], m[r], l[r]);
       } else {
-        const uint32_t qaddr = sbase + G::OFF_Q + row_i * G::Q_BYTES;
+        const uint32_t qaddr = sbase + G::OFF_Q + r * G::Q_BYTES;
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
           ldsm_x4(qa_reg[0][ks], qaddr + swz32(qrow, 2 * ks + (lane >> 4)));
         }
-        if (is_tail) {
-          fwd_step_opt<G, true>(p.scl, qa_reg[0], kbase, bb, b2_reg, key_mask, lane, warp, acc[row_i], m[row_i], l[row_i]);
-        } else {
-          fwd_step_opt<G, false>(p.scl, qa_reg[0], kbase, bb, b2_reg, 0xffffffffu, lane, warp, acc[row_i], m[row_i], l[row_i]);
-        }
+        fwd_step_opt<G, false>(p.scl, qa_reg[0], kbase, bb, b2_reg, 0xffffffffu, lane, warp, acc[r], m[r], l[r]);
       }
     }
-  };
-  // 1) Predicate-free main K-tile loop (all 32 keys guaranteed live!)
-  for (int j = 0; j < NJ_FULL; ++j) {
-    process_k_tile(j, false, 0xffffffffu);
   }
 
   // 2) Peeled final K-tail iteration (only emitted when K_TAIL == true!)
   if constexpr (G::K_TAIL) {
     if (NJ_FULL < NJ) {
-      const uint32_t kbm = (1u << (L - NJ_FULL * BN)) - 1u;
-      process_k_tile(NJ_FULL, true, kbm);
+      const int j = NJ_FULL;
+      const uint32_t kbm = (1u << (L - j * BN)) - 1u;
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const int s = j * R + r, st = s % NKV;
+        cp_async_wait<NKV - 2>();
+        __syncthreads();
+        issue_s(s + NKV - 1);
+        const uint32_t bb = sbase + G::OFF_B + (j % G::NB) * G::B_BYTES;
+        if constexpr (!G::B2_SMEM) {
+          if (r == 0) {
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+              const uint32_t u0 = lds32_ro(bb + swz32(warp * 16 + (lane >> 2), nt) + (lane & 3) * 4);
+              const uint32_t u1 = lds32_ro(bb + swz32(warp * 16 + (lane >> 2) + 8, nt) + (lane & 3) * 4);
+              b2_reg[nt][0] = bf16lo(u0) * kLog2E;
+              b2_reg[nt][1] = bf16hi(u0) * kLog2E;
+              b2_reg[nt][2] = bf16lo(u1) * kLog2E;
+              b2_reg[nt][3] = bf16hi(u1) * kLog2E;
+            }
+          }
+        }
+        const uint32_t kbase = sbase + G::OFF_KV + st * G::KV_BYTES;
+        if constexpr (G::Q_REG) {
+          fwd_step_opt<G, true>(p.scl, qa_reg[r], kbase, bb, b2_reg, kbm, lane, warp, acc[r], m[r], l[r]);
+        } else {
+          const uint32_t qaddr = sbase + G::OFF_Q + r * G::Q_BYTES;
+#pragma unroll
+          for (int ks = 0; ks < 2; ++ks) {
+            ldsm_x4(qa_reg[0][ks], qaddr + swz32(qrow, 2 * ks + (lane >> 4)));
+          }
+          fwd_step_opt<G, true>(p.scl, qa_reg[0], kbase, bb, b2_reg, kbm, lane, warp, acc[r], m[r], l[r]);
+        }
+      }
     }
   }
 

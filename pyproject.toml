@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ariax-formers"
-version = "1.1.0"
+version = "1.1.1"
 description = "Standalone, multi-architecture native engine for biomolecular folding, protein design, and protein language models across CUDA, Cloud TPU, and Apple Metal."
 dynamic = ["readme"]
 requires-python = ">=3.10"

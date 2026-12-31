@@ -10,6 +10,7 @@ import dataclasses
 import hashlib
 import itertools
 import os
+import sys
 import threading
 import weakref
 from typing import Any, Callable, Mapping, Sequence
@@ -125,6 +126,47 @@ _EXPECTED_CORE_API_VERSION = 3
 _XLA_ALIGN_PAD_BYTES = 256  # TC2_CACHE_ALIGN slack for 128B-aligned XLA 0.5.3 internal temps.
 
 
+def _parse_major_minor(version: str | None) -> tuple[int, int] | None:
+    if not isinstance(version, str):
+        return None
+    parts = version.strip().split(".")
+    if len(parts) < 2:
+        return None
+    out: list[int] = []
+    for part in parts[:2]:
+        digits = "".join(itertools.takewhile(str.isdigit, part))
+        if not digits:
+            return None
+        out.append(int(digits))
+    return out[0], out[1]
+
+
+def _jaxlib_needs_align_pad() -> bool:
+    """Return True only when running on jaxlib < 0.6 (128B XLA internal-temp workaround).
+
+    On jaxlib >= 0.6, XLA honors 256B top-level buffer alignment natively, so adding
+    +256B slack to traced weight slabs causes slice_evo_slab_blocks() to reject them.
+    Override explicitly via AFM_SLAB_ALIGN_PAD=0|1.
+    """
+    override = os.environ.get("AFM_SLAB_ALIGN_PAD", "").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
+    for mod_name in ("jaxlib", "jax"):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        try:
+            ver = object.__getattribute__(mod, "__dict__").get("__version__")
+        except Exception:
+            ver = None
+        mm = _parse_major_minor(ver)
+        if mm is not None:
+            return mm < (0, 6)
+    return False
+
+
 def _is_in_jax_trace() -> bool:
     trace_ctx = getattr(getattr(jax, "core", None), "trace_ctx", None)
     trace = getattr(trace_ctx, "trace", None)
@@ -134,12 +176,16 @@ def _is_in_jax_trace() -> bool:
 
 
 def _slab_pad_bytes(args: Sequence[Any]) -> int:
-    """Pad weight slabs by 256B only when tracing inside JIT/vmap (XLA 0.5.3 128B temp arena).
+    """Pad weight slabs by 256B only when tracing inside JIT/vmap on jaxlib < 0.6.
 
-    Eager/host-packed slabs allocate exact-size 256B-aligned top-level GPU buffers so
-    zero-copy slicing and MXFP8 prep stay exact and relocation-safe.
+    Eager/host-packed slabs and jaxlib >= 0.6 traced slabs allocate exact-size
+    256B-aligned top-level GPU buffers so zero-copy slicing and MXFP8 prep stay exact.
     """
-    return _XLA_ALIGN_PAD_BYTES if (any(_is_jax_tracer(a) for a in args) or _is_in_jax_trace()) else 0
+    return (
+        _XLA_ALIGN_PAD_BYTES
+        if (_jaxlib_needs_align_pad() and (any(_is_jax_tracer(a) for a in args) or _is_in_jax_trace()))
+        else 0
+    )
 
 _TM_KEYS_BF16 = ("wp", "bp", "wg", "bg", "wo", "bo", "wgo", "bgo")
 _TM_KEYS_F32 = ("gi", "bi", "go", "bo_ln")
@@ -817,6 +863,7 @@ def _resolve_vram_budget(
         stats = dev.memory_stats() or {}
         limit = int(stats.get("bytes_limit") or 0)
         in_use = int(stats.get("bytes_in_use") or 0)
+        pool_bytes = int(stats.get("pool_bytes") or 0)
         # The tracing thread's current context may select a different T2Z layout than the FFI device.
         mem_info = _cuda_mem_get_info(dev_ord) if dev_ord is not None else _cuda_mem_get_info()
         reclaim = 0
@@ -843,9 +890,16 @@ def _resolve_vram_budget(
                 )
                 if prealloc_off and mem_info is not None:
                     # Under XLA_PYTHON_CLIENT_PREALLOCATE=false with default BFC, bytes_limit is
-                    # not reserved upfront; clamp against actual CUDA free memory (+ reclaimable
-                    # same-process ext tape) so an external GPU tenant cannot cause tape OOM.
-                    free = max(1, min(free, int(mem_info[0]) + reclaim))
+                    # not reserved upfront; clamp against actual CUDA free memory (+ any already-
+                    # allocated BFC free pool + reclaimable same-process ext tape) so an external
+                    # GPU tenant cannot cause tape OOM without starving warm trajectories.
+                    bfc_free = max(0, min(pool_bytes, limit) - in_use) if pool_bytes > 0 else 0
+                    phys_avail = int(mem_info[0]) + bfc_free + reclaim
+                    # Reserve non-tape XLA activation/compile/CUDA headroom on physical free memory
+                    # when XLA_PYTHON_CLIENT_PREALLOCATE=false so BFC cannot greedily plan a ~91%
+                    # tape that beats headroom-safe External VMM and OOMs inside GPU_0_bfc.
+                    xla_non_tape_reserve = max(int(3.0 * (1 << 30)), int(tot * 0.10))
+                    free = max(1, min(free, max(1, phys_avail - xla_non_tape_reserve)))
             return tot, free
         if mem_info is not None:
             free_raw, total_raw = mem_info
@@ -1653,11 +1707,12 @@ def _ext_non_tape_overhead_bytes(
 ) -> int:
     """Estimate peak physical non-tape HBM3 bytes needed alongside Main+Extra tapes.
 
-    When reusing already-mapped VMM tape slots without growing (``is_growing=False``),
-    driver ``phys_free`` already excludes the initialized CUDA context and any already-
-    resident JAX weight storage, so neither is double-charged against ``phys_free``.
-    On cold compile #1 (including when ``ext1`` traced before ``ext0``) or when growing
-    a slot to a larger length, full context/safety headroom and weight slabs are reserved.
+    When any VMM tape slot is already mapped (``mapped_main_bytes > 0`` or
+    ``mapped_extra_bytes > 0``), driver ``phys_free`` already excludes the initialized
+    CUDA context and any already-resident JAX weight storage, so neither is double-
+    charged against ``phys_free`` even when growing a slot to a larger length (while
+    keeping a lean 1.5 GiB / 3% growth cushion). On cold compile #1 (no mapped slots)
+    full 2.5 GiB / 4% context/safety headroom and weight slabs are reserved.
     Explicit ``AFM_EXTERNAL_TAPE_RESERVE_GIB`` overrides are always preserved.
     """
     _ = num_blocks, n_msa
@@ -1674,13 +1729,15 @@ def _ext_non_tape_overhead_bytes(
             or int(extra_tape_bytes) > int(mapped_extra_bytes)
         )
     )
-    has_resident_slot = (not eff_growing) and (
-        int(mapped_main_bytes) > 0 or int(mapped_extra_bytes) > 0
-    )
+    has_resident_slot = int(mapped_main_bytes) > 0 or int(mapped_extra_bytes) > 0
     if has_resident_slot:
-        ctx_and_safety = max(1 << 30, int(phys_total * 0.03))
+        ctx_and_safety = (
+            max(int(1.5 * (1 << 30)), int(phys_total * 0.03))
+            if eff_growing
+            else max(1 << 30, int(phys_total * 0.03))
+        )
     else:
-        ctx_and_safety = max(int(3.5 * (1 << 30)), int(phys_total * 0.04))
+        ctx_and_safety = max(int(2.5 * (1 << 30)), int(phys_total * 0.04))
     heads_tmpl_sm = max(1 << 30, 36 * pair_bytes)
     weight_bytes = int(plan.raw_plan.weight_slab_bytes)
     rec0_bytes = int(plan.raw_plan.rec0_carry_bytes)
@@ -1855,6 +1912,23 @@ def _plan_external_main_for_budget(
 def _main_t1_blocks(plan: trunk_build.TapePlanResult) -> int:
     nb = int(plan.raw_plan.num_blocks)
     return sum(1 for i in range(nb) if int(plan.raw_plan.blocks[i].tier_effective) <= trunk_build.TC2_TAPE_TIER_1_CKPT_ONLY)
+
+
+def _main_plan_recompute_rank(plan: trunk_build.TapePlanResult) -> tuple[int, int, int]:
+    """Lower is better: fewer T1 blocks, fewer non-T4 (recomputing) blocks, larger tape."""
+    nb = int(plan.raw_plan.num_blocks)
+    t1_blocks = 0
+    non_t4_blocks = 0
+    for i in range(nb):
+        b = plan.raw_plan.blocks[i]
+        tier = int(b.tier_effective)
+        default_mask = trunk_build.TC2_SAVE_MASK_T4_FULL if tier >= trunk_build.TC2_TAPE_TIER_4_FULL_SAVE else 0
+        mask = int(getattr(b, "save_mask", default_mask))
+        if tier <= trunk_build.TC2_TAPE_TIER_1_CKPT_ONLY:
+            t1_blocks += 1
+        if tier < trunk_build.TC2_TAPE_TIER_4_FULL_SAVE or mask != trunk_build.TC2_SAVE_MASK_T4_FULL:
+            non_t4_blocks += 1
+    return (t1_blocks, non_t4_blocks, -int(plan.total_tape_bytes))
 
 
 def _main_t1_or_t2_blocks(plan: trunk_build.TapePlanResult) -> int:
@@ -3291,9 +3365,9 @@ def trunk_evoformer_stack(
                 elif ext_fp8 == bfc_fp8:
                     if _jax_prealloc_disabled and _main_t1_blocks(ext_p) <= _main_t1_blocks(jax_cmp):
                         # Under cuda_async + PREALLOCATE=false, JAX holds no preallocated pool;
-                        # prefer headroom-safe external VMM tape over dumping an equal/worse-T1
-                        # internal tape into XLA claimed_bytes.
-                        ext_wins = True
+                        # prefer headroom-safe external VMM tape only when recompute quality
+                        # (T1 count, non-T4 recomputing block count, tape bytes) matches or beats JAX.
+                        ext_wins = _main_plan_recompute_rank(ext_p) <= _main_plan_recompute_rank(jax_cmp)
                     else:
                         ext_wins = int(ext_p.total_tape_bytes) >= int(jax_cmp.total_tape_bytes)
                 elif hybb_auto_gate and ext_fp8 == 0 and bfc_fp8 == 1 and _main_t1_blocks(ext_p) == 0:
@@ -5871,7 +5945,11 @@ def trunk_extra_msa_stack(
                     main_is_vmm, extra_is_vmm = _ext_slot_vmm_flags(lib, dev_ord)
                     extra_fits = int(tape_b) <= int(mapped_extra)
                     if not extra_fits:
-                        safety = max(int(3.5 * (1 << 30)), int(phys_total * 0.04))
+                        safety = (
+                            max(int(1.5 * (1 << 30)), int(phys_total * 0.03))
+                            if (mapped_main > 0 or mapped_extra > 0)
+                            else max(int(2.5 * (1 << 30)), int(phys_total * 0.04))
+                        )
                         extra_fits = _ext_incremental_bytes_fit(
                             phys_free=phys_free, mapped_main=mapped_main, mapped_extra=mapped_extra,
                             req_main=0, req_extra=int(tape_b), non_tape_overhead=int(sc_b) + safety,

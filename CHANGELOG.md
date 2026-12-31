@@ -3,6 +3,19 @@
 All notable changes to `ariax-formers` are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-31
+
+**Highlights:** `v1.1.1` fixes the `ariax-formers activate` autoloader crash in `dm-haiku` environments without `flax`, restores full `BindCraft2` trajectory speed and External VMM tape reuse (recovering a 12–18% `v1.1.0` regression where traced `ExtraMsaStack` slabs fell back to stock XLA), resolves co-resident VRAM BFC OOMs under `XLA_PYTHON_CLIENT_PREALLOCATE=false` on 40–48 GB GPUs, and cleans up CUDA hot-loop codegen across Hopper, Blackwell, and Ampere/Ada.
+
+Verified live against `v1.0.0` on H100 (`sm_90a`, `0.995×` geomean, `ldgsts_odd_desc == 0`, `compute-sanitizer` 0 errors), RTX PRO 6000 (`sm_120a`, `0.996×–1.002×`, `0.000 Å` RMSD), and A100 40 GB (`sm_80`, `1.001×–1.002×`, plus `L=357` co-resident 8 GiB stress test with 0 OOMs).
+
+### Fixed
+- **PEP 562 autoloader crash in `dm-haiku` environments without `flax`:** Replaced `getattr()` over `sys.modules` in `sitecustomize.py` and `core/env.py` with `__dict__`-only attribute inspection (`_safe_module_attr()`) and hardened named `sys.modules` probes in `af2/__init__.py`, `jax/build.py`, and `plugins/mpnn.py`, eliminating `ImportError` triggers from `haiku.experimental.flax.__getattr__` and other lazy proxy modules.
+- **Upstream `BindCraft2` 12–18% slowdown & `ExtraMsaStack` fallback:** Gated `+256 B` traced weight-slab alignment padding (`_slab_pad_bytes()`) strictly to `jaxlib < 0.6` (`0.5.3`), restoring zero-copy `slice_evo_slab_blocks()` and native 4-block `ExtraMsaStack` acceleration (`tc2_trunk_pair_fwd/bwd`) on `jaxlib >= 0.6`.
+- **`BindCraft2` `RunModel.apply` double-tape & `trace_guard_fallback`:** `_tier1_apply` now delegates directly to `orig_apply` when `params_arg` is already a JAX tracer, preserving `PjitFunction` recycle boundaries and preventing double slab packing and double-tape VRAM growth on 40–48 GB GPUs.
+- **Auto-tiering VRAM budgeting under `XLA_PYTHON_CLIENT_PREALLOCATE=false`:** Credited JAX BFC's retained free pool on warm trajectories, reserved `max(3 GiB, 10% VRAM)` non-tape XLA headroom on the physical-free clamp (preventing greedy BFC OOMs with co-resident PyTorch models like `Germinal` `AbLang2` at `L=357`), stopped double-charging resident AF2 weights on growing trajectories, and ranked feasible external-vs-JAX tape candidates by full recomputation quality (`T4 > T3 > T2Z > T1`).
+- **Host & CUDA hot-loop polish:** Restricted `_detect_host_extra_mask_empty` identity caching to immutable JAX arrays (skipping redundant host slices and GPU-to-CPU syncs without aliasing mutable NumPy buffers), restored compile-time peeled `IS_TAIL` K-tile loops and 2-register SMEM prefetch on `sm_120a`/`sm_89`/`sm_80`, and restored zero-copy `fence_regs`, branchless `quad_transpose_m`, bounded `kMaskWords` clearing, and always-inline device lambdas on `sm_90a`.
+
 ## [1.1.0] - 2026-12-31
 
 **Highlights:** `v1.1.0` replaces legacy vendored CUDA code with faster native Ariax Bio Hopper and Blackwell kernels (removing all Apache-2.0 / Anthropic dependencies), turns on Apple Silicon PyTorch MPS acceleration by default across all 17 PyTorch plugins, adds opt-in Mac W8A16 inference and expanded Metal differentiation, and hardens memory reuse on 24–32 GB GPUs and `jaxlib 0.5.3` environments.
@@ -44,5 +57,6 @@ Verified on H100 (`sm_90a`), RTX PRO 6000 (`sm_120a`), L40S (`sm_89`), and Apple
 - Native CUDA kernels (`sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_120a`), PyTorch and JAX FFI bridges, Google Cloud TPU Pallas Mosaic support, and initial Apple Silicon Metal 3.1 kernels.
 - Upstream AST compatibility test harness and zero-eager CLI tooling (`doctor`, `status`, `prebuild`, `cache`).
 
+[1.1.1]: https://github.com/cytokineking/ariax-formers/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/cytokineking/ariax-formers/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/cytokineking/ariax-formers/releases/tag/v1.0.0
