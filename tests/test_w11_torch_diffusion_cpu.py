@@ -427,8 +427,8 @@ class _MockSWAAtomBlock(nn.Module):
         self.attn.num_heads = heads
         self.attn.qkv_proj = nn.Linear(c_atom, 3 * c_atom, bias=False)
         self.attn.out_proj = nn.Linear(c_atom, c_atom, bias=False)
-        self.attn.q_norm = nn.RMSNorm(c_atom // heads)
-        self.attn.k_norm = nn.RMSNorm(c_atom // heads)
+        self.attn.q_norm = nn.RMSNorm(c_atom // heads, elementwise_affine=False)
+        self.attn.k_norm = nn.RMSNorm(c_atom // heads, elementwise_affine=False)
         self.ffn = nn.Module()
         self.ffn.lin_swish = nn.Linear(c_atom, 4 * c_atom, bias=False)
         self.ffn.lin_out = nn.Linear(2 * c_atom, c_atom, bias=False)

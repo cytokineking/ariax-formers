@@ -1068,8 +1068,13 @@ def test_af2_colabfold_tuples_float16_guard_and_mber_coexistence(monkeypatch: py
     assert any("pair_steps_preload:half_dtype_float16" in k for k in declines)
 
     # PartialCraft, BindCraft2 monomer, and mber triggers + hooks.
-    assert ("custom_design.colabdesign.af.model", "mk_custom_af_model", "_get_model", "colabdesign_get_model") in cd_plugin.PLUGIN.extra_outer_hooks
-    assert "custom_design.colabdesign.af.model" in afm_hook._STATIC_TRIGGER_NAMES
+    for pc_mod in (
+        "custom_design.colabdesign.af.model",
+        "src.custom_design.colabdesign.af.model",
+    ):
+        assert pc_mod in cd_plugin.PLUGIN.trigger_modules
+        assert (pc_mod, "mk_custom_af_model", "_get_model", "colabdesign_get_model") in cd_plugin.PLUGIN.extra_outer_hooks
+        assert afm_hook._STATIC_TRIGGER_NAMES[pc_mod] == ("colabdesign",)
     assert "bindcraft.af.alphafold.model.modules" in bc2_plugin.PLUGIN.trigger_modules
     assert "bindcraft.af.alphafold.model.modules" in afm_hook._STATIC_TRIGGER_NAMES
     for mber_mod in (
@@ -1580,32 +1585,37 @@ def test_audit_06_af2_staged_import_incremental_rescan(monkeypatch: pytest.Monke
         bc2_plugin.PLUGIN.unpatch()
     assert _BCRunModel.predict is bc_orig_predict
 
-    # 2. ColabDesign + PartialCraft: inner modules_multimer first, outer custom_design.colabdesign.af.model later.
+    # 2. ColabDesign + PartialCraft: inner modules_multimer first, outer (src.)custom_design.colabdesign.af.model later.
     class _CDAlphaFoldIteration:
         def __call__(self, *a, **kw):
             return (a, kw)
 
-    class _MkCustomAfModel:
-        def _get_model(self, cfg, callback=None):
-            return (cfg, callback)
+    for pc_mod in (
+        "custom_design.colabdesign.af.model",
+        "src.custom_design.colabdesign.af.model",
+    ):
+        class _MkCustomAfModel:
+            def _get_model(self, cfg, callback=None):
+                return (cfg, callback)
 
-    cd_orig_get_model = _MkCustomAfModel._get_model
-    monkeypatch.delitem(sys.modules, "custom_design.colabdesign.af.model", raising=False)
-    _install_fake_mod(
-        monkeypatch, "colabdesign.af.alphafold.model.modules_multimer", AlphaFoldIteration=_CDAlphaFoldIteration
-    )
-    cd_plugin.PLUGIN.unpatch()
-    try:
-        r1 = cd_plugin.PLUGIN.patch()
-        assert r1.active is True and r1.reason == "patched"
-        _install_fake_mod(monkeypatch, "custom_design.colabdesign.af.model", mk_custom_af_model=_MkCustomAfModel)
-        r2 = cd_plugin.PLUGIN.patch()
-        assert r2.active is True and r2.reason == "patched"
-        assert "custom_design.colabdesign.af.model.mk_custom_af_model._get_model" in r2.patched_symbols
-        assert _MkCustomAfModel._get_model is not cd_orig_get_model
-    finally:
+        cd_orig_get_model = _MkCustomAfModel._get_model
+        monkeypatch.delitem(sys.modules, "custom_design.colabdesign.af.model", raising=False)
+        monkeypatch.delitem(sys.modules, "src.custom_design.colabdesign.af.model", raising=False)
+        _install_fake_mod(
+            monkeypatch, "colabdesign.af.alphafold.model.modules_multimer", AlphaFoldIteration=_CDAlphaFoldIteration
+        )
         cd_plugin.PLUGIN.unpatch()
-    assert _MkCustomAfModel._get_model is cd_orig_get_model
+        try:
+            r1 = cd_plugin.PLUGIN.patch()
+            assert r1.active is True and r1.reason == "patched"
+            _install_fake_mod(monkeypatch, pc_mod, mk_custom_af_model=_MkCustomAfModel)
+            r2 = cd_plugin.PLUGIN.patch()
+            assert r2.active is True and r2.reason == "patched"
+            assert f"{pc_mod}.mk_custom_af_model._get_model" in r2.patched_symbols
+            assert _MkCustomAfModel._get_model is not cd_orig_get_model
+        finally:
+            cd_plugin.PLUGIN.unpatch()
+        assert _MkCustomAfModel._get_model is cd_orig_get_model
 
     # 3. mBER: inner modules_multimer first, outer mber.models.alphafold.model.model later.
     class _MberAlphaFoldIteration:

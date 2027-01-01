@@ -46,6 +46,147 @@ _LOAD_LOCK = threading.Lock()
 _CACHED_EXT: Any | None = None
 _LOAD_ERROR: str | None = None
 
+_FROZEN_BWD_STATS_LOCK = threading.Lock()
+_FROZEN_BWD_STATS: dict[str, Any] = {
+    "stacks_dispatched": 0,
+    "declines": {},
+}
+
+get_mps_autograd_stats = _mps_autograd.get_mps_autograd_stats
+reset_mps_autograd_stats = _mps_autograd.reset_mps_autograd_stats
+
+
+def _record_frozen_bwd_decline(reason: str) -> None:
+    key = str(reason)
+    with _FROZEN_BWD_STATS_LOCK:
+        declines = _FROZEN_BWD_STATS["declines"]
+        declines[key] = int(declines.get(key, 0)) + 1
+
+
+def _record_frozen_bwd_dispatch() -> None:
+    with _FROZEN_BWD_STATS_LOCK:
+        _FROZEN_BWD_STATS["stacks_dispatched"] = int(_FROZEN_BWD_STATS["stacks_dispatched"]) + 1
+
+
+def get_mps_frozen_bwd_stats() -> dict[str, Any]:
+    """Return a snapshot of frozen-weight differentiable MPS pair-stack telemetry."""
+    with _FROZEN_BWD_STATS_LOCK:
+        return {
+            "stacks_dispatched": int(_FROZEN_BWD_STATS["stacks_dispatched"]),
+            "declines": dict(_FROZEN_BWD_STATS["declines"]),
+        }
+
+
+def reset_mps_frozen_bwd_stats() -> None:
+    """Reset frozen-weight differentiable MPS pair-stack telemetry counters."""
+    with _FROZEN_BWD_STATS_LOCK:
+        _FROZEN_BWD_STATS["stacks_dispatched"] = 0
+        _FROZEN_BWD_STATS["declines"] = {}
+
+
+def _can_use_mps_frozen_bwd_pair_stack(
+    *,
+    allow_frozen_input_grad: bool,
+    cur_mod: Any,
+    kind: str,
+    z: Any,
+    pair_mask: Any | None,
+    ext: Any | None,
+    skip_ta: bool,
+    skip_tm: bool,
+    swiglu: bool,
+    has_single: bool,
+    swap_ab_in: bool,
+    n_blocks: int,
+    weights: dict[str, Any],
+) -> bool:
+    """Strict native preflight for frozen-weight differentiable MPS pair/ESMFold2 stacks."""
+    if not allow_frozen_input_grad:
+        return False
+    import torch
+
+    if not torch.is_grad_enabled():
+        return False
+    if getattr(cur_mod, "training", False):
+        _record_frozen_bwd_decline("training_mode")
+        return False
+    if has_single:
+        _record_frozen_bwd_decline("has_single")
+        return False
+    if kind not in ("esmfold2", "pair_only"):
+        _record_frozen_bwd_decline("unsupported_kind")
+        return False
+    if not isinstance(z, torch.Tensor) or not z.requires_grad:
+        _record_frozen_bwd_decline("z_no_grad")
+        return False
+    if pair_mask is not None and isinstance(pair_mask, torch.Tensor) and pair_mask.requires_grad:
+        _record_frozen_bwd_decline("pair_mask_requires_grad")
+        return False
+    if isinstance(cur_mod, torch.nn.Module):
+        for param in cur_mod.parameters():
+            if getattr(param, "requires_grad", False):
+                _record_frozen_bwd_decline("trainable_param")
+                return False
+    for val in weights.values():
+        if isinstance(val, torch.Tensor) and val.requires_grad:
+            _record_frozen_bwd_decline("trainable_weight")
+            return False
+    if ext is None:
+        _record_frozen_bwd_decline("ext_missing")
+        return False
+    for sym in ("trimul_full", "trimul_bwd", "pair_swiglu", "pair_swiglu_bwd"):
+        if not hasattr(ext, sym):
+            _record_frozen_bwd_decline(f"missing_{sym}")
+            return False
+    if not skip_ta:
+        _record_frozen_bwd_decline("triattn_not_skipped")
+        return False
+    if skip_tm:
+        _record_frozen_bwd_decline("trimul_skipped")
+        return False
+    if not swiglu:
+        _record_frozen_bwd_decline("non_swiglu")
+        return False
+    if swap_ab_in:
+        _record_frozen_bwd_decline("swap_ab_in")
+        return False
+    if n_blocks <= 0:
+        _record_frozen_bwd_decline("invalid_n_blocks")
+        return False
+    if int(z.shape[-1]) > 4096:
+        _record_frozen_bwd_decline("c_z_too_large")
+        return False
+    for idx in range(n_blocks):
+        p = f"b{idx}"
+        for tm_name in ("tm_out", "tm_in"):
+            tp = f"{p}.{tm_name}"
+            for w_name in ("pa.w", "ga.w", "pb.w", "gb.w", "o.w", "go.w"):
+                if not isinstance(weights.get(f"{tp}.{w_name}"), torch.Tensor):
+                    _record_frozen_bwd_decline("missing_trimul_weight")
+                    return False
+            for b_name in ("pa.b", "ga.b", "pb.b", "gb.b", "o.b", "go.b"):
+                if weights.get(f"{tp}.{b_name}") is not None:
+                    _record_frozen_bwd_decline("trimul_bias_unsupported")
+                    return False
+        tz_p = f"{p}.tz"
+        tz_aw = weights.get(f"{tz_p}.a.w")
+        tz_bw = weights.get(f"{tz_p}.b.w")
+        tz_ow = weights.get(f"{tz_p}.o.w")
+        if not (
+            isinstance(tz_aw, torch.Tensor)
+            and isinstance(tz_bw, torch.Tensor)
+            and isinstance(tz_ow, torch.Tensor)
+        ):
+            _record_frozen_bwd_decline("missing_swiglu_weight")
+            return False
+        if weights.get(f"{tz_p}.a.b") is not None or weights.get(f"{tz_p}.b.b") is not None:
+            _record_frozen_bwd_decline("swiglu_up_bias_unsupported")
+            return False
+        if int(tz_aw.shape[0]) > 16384:
+            _record_frozen_bwd_decline("swiglu_hidden_too_large")
+            return False
+    return True
+
 
 def mps_enabled(*, default: bool = True) -> bool:
     """Return True if Apple Silicon PyTorch MPS routing is permitted by env."""
@@ -2087,14 +2228,40 @@ def _try_pack_pairformer_stack_weights(
     return flat, c_m_ref, h_z_ff_ref, (h_s_ff_ref or 0)
 
 
-def _build_rope_cos_sin(seq_len: int, head_dim: int, rope_base: float, device: Any) -> tuple[Any, Any]:
+MAX_ROPE_SEQLEN_OFFSET = 1 << 23
+
+
+def _validate_seqlen_offset(seqlen_offset: int, *, name: str = "seqlen_offset") -> int:
+    """Validate that *seqlen_offset* is an integer in ``[0, 1 << 23]`` (rejecting ``bool``)."""
+    if isinstance(seqlen_offset, bool):
+        raise ValueError(f"{name} must be an int in [0, {MAX_ROPE_SEQLEN_OFFSET}], got bool {seqlen_offset!r}")
+    try:
+        off = int(seqlen_offset)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an int in [0, {MAX_ROPE_SEQLEN_OFFSET}], got {seqlen_offset!r}") from exc
+    if off != seqlen_offset:
+        raise ValueError(f"{name} must be an integer, got {seqlen_offset!r}")
+    if off < 0 or off > MAX_ROPE_SEQLEN_OFFSET:
+        raise ValueError(f"{name} must be in [0, {MAX_ROPE_SEQLEN_OFFSET}], got {off}")
+    return off
+
+
+def _build_rope_cos_sin(
+    seq_len: int,
+    head_dim: int,
+    rope_base: float,
+    device: Any,
+    *,
+    seqlen_offset: int = 0,
+) -> tuple[Any, Any]:
     """Compute FP32 ``(cos, sin)`` tables of shape ``[L, D/2]`` for RoPE."""
     import torch
 
+    off = _validate_seqlen_offset(seqlen_offset)
     half_d = head_dim // 2
     base = float(rope_base) if float(rope_base) > 0.0 else 10000.0
     inv_freq = 1.0 / (base ** (torch.arange(0, half_d, dtype=torch.float32, device=device) * (2.0 / float(head_dim))))
-    pos = torch.arange(0, seq_len, dtype=torch.float32, device=device)
+    pos = torch.arange(off, off + seq_len, dtype=torch.float32, device=device)
     freqs = pos.unsqueeze(-1) * inv_freq.unsqueeze(0)
     return torch.cos(freqs).contiguous(), torch.sin(freqs).contiguous()
 
@@ -2210,6 +2377,50 @@ def _extract_esmc_layer_weights(layer: dict[str, Any], ffn_gelu: bool) -> dict[s
     }
 
 
+def _ext_supports_esmc_combine_ln(ext: Any | None) -> bool:
+    """Return True iff *ext.esmc_stack_fwd* accepts the 4 trailing combine-LN args."""
+    if ext is None or not hasattr(ext, "esmc_stack_fwd"):
+        return False
+    op = ext.esmc_stack_fwd
+    default_ovl = getattr(op, "default", op)
+    schema = getattr(default_ovl, "_schema", None)
+    if schema is not None:
+        arg_names = {getattr(a, "name", "") for a in getattr(schema, "arguments", ())}
+        return {
+            "combine_ln_g",
+            "combine_ln_b",
+            "combine_ln_eps",
+            "combine_post_final_ln",
+        }.issubset(arg_names)
+    import inspect
+
+    try:
+        params = inspect.signature(op).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(
+        p.kind == inspect.Parameter.VAR_POSITIONAL
+        for p in params.values()
+    ):
+        return True
+    pos_count = sum(
+        1
+        for p in params.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    return pos_count >= 23 or {
+        "combine_ln_g",
+        "combine_ln_b",
+        "combine_ln_eps",
+        "combine_post_final_ln",
+    }.issubset(params.keys())
+
+
+def esmc_stack_supports_combine_ln() -> bool:
+    """Return True when the loaded native MPS extension supports combine-LN options."""
+    return _ext_supports_esmc_combine_ln(_get_ext(require=False, auto_build=False))
+
+
 def _esmc_stack_ref(
     x: Any,
     layers: list[dict[str, Any]],
@@ -2229,22 +2440,45 @@ def _esmc_stack_ref(
     rope_base: float = 10000.0,
     eps: float = 1e-5,
     scale: float = 0.0,
+    seqlen_offset: int = 0,
     s_combine_weights: Any | None = None,
+    combine_ln_g: Any | None = None,
+    combine_ln_b: Any | None = None,
+    combine_ln_eps: float = 1e-5,
+    combine_post_final_ln: bool = False,
 ) -> tuple[Any, Any | None]:
     """Pure-PyTorch FP32 reference for N-layer ESM-C / ESM2 / ESM3 transformer stacks."""
     import math
     import torch
     import torch.nn.functional as F
 
+    off = _validate_seqlen_offset(seqlen_offset)
+    if combine_ln_b is not None and combine_ln_g is None:
+        raise ValueError("combine_ln_b requires combine_ln_g")
+
     orig_dt = x.dtype
     dev = x.device
     bsz, seq_len, c_dim = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
     eff_scale = float(scale) if float(scale) != 0.0 else (1.0 / math.sqrt(float(head_dim)))
+    eff_comb_ln_eps = float(combine_ln_eps) if float(combine_ln_eps) > 0.0 else float(eps)
+    comb_ln_g_f = combine_ln_g.to(device=dev, dtype=torch.float32) if combine_ln_g is not None else None
+    comb_ln_b_f = combine_ln_b.to(device=dev, dtype=torch.float32) if combine_ln_b is not None else None
+    if comb_ln_g_f is not None and (comb_ln_g_f.ndim != 1 or int(comb_ln_g_f.shape[0]) != c_dim):
+        raise ValueError(f"combine_ln_g must have shape ({c_dim},), got {tuple(int(s) for s in comb_ln_g_f.shape)}")
+    if comb_ln_b_f is not None and (comb_ln_b_f.ndim != 1 or int(comb_ln_b_f.shape[0]) != c_dim):
+        raise ValueError(f"combine_ln_b must have shape ({c_dim},), got {tuple(int(s) for s in comb_ln_b_f.shape)}")
+
+    def _apply_comb_ln(h: Any) -> Any:
+        if comb_ln_g_f is None:
+            return h
+        return F.layer_norm(h.float(), (c_dim,), comb_ln_g_f, comb_ln_b_f, eff_comb_ln_eps)
+
     if cos_buf is None or sin_buf is None:
-        cos_buf, sin_buf = _build_rope_cos_sin(seq_len, head_dim, rope_base, dev)
+        cos_buf, sin_buf = _build_rope_cos_sin(seq_len, head_dim, rope_base, dev, seqlen_offset=off)
 
     s_comb_acc: Any | None = None
     cw_t: Any | None = None
+    cw_req_grad = False
     if s_combine_weights is not None:
         cw_t = (
             s_combine_weights.to(device=dev, dtype=torch.float32)
@@ -2255,8 +2489,14 @@ def _esmc_stack_ref(
             raise ValueError(
                 f"s_combine_weights must have length {len(layers) + 1}, got {tuple(int(s) for s in cw_t.shape)}"
             )
-        s_comb_acc = x.float() * cw_t[0]
+        cw_req_grad = bool(cw_t.requires_grad)
+        s_comb_acc = (
+            _apply_comb_ln(x.float()) * cw_t[0]
+            if (cw_req_grad or bool(cw_t[0] != 0))
+            else torch.zeros_like(x, dtype=torch.float32)
+        )
 
+    defer_last_comb = bool(combine_post_final_ln and final_ln_g is not None)
     x_cur = x.float()
     hd = n_heads * head_dim
 
@@ -2315,7 +2555,10 @@ def _esmc_stack_ref(
         x_cur = x_cur + (1.0 if fr == 0.0 else fr) * f_out
 
         if s_comb_acc is not None and cw_t is not None:
-            s_comb_acc = s_comb_acc + x_cur * cw_t[li + 1]
+            if not (defer_last_comb and li == len(layers) - 1):
+                w_li = cw_t[li + 1]
+                if cw_req_grad or bool(w_li != 0):
+                    s_comb_acc = s_comb_acc + _apply_comb_ln(x_cur) * w_li
 
     if final_ln_g is not None:
         x_cur = F.layer_norm(
@@ -2325,6 +2568,10 @@ def _esmc_stack_ref(
             final_ln_b.float() if final_ln_b is not None else None,
             eps,
         )
+        if s_comb_acc is not None and cw_t is not None and defer_last_comb:
+            w_last = cw_t[len(layers)]
+            if cw_req_grad or bool(w_last != 0):
+                s_comb_acc = s_comb_acc + _apply_comb_ln(x_cur) * w_last
     return x_cur.to(orig_dt), s_comb_acc
 
 
@@ -2347,7 +2594,12 @@ def esmc_stack_fwd(
     rope_base: float = 10000.0,
     eps: float = 1e-5,
     scale: float = 0.0,
+    seqlen_offset: int = 0,
     s_combine_weights: Any | None = None,
+    combine_ln_g: Any | None = None,
+    combine_ln_b: Any | None = None,
+    combine_ln_eps: float = 1e-5,
+    combine_post_final_ln: bool = False,
     owner: Any | None = None,
     weight_cache: MpsWeightCache | None = None,
 ) -> tuple[Any, Any | None]:
@@ -2359,12 +2611,21 @@ def esmc_stack_fwd(
     """
     import torch
 
+    off = _validate_seqlen_offset(seqlen_offset, name="esmc_stack_fwd: seqlen_offset")
     if not layers:
         raise ValueError("esmc_stack_fwd: layers must be non-empty")
     if key_mask_u8 is not None and seq_id_i32 is not None:
         raise ValueError("esmc_stack_fwd: key_mask_u8 and seq_id_i32 are mutually exclusive")
+    if combine_ln_b is not None and combine_ln_g is None:
+        raise ValueError("esmc_stack_fwd: combine_ln_b requires combine_ln_g")
 
+    want_combine_ln_opt = (combine_ln_g is not None) or bool(combine_post_final_ln)
     need_grad = _any_esmc_requires_grad(x, layers, final_ln_g, final_ln_b, s_combine_weights)
+    if not need_grad and torch.is_grad_enabled():
+        for t in (combine_ln_g, combine_ln_b):
+            if isinstance(t, torch.Tensor) and bool(t.requires_grad):
+                need_grad = True
+                break
     ext = _get_ext(require=False, auto_build=False) if x.device.type == "mps" else None
     use_native = (
         x.device.type == "mps"
@@ -2374,6 +2635,7 @@ def esmc_stack_fwd(
         and head_dim in (64, 128)
         and ext is not None
         and hasattr(ext, "esmc_stack_fwd")
+        and (not want_combine_ln_opt or _ext_supports_esmc_combine_ln(ext))
     )
     if not use_native:
         return _esmc_stack_ref(
@@ -2385,7 +2647,10 @@ def esmc_stack_fwd(
             norm_kind=norm_kind, rope_interleaved=rope_interleaved,
             causal=causal, ffn_gelu=ffn_gelu,
             rope_base=rope_base, eps=eps, scale=scale,
+            seqlen_offset=off,
             s_combine_weights=s_combine_weights,
+            combine_ln_g=combine_ln_g, combine_ln_b=combine_ln_b,
+            combine_ln_eps=combine_ln_eps, combine_post_final_ln=combine_post_final_ln,
         )
 
     dev = x.device
@@ -2394,7 +2659,7 @@ def esmc_stack_fwd(
     wcache = GLOBAL_MPS_WEIGHT_CACHE if weight_cache is None else weight_cache
 
     if cos_buf is None or sin_buf is None:
-        cos_t, sin_t = _build_rope_cos_sin(seq_len, head_dim, rope_base, dev)
+        cos_t, sin_t = _build_rope_cos_sin(seq_len, head_dim, rope_base, dev, seqlen_offset=off)
     else:
         cos_t = cos_buf.to(device=dev, dtype=torch.float32).contiguous()
         sin_t = sin_buf.to(device=dev, dtype=torch.float32).contiguous()
@@ -2472,7 +2737,10 @@ def esmc_stack_fwd(
                 norm_kind=norm_kind, rope_interleaved=rope_interleaved,
                 causal=causal, ffn_gelu=ffn_gelu,
                 rope_base=rope_base, eps=eps, scale=scale,
+                seqlen_offset=off,
                 s_combine_weights=s_combine_weights,
+                combine_ln_g=combine_ln_g, combine_ln_b=combine_ln_b,
+                combine_ln_eps=combine_ln_eps, combine_post_final_ln=combine_post_final_ln,
             )
         cur_hff = int(wg1.shape[0])
         if h_ff_ref is None:
@@ -2487,7 +2755,10 @@ def esmc_stack_fwd(
                 norm_kind=norm_kind, rope_interleaved=rope_interleaved,
                 causal=causal, ffn_gelu=ffn_gelu,
                 rope_base=rope_base, eps=eps, scale=scale,
+                seqlen_offset=off,
                 s_combine_weights=s_combine_weights,
+                combine_ln_g=combine_ln_g, combine_ln_b=combine_ln_b,
+                combine_ln_eps=combine_ln_eps, combine_post_final_ln=combine_post_final_ln,
             )
         flat_weights.extend([
             _cw(f"{pfx}.attn_ln_g", lw["attn_ln_g"], torch.float32),
@@ -2512,28 +2783,227 @@ def esmc_stack_fwd(
         ffn_res_scales.append(float(lw["ffn_res_scale"]))
 
     assert h_ff_ref is not None
-    x_out, s_comb_out = ext.esmc_stack_fwd(
-        x,
-        cos_t,
-        sin_t,
-        mask_or_sid,
-        fln_g_c,
-        fln_b_c,
-        flat_weights,
-        attn_res_scales,
-        ffn_res_scales,
-        s_comb_ws,
-        len(layers),
-        int(n_heads),
-        int(head_dim),
-        int(h_ff_ref),
-        int(norm_kind),
-        int(flags),
-        float(eps),
-        float(scale),
-        float(s_comb_w0),
-    )
+    if want_combine_ln_opt:
+        cln_g_c = (
+            _mps_cast_w(combine_ln_g, dev, torch.float32, owner=owner, name="combine_ln.w", cache=wcache)
+            if combine_ln_g is not None
+            else None
+        )
+        cln_b_c = (
+            _mps_cast_w(combine_ln_b, dev, torch.float32, owner=owner, name="combine_ln.b", cache=wcache)
+            if combine_ln_b is not None
+            else None
+        )
+        eff_cln_eps = float(combine_ln_eps) if float(combine_ln_eps) > 0.0 else 0.0
+        x_out, s_comb_out = ext.esmc_stack_fwd(
+            x,
+            cos_t,
+            sin_t,
+            mask_or_sid,
+            fln_g_c,
+            fln_b_c,
+            flat_weights,
+            attn_res_scales,
+            ffn_res_scales,
+            s_comb_ws,
+            len(layers),
+            int(n_heads),
+            int(head_dim),
+            int(h_ff_ref),
+            int(norm_kind),
+            int(flags),
+            float(eps),
+            float(scale),
+            float(s_comb_w0),
+            cln_g_c,
+            cln_b_c,
+            eff_cln_eps,
+            bool(combine_post_final_ln),
+        )
+    else:
+        x_out, s_comb_out = ext.esmc_stack_fwd(
+            x,
+            cos_t,
+            sin_t,
+            mask_or_sid,
+            fln_g_c,
+            fln_b_c,
+            flat_weights,
+            attn_res_scales,
+            ffn_res_scales,
+            s_comb_ws,
+            len(layers),
+            int(n_heads),
+            int(head_dim),
+            int(h_ff_ref),
+            int(norm_kind),
+            int(flags),
+            float(eps),
+            float(scale),
+            float(s_comb_w0),
+        )
     return x_out, s_comb_out
+
+
+def esmc_stack_frozen_bwd_fwd(
+    x: Any,
+    layers: list[dict[str, Any]],
+    *,
+    n_heads: int,
+    head_dim: int,
+    cos_buf: Any | None = None,
+    sin_buf: Any | None = None,
+    key_mask_u8: Any | None = None,
+    seq_id_i32: Any | None = None,
+    final_ln_g: Any | None = None,
+    final_ln_b: Any | None = None,
+    norm_kind: int = NORM_FULL_DIM_LN,
+    rope_interleaved: bool = False,
+    causal: bool = False,
+    ffn_gelu: bool = False,
+    rope_base: float = 10000.0,
+    eps: float = 1e-5,
+    scale: float = 0.0,
+    seqlen_offset: int = 0,
+    chunk_layers: int = 4,
+    owner: Any | None = None,
+    weight_cache: MpsWeightCache | None = None,
+) -> Any:
+    """Chunk-checkpointed frozen-weight ESM-C / ESM2 / ESM3 forward+input-grad pass.
+
+    Fail-open contract: returns ``None`` cleanly if *x* is not a 3D floating
+    tensor, if any layer weight / ``final_ln_g`` / ``final_ln_b`` has
+    ``requires_grad=True``, or if any required layer weight is missing.
+
+    Forward runs contiguous chunks of size *chunk_layers* through
+    :func:`esmc_stack_fwd` under ``torch.no_grad()`` (native Metal on MPS,
+    :func:`_esmc_stack_ref` on CPU) and saves only the chunk boundary inputs.
+    Backward replays chunks in reverse via
+    :func:`_mps_autograd.make_esmc_frozen_bwd_fn` with detached weights (zero
+    ``param.grad`` creation) and NaN-safe masked SDPA.
+    """
+    import torch
+
+    if not layers:
+        raise ValueError("esmc_stack_frozen_bwd_fwd: layers must be non-empty")
+    if key_mask_u8 is not None and seq_id_i32 is not None:
+        raise ValueError("esmc_stack_frozen_bwd_fwd: key_mask_u8 and seq_id_i32 are mutually exclusive")
+    off = _validate_seqlen_offset(seqlen_offset, name="esmc_stack_frozen_bwd_fwd: seqlen_offset")
+    if isinstance(chunk_layers, bool):
+        raise ValueError(f"esmc_stack_frozen_bwd_fwd: chunk_layers must be an int >= 1, got bool {chunk_layers!r}")
+    try:
+        eff_chunk_layers = int(chunk_layers)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"esmc_stack_frozen_bwd_fwd: chunk_layers must be an int >= 1, got {chunk_layers!r}") from exc
+    if eff_chunk_layers != chunk_layers or eff_chunk_layers < 1:
+        raise ValueError(f"esmc_stack_frozen_bwd_fwd: chunk_layers must be an int >= 1, got {chunk_layers!r}")
+
+    if (
+        not isinstance(x, torch.Tensor)
+        or x.ndim != 3
+        or x.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+    ):
+        return None
+    for t in (final_ln_g, final_ln_b):
+        if isinstance(t, torch.Tensor) and bool(t.requires_grad):
+            return None
+    for raw_layer in layers:
+        if not isinstance(raw_layer, dict):
+            return None
+        for v in raw_layer.values():
+            if isinstance(v, torch.Tensor) and bool(v.requires_grad):
+                return None
+        lw = _extract_esmc_layer_weights(raw_layer, ffn_gelu)
+        if (
+            lw["attn_ln_g"] is None
+            or lw["w_qkv"] is None
+            or lw["w_o"] is None
+            or lw["ffn_ln_g"] is None
+            or lw["w_gate_or_1"] is None
+            or lw["w_down_or_2"] is None
+            or (not ffn_gelu and lw["w_val"] is None)
+        ):
+            return None
+
+    dev = x.device
+    seq_len = int(x.shape[1])
+    if cos_buf is None or sin_buf is None:
+        cos_t, sin_t = _build_rope_cos_sin(seq_len, head_dim, rope_base, dev, seqlen_offset=off)
+    else:
+        cos_t = cos_buf.to(device=dev, dtype=torch.float32).contiguous()
+        sin_t = sin_buf.to(device=dev, dtype=torch.float32).contiguous()
+
+    def _chunk_fwd(x_in: Any, chunk: list[dict[str, Any]], *, apply_final_ln: bool) -> Any:
+        y_chunk, _ = esmc_stack_fwd(
+            x_in,
+            chunk,
+            n_heads=n_heads,
+            head_dim=head_dim,
+            cos_buf=cos_t,
+            sin_buf=sin_t,
+            key_mask_u8=key_mask_u8,
+            seq_id_i32=seq_id_i32,
+            final_ln_g=final_ln_g if apply_final_ln else None,
+            final_ln_b=final_ln_b if apply_final_ln else None,
+            norm_kind=norm_kind,
+            rope_interleaved=rope_interleaved,
+            causal=causal,
+            ffn_gelu=ffn_gelu,
+            rope_base=rope_base,
+            eps=eps,
+            scale=scale,
+            seqlen_offset=off,
+            owner=owner,
+            weight_cache=weight_cache,
+        )
+        return y_chunk
+
+    if not (torch.is_grad_enabled() and bool(x.requires_grad)):
+        y_out, _ = esmc_stack_fwd(
+            x,
+            layers,
+            n_heads=n_heads,
+            head_dim=head_dim,
+            cos_buf=cos_t,
+            sin_buf=sin_t,
+            key_mask_u8=key_mask_u8,
+            seq_id_i32=seq_id_i32,
+            final_ln_g=final_ln_g,
+            final_ln_b=final_ln_b,
+            norm_kind=norm_kind,
+            rope_interleaved=rope_interleaved,
+            causal=causal,
+            ffn_gelu=ffn_gelu,
+            rope_base=rope_base,
+            eps=eps,
+            scale=scale,
+            seqlen_offset=off,
+            owner=owner,
+            weight_cache=weight_cache,
+        )
+        return y_out
+
+    fn_cls = _mps_autograd.make_esmc_frozen_bwd_fn(
+        _chunk_fwd,
+        layers,
+        n_heads=n_heads,
+        head_dim=head_dim,
+        cos_t=cos_t,
+        sin_t=sin_t,
+        key_mask_u8=key_mask_u8,
+        seq_id_i32=seq_id_i32,
+        final_ln_g=final_ln_g,
+        final_ln_b=final_ln_b,
+        norm_kind=norm_kind,
+        rope_interleaved=rope_interleaved,
+        causal=causal,
+        ffn_gelu=ffn_gelu,
+        eps=eps,
+        scale=scale,
+        chunk_layers=eff_chunk_layers,
+        extract_layer_fn=_extract_esmc_layer_weights,
+    )
+    return fn_cls.apply(x)
 
 
 def _dispatch_coarse_stack(
@@ -2546,13 +3016,26 @@ def _dispatch_coarse_stack(
     weights: dict[str, Any] | None,
     weight_cache: MpsWeightCache | None = None,
     _masks_validated: bool = False,
+    allow_frozen_input_grad: bool = False,
 ) -> Any | None:
     """Execute ``pairformer``, ``pair_only``, or ``esmfold2`` stacks via native MPS pair kernels."""
     import torch
 
+    grad_enabled = torch.is_grad_enabled()
+    if grad_enabled and not allow_frozen_input_grad:
+        if any(
+            isinstance(t, torch.Tensor) and t.requires_grad
+            for t in (inputs.get("z"), inputs.get("s"), inputs.get("pair_mask"), inputs.get("seq_mask"))
+        ):
+            return None
+    frozen_req = bool(grad_enabled and allow_frozen_input_grad)
     if inputs.get("is_opendde_dict_msa", False):
+        if frozen_req:
+            _record_frozen_bwd_decline("unsupported_inputs")
         return None
     if inputs.get("extra_attn_bias") is not None or inputs.get("extra_single_attn_bias") is not None:
+        if frozen_req:
+            _record_frozen_bwd_decline("unsupported_inputs")
         return None
     n_passes = max(1, int(inputs.get("_n_passes", 1))) if kind == "esmfold2" else 1
     z = inputs.get("z")
@@ -2563,6 +3046,13 @@ def _dispatch_coarse_stack(
     if int(z.shape[-3]) != int(z.shape[-2]):
         return None
     has_single = kind == "pairformer"
+    if frozen_req:
+        if has_single:
+            _record_frozen_bwd_decline("has_single")
+            return None
+        if kind not in ("esmfold2", "pair_only"):
+            _record_frozen_bwd_decline("unsupported_kind")
+            return None
     s = inputs.get("s") if has_single else None
     if has_single and (
         not isinstance(s, torch.Tensor)
@@ -2573,6 +3063,8 @@ def _dispatch_coarse_stack(
         return None
     w = _extract_stack_weights(state, cur_mod, inputs, weights)
     if not w:
+        if frozen_req:
+            _record_frozen_bwd_decline("missing_weights")
         return None
 
     arch = getattr(desc, "arch", None)
@@ -2591,6 +3083,8 @@ def _dispatch_coarse_stack(
     precomp_bias = bool(op_flags & _OP_SINGLE_PRECOMPUTED_BIAS)
     n_blocks = int(getattr(arch, "n_blocks", 0))
     if n_blocks <= 0:
+        if frozen_req:
+            _record_frozen_bwd_decline("invalid_n_blocks")
         return None
     h_tri = int(getattr(arch, "H_tri", 0))
     d_tri = int(getattr(arch, "D_tri", 0))
@@ -2600,7 +3094,7 @@ def _dispatch_coarse_stack(
     has_offset = bool(getattr(arch, "norm_has_offset", True))
     attn_mask_bias = float(getattr(arch, "attn_mask_bias", -1e9))
 
-    if not skip_ta and (h_tri <= 0 or h_tri > 32 or d_tri <= 0 or d_tri > 64):
+    if not frozen_req and not skip_ta and (h_tri <= 0 or h_tri > 32 or d_tri <= 0 or d_tri > 64):
         return None
     if has_single and (h_s <= 0 or d_s <= 0):
         return None
@@ -2614,6 +3108,27 @@ def _dispatch_coarse_stack(
     s_cur = (s.unsqueeze(0) if s_sq else s) if has_single else None
 
     pair_mask = inputs.get("pair_mask")
+    ext = _get_ext(require=False, auto_build=False)
+    frozen_bwd_active = False
+    if frozen_req:
+        frozen_bwd_active = _can_use_mps_frozen_bwd_pair_stack(
+            allow_frozen_input_grad=True,
+            cur_mod=cur_mod,
+            kind=kind,
+            z=z,
+            pair_mask=pair_mask,
+            ext=ext,
+            skip_ta=skip_ta,
+            skip_tm=skip_tm,
+            swiglu=swiglu,
+            has_single=has_single,
+            swap_ab_in=swap_ab_in,
+            n_blocks=n_blocks,
+            weights=w,
+        )
+        if not frozen_bwd_active:
+            return None
+
     pm3: Any | None = None
     pm_flat: Any | None = None
     if pair_mask is not None:
@@ -2648,9 +3163,50 @@ def _dispatch_coarse_stack(
     extra_bias = inputs.get("extra_single_attn_bias")
     wcache = GLOBAL_MPS_WEIGHT_CACHE if weight_cache is None else weight_cache
 
+    if frozen_bwd_active:
+        from torch.utils.checkpoint import checkpoint as _torch_checkpoint
+
+        if pm3 is not None:
+            pm3 = pm3.clone()
+            pm_flat = pm3.reshape(-1)
+
+        def _make_frozen_bwd_block(blk_idx: int) -> Any:
+            blk_prefix = f"b{blk_idx}"
+
+            def _run_block(z_in: Any) -> Any:
+                z_mid = _mps_trimul_block(
+                    z_in, pm3, pm_flat, w, f"{blk_prefix}.tm_out",
+                    outgoing=True, swap_ab_in=False, eps=eps, has_offset=has_offset,
+                    owner=cur_mod, cache=wcache,
+                )
+                z_mid = _mps_trimul_block(
+                    z_mid, pm3, pm_flat, w, f"{blk_prefix}.tm_in",
+                    outgoing=False, swap_ab_in=False, eps=eps, has_offset=has_offset,
+                    owner=cur_mod, cache=wcache,
+                )
+                return _mps_transition_block(
+                    z_mid, w, f"{blk_prefix}.tz",
+                    swiglu=True, eps=eps, has_offset=has_offset,
+                    owner=cur_mod, cache=wcache,
+                )
+
+            return _run_block
+
+        for _pass in range(n_passes):
+            for idx in range(n_blocks):
+                z_cur = _torch_checkpoint(
+                    _make_frozen_bwd_block(idx),
+                    z_cur,
+                    use_reentrant=False,
+                )
+        _record_frozen_bwd_dispatch()
+        z_out = z_cur.squeeze(0) if z_sq else z_cur
+        if bool(inputs.get("return_none_s_tuple", False)):
+            return None, z_out
+        return z_out
+
     # Wave 2 fast path: execute the entire N-block (x n_passes) stack inside
     # ONE borrowed MTLComputeCommandEncoder via pairformer_stack_fwd.
-    ext = _get_ext(require=False, auto_build=False)
     if ext is not None and hasattr(ext, "pairformer_stack_fwd"):
         packed = _try_pack_pairformer_stack_weights(
             w,
@@ -2798,17 +3354,29 @@ def dispatch_plugin_pair_stack(
     tri_in_swap_ab: bool = False,
     end_bias_no_transpose: bool = False,
     weight_cache: MpsWeightCache | None = None,
+    allow_frozen_input_grad: bool = False,
 ) -> Any | None:
     """Shared fail-open MPS dispatch helper for structure plugins (Pairformer / Pair-Only / ESMFold2).
 
     Returns ``None`` cleanly on non-MPS, disabled env, training/grad, ineligible
-    backend, memory limit exceeded, or unsupported dialect/op.
+    backend, memory limit exceeded, or unsupported dialect/op. When
+    ``allow_frozen_input_grad=True``, permits frozen-weight ``esmfold2`` and
+    ``pair_only`` stacks with ``z.requires_grad=True`` strictly through native
+    ``trimul_full``/``trimul_bwd`` + ``pair_swiglu``/``pair_swiglu_bwd``
+    wrapped in activation checkpointing.
     """
     import types
     import torch
     from ariax_formers.core import backends as afm_backends
 
-    if afm_env.is_disabled() or getattr(cur_mod, "training", False) or torch.is_grad_enabled():
+    if afm_env.is_disabled():
+        return None
+    grad_enabled = torch.is_grad_enabled()
+    if getattr(cur_mod, "training", False):
+        if allow_frozen_input_grad and grad_enabled:
+            _record_frozen_bwd_decline("training_mode")
+        return None
+    if grad_enabled and not allow_frozen_input_grad:
         return None
     z = inputs.get("z")
     if not isinstance(z, torch.Tensor) or z.device.type != "mps":
@@ -2827,13 +3395,51 @@ def dispatch_plugin_pair_stack(
     seq_mask_in = inputs.get("seq_mask")
     if seq_mask_in is not None and not _is_binary_mask_tensor(seq_mask_in):
         return None
-    if _get_ext(require=False, auto_build=mps_opt_in) is not None:
-        est_bytes = int(z.numel()) * max(int(z.element_size()), 2) * 8
+    k = str(kind).strip().lower()
+    ext = _get_ext(require=False, auto_build=mps_opt_in)
+    frozen_bwd_active = False
+    if grad_enabled and allow_frozen_input_grad:
+        skip_tm = bool(int(op_flags) & _OP_SKIP_TRIMUL)
+        skip_ta = bool(int(op_flags) & _OP_SKIP_TRIATTN)
+        swiglu = bool(int(op_flags) & _OP_TRANS_SWIGLU) or str(trans_kind).lower() == "swiglu"
+        swap_ab_in = bool(int(op_flags) & _OP_TRIMUL_IN_SWAP_AB) or bool(tri_in_swap_ab)
+        w_chk = _extract_stack_weights(None, cur_mod, inputs, weights)
+        if not w_chk:
+            _record_frozen_bwd_decline("missing_weights")
+            return None
+        frozen_bwd_active = _can_use_mps_frozen_bwd_pair_stack(
+            allow_frozen_input_grad=True,
+            cur_mod=cur_mod,
+            kind=k,
+            z=z,
+            pair_mask=pair_mask_in,
+            ext=ext,
+            skip_ta=skip_ta,
+            skip_tm=skip_tm,
+            swiglu=swiglu,
+            has_single=(k == "pairformer"),
+            swap_ab_in=swap_ab_in,
+            n_blocks=int(n_blocks),
+            weights=w_chk,
+        )
+        if not frozen_bwd_active:
+            return None
+    if ext is not None:
+        z_bytes = int(z.numel()) * max(int(z.element_size()), 2)
+        if frozen_bwd_active:
+            n_passes = max(1, int(inputs.get("_n_passes", 1))) if k == "esmfold2" else 1
+            est_bytes = max(z_bytes * 8, z_bytes * (int(n_blocks) * n_passes + 6))
+        else:
+            est_bytes = z_bytes * 8
         try:
             mem = check_memory_fit(est_bytes)
             if isinstance(mem, dict) and not bool(mem.get("fits", True)):
+                if frozen_bwd_active:
+                    _record_frozen_bwd_decline("memory_limit")
                 return None
         except Exception:
+            if frozen_bwd_active:
+                _record_frozen_bwd_decline("memory_check_failed")
             return None
     fake_desc = types.SimpleNamespace(
         arch=types.SimpleNamespace(
@@ -2854,13 +3460,14 @@ def dispatch_plugin_pair_stack(
     try:
         return _dispatch_coarse_stack(
             fake_desc,
-            str(kind).strip().lower(),
+            k,
             cur_mod,
             inputs,
             state=None,
             weights=weights,
             weight_cache=weight_cache,
             _masks_validated=True,
+            allow_frozen_input_grad=allow_frozen_input_grad,
         )
     except Exception:
         return None
@@ -2875,6 +3482,7 @@ def dispatch_converted_module(
     state: Any | None = None,
     weights: dict[str, Any] | None = None,
     auto_build: bool | None = None,
+    allow_frozen_input_grad: bool = False,
 ) -> Any | None:
     """Route supported converted inference modules to verified Metal MPS kernels.
 
@@ -2885,19 +3493,39 @@ def dispatch_converted_module(
     Returns ``None`` (clean fail-open to stock PyTorch MPS) whenever the module
     kind/dialect/inputs are not directly matched by a verified native Metal op.
     """
-    if afm_env.is_disabled() or getattr(cur_mod, "training", False):
+    if afm_env.is_disabled():
+        return None
+    if getattr(cur_mod, "training", False):
+        if allow_frozen_input_grad:
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None and torch_mod.is_grad_enabled():
+                _record_frozen_bwd_decline("training_mode")
         return None
     eff_auto_build = _is_mps_opted_in() if auto_build is None else bool(auto_build)
     if _get_ext(require=False, auto_build=eff_auto_build) is None:
+        if allow_frozen_input_grad:
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None and torch_mod.is_grad_enabled():
+                _record_frozen_bwd_decline("ext_missing")
         return None
     import torch
 
-    if torch.is_grad_enabled():
+    k = str(kind or "").strip().lower()
+    if torch.is_grad_enabled() and not (allow_frozen_input_grad and k in ("pairformer", "pair_only", "esmfold2")):
+        if allow_frozen_input_grad:
+            _record_frozen_bwd_decline("unsupported_kind")
         return None
 
-    k = str(kind or "").strip().lower()
     if k in ("pairformer", "pair_only", "esmfold2"):
-        return _dispatch_coarse_stack(desc, k, cur_mod, inputs, state=state, weights=weights)
+        return _dispatch_coarse_stack(
+            desc,
+            k,
+            cur_mod,
+            inputs,
+            state=state,
+            weights=weights,
+            allow_frozen_input_grad=allow_frozen_input_grad,
+        )
     if k in ("pair_swiglu", "pair_transition", "swiglu"):
         x = inputs.get("x") if inputs.get("x") is not None else inputs.get("z")
         w_gate = inputs.get("w_gate", getattr(getattr(cur_mod, "w_gate", None), "weight", None))
@@ -6432,6 +7060,7 @@ def esmc_stack_w8_fwd(
     rope_base: float = 10000.0,
     eps: float = 1e-5,
     scale: float = 0.0,
+    seqlen_offset: int = 0,
     s_combine_weights: Any | None = None,
     fmt: str | None = None,
     owner: Any | None = None,
@@ -6441,6 +7070,7 @@ def esmc_stack_w8_fwd(
     import torch
     import torch.nn.functional as F
 
+    off = _validate_seqlen_offset(seqlen_offset, name="esmc_stack_w8_fwd: seqlen_offset")
     if (
         not layers
         or x.device.type != "mps"
@@ -6463,13 +7093,14 @@ def esmc_stack_w8_fwd(
     use_native_attn = (
         cos_buf is None
         and sin_buf is None
+        and off == 0
         and ext is not None
         and hasattr(ext, "esmc_attn")
         and head_dim in (64, 128)
     )
     eff_cos, eff_sin = (cos_buf, sin_buf)
     if not use_native_attn and (eff_cos is None or eff_sin is None):
-        eff_cos, eff_sin = _build_rope_cos_sin(seq_len, head_dim, rope_base, dev)
+        eff_cos, eff_sin = _build_rope_cos_sin(seq_len, head_dim, rope_base, dev, seqlen_offset=off)
 
     s_comb_acc: Any | None = None
     cw_t: Any | None = None

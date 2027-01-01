@@ -68,6 +68,9 @@ _MAX_NATIVE_S = 8
 _MAX_EVO_BLOCKS = 48
 _MAX_EXTRA_BLOCKS = 4
 _MAX_TMPL_BLOCKS = 2
+_DEFAULT_TMPL_OUT_LINEAR_PREFIX = (
+    "alphafold/alphafold_iteration/evoformer/template_embedding/output_linear"
+)
 _METAL_EXTRA_EMPTY_SENTINEL = object()
 
 _SINGLETON_LOCK = threading.Lock()
@@ -204,6 +207,118 @@ def _is_frozen_weight_slab(slab: Any, *, allow_non_ad_tracer: bool = False) -> b
     if not allow_non_ad_tracer and _tree_has_tracer(slab, ad_only=False):
         return False
     return True
+
+
+def _extract_tmpl_output_linear_np(
+    model_parameters: Mapping[str, Any],
+    *,
+    prefix: str = _DEFAULT_TMPL_OUT_LINEAR_PREFIX,
+    as_jax: bool = False,
+) -> tuple[Any, Any] | None:
+    """Extract Multimer ``template_embedding/output_linear`` ``(weights[64,128], bias[128])``."""
+    if not isinstance(model_parameters, Mapping) or not model_parameters:
+        return None
+    clean_prefix = prefix.strip("/")
+    suffix_scope = "template_embedding/output_linear"
+    w: Any = None
+    b: Any = None
+
+    # 1. Flat '//' NPZ dict
+    if any("//" in str(k) for k in model_parameters):
+        wk = f"{clean_prefix}//weights"
+        bk = f"{clean_prefix}//bias"
+        if wk in model_parameters and bk in model_parameters:
+            w, b = model_parameters[wk], model_parameters[bk]
+        else:
+            w_suffix = f"{suffix_scope}//weights"
+            for k in model_parameters:
+                ks = str(k)
+                if ks == w_suffix or ks.endswith("/" + w_suffix):
+                    base = ks[: -len("//weights")]
+                    if f"{base}//bias" in model_parameters:
+                        w, b = model_parameters[k], model_parameters[f"{base}//bias"]
+                        break
+
+    # 2. Haiku flat slash-delimited scope dict
+    if w is None or b is None:
+        sub = model_parameters.get(clean_prefix)
+        if isinstance(sub, Mapping) and "weights" in sub and "bias" in sub:
+            w, b = sub["weights"], sub["bias"]
+        else:
+            for k, v in model_parameters.items():
+                if not isinstance(v, Mapping):
+                    continue
+                ks = str(k)
+                if (ks == suffix_scope or ks.endswith("/" + suffix_scope)) and "weights" in v and "bias" in v:
+                    w, b = v["weights"], v["bias"]
+                    break
+
+    # 3. Nested Haiku dict
+    if w is None or b is None:
+        for path in (tuple(clean_prefix.split("/")), ("template_embedding", "output_linear")):
+            node: Any = model_parameters
+            matched = True
+            for part in path:
+                if isinstance(node, Mapping) and part in node:
+                    node = node[part]
+                else:
+                    matched = False
+                    break
+            if matched and isinstance(node, Mapping) and "weights" in node and "bias" in node:
+                w, b = node["weights"], node["bias"]
+                break
+
+    if w is None or b is None or isinstance(w, Mapping) or isinstance(b, Mapping):
+        return None
+    if _tree_has_tracer((w, b), ad_only=False):
+        return None
+
+    import numpy as np  # noqa: PLC0415
+
+    try:
+        w_shape = tuple(int(d) for d in (w.shape if hasattr(w, "shape") else np.asarray(w).shape))
+        b_shape = tuple(int(d) for d in (b.shape if hasattr(b, "shape") else np.asarray(b).shape))
+    except Exception:
+        return None
+    if w_shape != (64, 128) or b_shape != (128,):
+        return None
+
+    if as_jax:
+        import jax.numpy as jnp  # noqa: PLC0415
+
+        return jnp.asarray(w, jnp.bfloat16), jnp.asarray(b, jnp.bfloat16)
+
+    try:
+        import ml_dtypes  # noqa: PLC0415
+    except ImportError:
+        ml_dtypes = None
+    if ml_dtypes is not None:
+        return (
+            np.asarray(w, dtype=np.float32).astype(ml_dtypes.bfloat16),
+            np.asarray(b, dtype=np.float32).astype(ml_dtypes.bfloat16),
+        )
+    return np.asarray(w, dtype=np.float32), np.asarray(b, dtype=np.float32)
+
+
+def _apply_multimer_template_tail(tmpl_out: Any, out_w: Any, out_b: Any) -> Any:
+    """Apply exact AF2-Multimer TemplateEmbedding BF16 mean + ReLU + output_linear (unmasked)."""
+    import jax  # noqa: PLC0415
+    import jax.numpy as jnp  # noqa: PLC0415
+
+    nt = int(tmpl_out.shape[0])
+    acc = jnp.zeros(tmpl_out.shape[1:], dtype=jnp.bfloat16)
+    for i in range(nt):
+        acc = (acc + tmpl_out[i].astype(jnp.bfloat16)).astype(jnp.bfloat16)
+    act = (acc / jnp.asarray(float(nt), dtype=jnp.bfloat16)).astype(jnp.bfloat16)
+    relu_fn = getattr(getattr(jax, "nn", None), "relu", None)
+    if callable(relu_fn):
+        act = relu_fn(act)
+    else:
+        act = jnp.maximum(act, jnp.zeros((), dtype=act.dtype))
+    return (
+        jnp.einsum("ijc,cd->ijd", act, out_w.astype(jnp.bfloat16)).astype(jnp.bfloat16)
+        + out_b.astype(jnp.bfloat16)
+    ).astype(jnp.bfloat16)
 
 
 def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
@@ -1386,6 +1501,15 @@ class MetalAf2Backend:
         eff_caps = self._probe_caps_v1() if caps is None else int(caps)
         return bool(eff_caps & CAP_M7_TEMPLATE_STACK)
 
+    def is_extra_enabled(self, *, caps: int | None = None) -> bool:
+        """True when active metaljax plugin advertises Evoformer trunk grad (0x8000) for ExtraMSA."""
+        if _is_coarse_disabled():
+            return False
+        from . import _metal_trunk
+
+        eff_caps = self._probe_caps_v1() if caps is None else int(caps)
+        return _metal_trunk.trunk_grad_enabled(caps=eff_caps)
+
     def is_sm_enabled(self, *, caps: int | None = None) -> bool:
         """Strictly gated on CAP_M7_STRUCT_MODULE (0x20000000; False stub on fbc8/fbc9)."""
         if _is_coarse_disabled():
@@ -1566,12 +1690,19 @@ class MetalAf2Backend:
         )
 
         def _build() -> Any:
-            return _metal_template_stack.pack_template_stack_weights(
+            packed = _metal_template_stack.pack_template_stack_weights(
                 model_parameters,
                 num_blocks=int(eff_blocks),
                 include_output_ln=bool(include_output_ln),
                 as_jax=bool(as_jax),
             )
+            tail_proj = _extract_tmpl_output_linear_np(
+                model_parameters,
+                as_jax=bool(as_jax),
+            )
+            if tail_proj is not None and isinstance(packed, tuple) and len(packed) == 2:
+                return (packed[0], packed[1], tail_proj)
+            return packed
 
         return _WEIGHT_SLAB_CACHE.get_or_build(model_parameters, meta_key=meta_key, builder=_build)
 
@@ -2164,9 +2295,27 @@ class MetalAf2Backend:
         force_bf16 = policy.get_metal_env("AFM_FORCE_BF16", default="0") == "1"
         if not (_cfg_bool(global_config, "bfloat16", False) or force_bf16):
             return None
-        if not _is_frozen_weight_slab(prepacked_slab, allow_non_ad_tracer=True):
+        if not (isinstance(prepacked_slab, tuple) and len(prepacked_slab) == 3):
             return None
-        bf16_slab, f32_slab = prepacked_slab
+        bf16_slab, f32_slab, tail_proj = prepacked_slab
+        if not _is_frozen_weight_slab((bf16_slab, f32_slab), allow_non_ad_tracer=True):
+            return None
+        if not (isinstance(tail_proj, tuple) and len(tail_proj) == 2):
+            return None
+        out_w, out_b = tail_proj
+        if out_w is None or out_b is None:
+            return None
+        if _tree_has_tracer(tail_proj, ad_only=True):
+            return None
+        if not (hasattr(out_w, "shape") and hasattr(out_b, "shape")):
+            return None
+        try:
+            w_shape = tuple(int(d) for d in out_w.shape)
+            b_shape = tuple(int(d) for d in out_b.shape)
+        except Exception:
+            return None
+        if w_shape != (64, 128) or b_shape != (128,):
+            return None
         from . import _metal_template_stack
 
         eff_caps = self._probe_caps_v1() if caps is None else int(caps)
@@ -2205,7 +2354,7 @@ class MetalAf2Backend:
         nt = int(acts_in.shape[0])
         if skip_all_dropout:
             rng_zeros = jnp.zeros((num_blocks, _metal_template_stack.RNG_SPLIT_COUNT, 2), dtype=jnp.uint32)
-            return jax.vmap(
+            tmpl_out = jax.vmap(
                 lambda act_i: self.template_stack(
                     act_i,
                     padding_mask_2d,
@@ -2221,39 +2370,47 @@ class MetalAf2Backend:
                     weights_proven_frozen=bool(weights_proven_frozen),
                 )
             )(acts_in)
+        else:
+            raw_root = safe_key.get() if callable(getattr(safe_key, "get", None)) else safe_key
+            if raw_root is None:
+                return None
+            # Match jax/prng_pack.py:286-306 (TemplateEmbedding + SingleTemplateEmbedding multimer split):
+            # outer 2-way split -> nt-way split across templates -> per-template 2-way split -> block table.
+            _, unsafe_root = jax.random.split(raw_root, 2)
+            per_tmpl_keys = jax.random.split(unsafe_root, nt)
 
-        raw_root = safe_key.get() if callable(getattr(safe_key, "get", None)) else safe_key
-        if raw_root is None:
+            def _single_tmpl_rng(t_key: Any) -> Any:
+                _, stack_root = jax.random.split(t_key, 2)
+                tbl, _ = _metal_template_stack.pack_template_rng_keys(
+                    stack_root, num_blocks=num_blocks, use_dropout=use_drop_arg
+                )
+                return tbl
+
+            rng_table = jax.vmap(_single_tmpl_rng)(per_tmpl_keys)
+            tmpl_out = jax.vmap(
+                lambda act_i, rk_i: self.template_stack(
+                    act_i,
+                    padding_mask_2d,
+                    bf16_slab,
+                    f32_slab,
+                    rk_i,
+                    use_drop_arg,
+                    num_blocks=num_blocks,
+                    dropout_rate=dr,
+                    apply_output_ln=True,
+                    model_family="multimer",
+                    caps=eff_caps,
+                    weights_proven_frozen=bool(weights_proven_frozen),
+                )
+            )(acts_in, rng_table)
+        if tmpl_out is None:
             return None
-        # Match jax/prng_pack.py:286-306 (TemplateEmbedding + SingleTemplateEmbedding multimer split):
-        # outer 2-way split -> nt-way split across templates -> per-template 2-way split -> block table.
-        _, unsafe_root = jax.random.split(raw_root, 2)
-        per_tmpl_keys = jax.random.split(unsafe_root, nt)
+        if not weights_proven_frozen:
+            from . import _metal_trunk
 
-        def _single_tmpl_rng(t_key: Any) -> Any:
-            _, stack_root = jax.random.split(t_key, 2)
-            tbl, _ = _metal_template_stack.pack_template_rng_keys(
-                stack_root, num_blocks=num_blocks, use_dropout=use_drop_arg
-            )
-            return tbl
-
-        rng_table = jax.vmap(_single_tmpl_rng)(per_tmpl_keys)
-        return jax.vmap(
-            lambda act_i, rk_i: self.template_stack(
-                act_i,
-                padding_mask_2d,
-                bf16_slab,
-                f32_slab,
-                rk_i,
-                use_drop_arg,
-                num_blocks=num_blocks,
-                dropout_rate=dr,
-                apply_output_ln=True,
-                model_family="multimer",
-                caps=eff_caps,
-                weights_proven_frozen=bool(weights_proven_frozen),
-            )
-        )(acts_in, rng_table)
+            out_w = _metal_trunk._guard_frozen_weight_slab(out_w)
+            out_b = _metal_trunk._guard_frozen_weight_slab(out_b)
+        return _apply_multimer_template_tail(tmpl_out, out_w, out_b)
 
     def try_run_native_structure_module(
         self,

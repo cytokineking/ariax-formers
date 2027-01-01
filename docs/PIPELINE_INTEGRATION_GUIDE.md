@@ -34,7 +34,7 @@ __ariax_formers_explicit_api_targets__ = ("colabdesign",)
 
 ### 1.1 PyTorch Model Conversion (`convert(model, verify=True)`)
 
-Works on eligible Pairformer, FoldingTrunk, MSAModule, single-gated DiffusionTransformer, and BoltzGen modules — including custom subclasses and fine-tuned weights. On CUDA, converted modules accelerate both forward inference and differentiable `F+B`; on Apple Silicon MPS, structural `convert()` is inference-only (dedicated MPS backward ops are available directly — see §1.2):
+Works on eligible Pairformer, FoldingTrunk, MSAModule, single-gated DiffusionTransformer, and BoltzGen modules — including custom subclasses and fine-tuned weights. On CUDA, converted modules accelerate both forward inference and differentiable `F+B`; on Apple Silicon MPS, structural `convert()` is inference-only for general models while enabling frozen-weight differentiable `ESMFold2` `C_z=256` pair-only `F+B` via checkpointed native Metal backward kernels (dedicated MPS backward ops are also available directly — see §1.2):
 
 ```python
 import torch
@@ -146,6 +146,8 @@ with runtime.trace_context(state_lengths=state_lengths):
 ```
 
 For lower-level CUDA JAX dispatch, `ariax_formers.jax` also exports `ensure_trunk_registered()` and the `try_run_native_*` stack helpers.
+
+> **Multi-trajectory CUDA memory & tape-pool lifecycle:** On multi-trajectory CUDA design+validation campaigns, set `XLA_PYTHON_CLIENT_PREALLOCATE=false` and `XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async` before importing `jax` to prevent `GPU_0_bfc` fragmentation across varying sequence lengths and stages. Calling `af2.release_external_tape_pool()` bumps the native VMM epoch (failing closed on stale captured graphs) and calls `jax.clear_caches()` by default (`clear_jax_caches=True`); discard and rebuild any externally retained compiled executable handles (e.g., from `jax.jit(...).lower(...).compile()`) after release.
 
 ---
 

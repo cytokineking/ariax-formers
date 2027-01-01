@@ -940,10 +940,21 @@ def _infer_model_family(config: Any, global_config: Any = None, params: Any = No
     explicit = _cfg_get(global_config, "model_family", None)
     if isinstance(explicit, str) and explicit:
         return explicit.lower()
-    if _cfg_bool(config, "multimer_mode", False) or _cfg_bool(global_config, "multimer_mode", False):
+    model_cfg = _cfg_get(config, "model", None)
+    if (
+        _cfg_bool(config, "multimer_mode", False)
+        or _cfg_bool(model_cfg, "multimer_mode", False)
+        or _cfg_bool(global_config, "multimer_mode", False)
+    ):
         return "multimer"
     emb_cfg = _cfg_get(config, "embeddings_and_evoformer", None)
-    evo_cfg = _cfg_get(emb_cfg, "evoformer", None) if emb_cfg is not None else _cfg_get(config, "evoformer", None)
+    if emb_cfg is None and model_cfg is not None:
+        emb_cfg = _cfg_get(model_cfg, "embeddings_and_evoformer", None)
+    evo_cfg = (
+        _cfg_get(emb_cfg, "evoformer", None)
+        if emb_cfg is not None
+        else (_cfg_get(config, "evoformer", None) or _cfg_get(model_cfg, "evoformer", None))
+    )
     opm_cfg = _cfg_get(evo_cfg, "outer_product_mean", None)
     if opm_cfg is not None and _cfg_get(opm_cfg, "first", None) is not None:
         return "multimer" if bool(_cfg_get(opm_cfg, "first", False)) else "monomer"
@@ -952,6 +963,8 @@ def _infer_model_family(config: Any, global_config: Any = None, params: Any = No
             return "monomer"
         if any(str(k).startswith(f"{_SM_SCOPE}/fold_iteration/quat_rigid") for k in params.keys()):
             return "multimer"
+        if any("template_pair_stack/__layer_stack_no_state" in str(k) for k in params.keys()):
+            return "monomer"
     return "multimer"
 
 
@@ -969,42 +982,58 @@ def _extract_evo_config(config: Any) -> Any:
     return None
 
 
-def _extract_num_evo_blocks(config: Any, default: int = 48) -> int:
-    for owner in (config, _cfg_get(config, "embeddings_and_evoformer", None)):
+def _extract_num_evo_blocks(config: Any, default: int | None = 48) -> int | None:
+    model_cfg = _cfg_get(config, "model", None)
+    for owner in (
+        config,
+        _cfg_get(config, "embeddings_and_evoformer", None),
+        model_cfg,
+        _cfg_get(model_cfg, "embeddings_and_evoformer", None),
+    ):
         if owner is None:
             continue
         for attr in ("evoformer_num_block", "num_block", "num_blocks"):
             val = _cfg_get(owner, attr, None)
             if val is not None:
                 return int(val)
-    return int(default)
+    return None if default is None else int(default)
 
 
-def _extract_num_extra_blocks(config: Any, default: int = 4) -> int:
-    for owner in (config, _cfg_get(config, "embeddings_and_evoformer", None)):
+def _extract_num_extra_blocks(config: Any, default: int | None = 4) -> int | None:
+    model_cfg = _cfg_get(config, "model", None)
+    for owner in (
+        config,
+        _cfg_get(config, "embeddings_and_evoformer", None),
+        model_cfg,
+        _cfg_get(model_cfg, "embeddings_and_evoformer", None),
+    ):
         if owner is None:
             continue
         for attr in ("extra_msa_stack_num_block", "num_extra_block", "extra_num_block"):
             val = _cfg_get(owner, attr, None)
             if val is not None:
                 return int(val)
-    return int(default)
+    return None if default is None else int(default)
 
 
-def _extract_num_tmpl_blocks(config: Any, default: int = 2) -> int:
-    tps = _cfg_get(config, "template_pair_stack", None)
-    if tps is not None:
-        val = _cfg_get(tps, "num_block", None)
-        if val is not None:
-            return int(val)
-    emb = _cfg_get(config, "embeddings_and_evoformer", None)
-    tmpl = _cfg_get(emb, "template", None) if emb is not None else _cfg_get(config, "template", None)
-    if tmpl is not None:
-        tps2 = _cfg_get(tmpl, "template_pair_stack", None)
-        val = _cfg_get(tps2, "num_block", None) if tps2 is not None else None
-        if val is not None:
-            return int(val)
-    return int(default)
+def _extract_num_tmpl_blocks(config: Any, default: int | None = 2) -> int | None:
+    model_cfg = _cfg_get(config, "model", None)
+    for owner in (config, model_cfg):
+        if owner is None:
+            continue
+        tps = _cfg_get(owner, "template_pair_stack", None)
+        if tps is not None:
+            val = _cfg_get(tps, "num_block", None)
+            if val is not None:
+                return int(val)
+        emb = _cfg_get(owner, "embeddings_and_evoformer", None)
+        tmpl = _cfg_get(emb, "template", None) if emb is not None else _cfg_get(owner, "template", None)
+        if tmpl is not None:
+            tps2 = _cfg_get(tmpl, "template_pair_stack", None)
+            val = _cfg_get(tps2, "num_block", None) if tps2 is not None else None
+            if val is not None:
+                return int(val)
+    return None if default is None else int(default)
 
 
 def _extract_sm_config(config: Any) -> Any:
@@ -1705,6 +1734,10 @@ class Af2NativeBackend:
         )
 
     def pack_pair_step_slabs(self, model_parameters: Mapping[str, Any], *, num_blocks: int = 48) -> Any:
+        if _tree_has_tracer(model_parameters) or _in_active_jax_trace():
+            ops = self._trunk_ops()
+            if callable(getattr(ops, "_jaxlib_needs_align_pad", None)) and ops._jaxlib_needs_align_pad():
+                return None
         import jax.numpy as jnp  # type: ignore
 
         blks = _extract_evo_pair_block_dicts(model_parameters, int(num_blocks))
@@ -2321,7 +2354,16 @@ def _check_base_eligibility(
     if not ok_prec:
         return False, prec_reason, frame
     try:
-        if stage in ("tmpl", "extra"):
+        if stage == "extra":
+            extra_fn = getattr(backend, "is_extra_enabled", None)
+            if callable(extra_fn):
+                if not extra_fn():
+                    return False, "aux_disabled", frame
+            else:
+                aux_fn = getattr(backend, "is_aux_enabled", None)
+                if not (callable(aux_fn) and aux_fn()):
+                    return False, "aux_disabled", frame
+        elif stage == "tmpl":
             aux_fn = getattr(backend, "is_aux_enabled", None)
             if not (callable(aux_fn) and aux_fn()):
                 return False, "aux_disabled", frame
@@ -2530,9 +2572,10 @@ def _pack_slabs_uncached(
 ) -> PackedModelSlabs:
     model_family = _infer_model_family(config, global_config, params)
     arch_id = _safe_arch_id(backend)
-    num_evo = _extract_num_evo_blocks(config, default=48)
-    num_tmpl = _extract_num_tmpl_blocks(config, default=2)
-    num_extra = _extract_num_extra_blocks(config, default=4)
+    is_metal = afm_backends.backend_name(backend) == "metal"
+    num_evo = _extract_num_evo_blocks(config, default=None if is_metal else 48)
+    num_tmpl = _extract_num_tmpl_blocks(config, default=None if is_metal else 2)
+    num_extra = _extract_num_extra_blocks(config, default=None if is_metal else 4)
 
     def _try_pack(stage: str, fn: Callable[[], Any]) -> Any:
         try:
@@ -2629,7 +2672,7 @@ def get_or_pack_model_slabs(
     ok_dev, _ = afm_backends.backend_device_supported(eff_backend)
     if not ok_dev:
         return None
-    if _tree_has_tracer(params) or _in_active_jax_trace():
+    if _tree_has_tracer(params) or _in_active_jax_trace() or afm_backends.backend_name(eff_backend) == "metal":
         return _pack_slabs_uncached(
             params,
             config=config,
@@ -6709,7 +6752,23 @@ class Af2PatchPlugin(UpstreamPlugin):
             "run_model_init": _wrap_run_model_init,
             "run_model_predict": _wrap_run_model_predict,
         }
+        auto_hook_mod = None
+        for _sc_name in ("ariax_formers._hook.sitecustomize", "sitecustomize"):
+            _sc = sys.modules.get(_sc_name)
+            if (
+                _sc is not None
+                and callable(getattr(_sc, "is_auto_patch_active", None))
+                and _sc.is_auto_patch_active()
+            ):
+                auto_hook_mod = _sc
+                break
         for mod_name, cls_name, attr_name, kind in extra_outer_hooks:
+            if (
+                auto_hook_mod is not None
+                and callable(getattr(auto_hook_mod, "_package_uses_explicit_api", None))
+                and auto_hook_mod._package_uses_explicit_api(mod_name)
+            ):
+                continue
             mod = safe_import_module(mod_name, allow_bindcraft=allow_bindcraft)
             if mod is None:
                 continue

@@ -312,7 +312,13 @@ int32_t esmc_validate_config(const AfmEsmcConfig& cfg) noexcept {
   const bool tape_auto = (cfg.op_flags & AFM_ESMC_FLAG_TAPE_AUTO) != 0ULL;
   if (tape_res && tape_auto) return AFM_ESMC_ERR_INVALID_ARG;
   if (!tape_auto && cfg.reserved[0] != 0ULL) return AFM_ESMC_ERR_INVALID_ARG;
-  if (!is_zero_u64_array(cfg.reserved + 1, 3)) return AFM_ESMC_ERR_INVALID_ARG;
+  if (cfg.reserved[1] > static_cast<uint64_t>(AFM_ESMC_MAX_ROPE_SEQLEN_OFFSET)) {
+    return AFM_ESMC_ERR_INVALID_ARG;
+  }
+  if (cfg.reserved[1] + static_cast<uint64_t>(cfg.seq_len) > 0xFFFFFFFFULL) {
+    return AFM_ESMC_ERR_OVERFLOW;
+  }
+  if (!is_zero_u64_array(cfg.reserved + 2, 2)) return AFM_ESMC_ERR_INVALID_ARG;
   return AFM_ESMC_OK;
 }
 
@@ -1006,7 +1012,7 @@ AFM_ESMC_EXPORT uint32_t afm_esmc_api_version(void) {
 }
 
 AFM_ESMC_EXPORT uint64_t afm_esmc_capabilities_v2(void) {
-  uint64_t caps = AFM_ESMC_CAP_KEY_MASK_U8;
+  uint64_t caps = AFM_ESMC_CAP_KEY_MASK_U8 | AFM_ESMC_CAP_ROPE_SEQLEN_OFFSET;
 #if AFM_ESMC_HAS_CUDA
   caps |= AFM_W8_CAP_BIT_INT8_G128 | AFM_W8_CAP_BIT_E4M3_G32;
 #endif

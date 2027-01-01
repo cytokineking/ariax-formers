@@ -698,6 +698,34 @@ inline void check_shape_2d(
       t.sizes());
 }
 
+inline uint64_t compute_batched_tape_stride(uint64_t lane_bytes, int64_t bsz) {
+  if (lane_bytes == 0ULL) {
+    return 0ULL;
+  }
+  if (bsz <= 1) {
+    return lane_bytes;
+  }
+  TORCH_CHECK(
+      lane_bytes <= std::numeric_limits<uint64_t>::max() - (kSlabAlignmentBytes - 1ULL),
+      "pairformer lane tape size overflow");
+  return (lane_bytes + (kSlabAlignmentBytes - 1ULL)) & ~(kSlabAlignmentBytes - 1ULL);
+}
+
+inline uint64_t compute_batched_tape_total(uint64_t lane_stride, int64_t bsz) {
+  if (lane_stride == 0ULL || bsz <= 0) {
+    return 0ULL;
+  }
+  const uint64_t max_bytes =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - kSlabAlignmentBytes;
+  TORCH_CHECK(
+      static_cast<uint64_t>(bsz) <= max_bytes / lane_stride,
+      "batched pairformer tape size overflow for B=",
+      bsz,
+      ", lane_stride=",
+      lane_stride);
+  return static_cast<uint64_t>(bsz) * lane_stride;
+}
+
 inline void validate_pair_and_seq_shapes(
     const at::Tensor& z,
     const at::Tensor& s,
@@ -706,20 +734,35 @@ inline void validate_pair_and_seq_shapes(
     bool has_single,
     int64_t* out_l,
     int64_t* out_c_z,
-    int64_t* out_c_s) {
+    int64_t* out_c_s,
+    int64_t* out_b = nullptr) {
+  const bool allow_batch = (out_b != nullptr);
   TORCH_CHECK(
       z.dim() == 3 || z.dim() == 4,
-      "z must have shape [L, L, C_z] or [1, L, L, C_z], got ",
+      allow_batch ? "z must have shape [L, L, C_z] or [B, L, L, C_z], got "
+                  : "z must have shape [L, L, C_z] or [1, L, L, C_z], got ",
       z.sizes());
+  int64_t bsz = 1;
   if (z.dim() == 4) {
-    TORCH_CHECK(z.size(0) == 1, "z batch size must be 1, got ", z.size(0));
+    if (allow_batch) {
+      bsz = z.size(0);
+      TORCH_CHECK(
+          bsz >= 1 && bsz <= static_cast<int64_t>(AFM_PF_MAX_BATCH),
+          "z batch size must be in [1, ",
+          AFM_PF_MAX_BATCH,
+          "], got ",
+          bsz);
+    } else {
+      TORCH_CHECK(z.size(0) == 1, "z batch size must be 1, got ", z.size(0));
+    }
   }
   const int64_t l1 = z.size(-3);
   const int64_t l2 = z.size(-2);
   const int64_t c_z = z.size(-1);
   TORCH_CHECK(
       l1 > 0 && l1 == l2,
-      "z must be square [L, L, C_z] or [1, L, L, C_z], got ",
+      allow_batch ? "z must be square [L, L, C_z] or [B, L, L, C_z], got "
+                  : "z must be square [L, L, C_z] or [1, L, L, C_z], got ",
       z.sizes());
   TORCH_CHECK(c_z > 0, "z channel width C_z must be > 0");
 
@@ -727,10 +770,28 @@ inline void validate_pair_and_seq_shapes(
   if (has_single) {
     TORCH_CHECK(
         s.dim() == 2 || s.dim() == 3,
-        "s must have shape [L, C_s] or [1, L, C_s], got ",
+        allow_batch ? "s must have shape [L, C_s] or [B, L, C_s], got "
+                    : "s must have shape [L, C_s] or [1, L, C_s], got ",
         s.sizes());
-    if (s.dim() == 3) {
-      TORCH_CHECK(s.size(0) == 1, "s batch size must be 1, got ", s.size(0));
+    if (s.dim() == 2) {
+      TORCH_CHECK(
+          bsz == 1,
+          "s must have shape [B, L, C_s] when B > 1 (got B=",
+          bsz,
+          ", s=",
+          s.sizes(),
+          ")");
+    } else {
+      if (allow_batch) {
+        TORCH_CHECK(
+            s.size(0) == bsz,
+            "s batch size must match z batch size=",
+            bsz,
+            ", got ",
+            s.size(0));
+      } else {
+        TORCH_CHECK(s.size(0) == 1, "s batch size must be 1, got ", s.size(0));
+      }
     }
     TORCH_CHECK(
         s.size(-2) == l1,
@@ -745,10 +806,20 @@ inline void validate_pair_and_seq_shapes(
   if (seq_mask.defined() && seq_mask.numel() > 0) {
     TORCH_CHECK(
         seq_mask.dim() == 1 || seq_mask.dim() == 2,
-        "seq_mask must have shape [L] or [1, L], got ",
+        allow_batch ? "seq_mask must have shape [L], [1, L], or [B, L], got "
+                    : "seq_mask must have shape [L] or [1, L], got ",
         seq_mask.sizes());
     if (seq_mask.dim() == 2) {
-      TORCH_CHECK(seq_mask.size(0) == 1, "seq_mask batch size must be 1, got ", seq_mask.size(0));
+      if (allow_batch) {
+        TORCH_CHECK(
+            seq_mask.size(0) == 1 || seq_mask.size(0) == bsz,
+            "seq_mask batch size must be 1 or match z batch size=",
+            bsz,
+            ", got ",
+            seq_mask.size(0));
+      } else {
+        TORCH_CHECK(seq_mask.size(0) == 1, "seq_mask batch size must be 1, got ", seq_mask.size(0));
+      }
     }
     TORCH_CHECK(
         seq_mask.size(-1) == l1,
@@ -761,13 +832,23 @@ inline void validate_pair_and_seq_shapes(
   if (pair_mask.defined() && pair_mask.numel() > 0) {
     TORCH_CHECK(
         pair_mask.dim() == 2 || pair_mask.dim() == 3,
-        "pair_mask must have shape [L, L] or [1, L, L], got ",
+        allow_batch ? "pair_mask must have shape [L, L], [1, L, L], or [B, L, L], got "
+                    : "pair_mask must have shape [L, L] or [1, L, L], got ",
         pair_mask.sizes());
     if (pair_mask.dim() == 3) {
-      TORCH_CHECK(
-          pair_mask.size(0) == 1,
-          "pair_mask batch size must be 1, got ",
-          pair_mask.size(0));
+      if (allow_batch) {
+        TORCH_CHECK(
+            pair_mask.size(0) == 1 || pair_mask.size(0) == bsz,
+            "pair_mask batch size must be 1 or match z batch size=",
+            bsz,
+            ", got ",
+            pair_mask.size(0));
+      } else {
+        TORCH_CHECK(
+            pair_mask.size(0) == 1,
+            "pair_mask batch size must be 1, got ",
+            pair_mask.size(0));
+      }
     }
     TORCH_CHECK(
         pair_mask.size(-2) == l1 && pair_mask.size(-1) == l1,
@@ -780,6 +861,9 @@ inline void validate_pair_and_seq_shapes(
   *out_l = l1;
   *out_c_z = c_z;
   *out_c_s = c_s;
+  if (out_b != nullptr) {
+    *out_b = bsz;
+  }
 }
 
 inline AfmPfConfig make_config(
@@ -858,8 +942,8 @@ inline void normalize_atom_slab_config(AfmPfConfig& cfg) {
   if ((f & kAfmOpAtomSwaRope) != 0ULL) {
     constexpr uint64_t kKeepSwaSlabFlags =
         AFM_PF_OP_SINGLE_Q_BIAS | AFM_PF_OP_SINGLE_GO_BIAS |
-        kAfmOpDiffSwigluSwapAb | kAfmOpDiffQkNorm |
-        AFM_PF_OP_FAST_MXFP8 | AFM_PF_OP_FAST_FP8_F16;
+        kAfmOpDiffSwigluSwapAb | AFM_PF_OP_FAST_MXFP8 |
+        AFM_PF_OP_FAST_FP8_F16;
     cfg.op_flags = (f & kKeepSwaSlabFlags) | AFM_PF_OP_SINGLE_APB |
                    AFM_PF_OP_SINGLE_PRECOMPUTED_BIAS |
                    AFM_PF_OP_SINGLE_PER_BLOCK_BIAS | AFM_PF_OP_TRANS_SWIGLU;
@@ -1192,23 +1276,39 @@ inline bool assign_single_apb_field(
   if (field == "ln_s_scale") { dst.ln_s_scale = checked_f32_1d(t, cs, full_key, dev_idx); return true; }
   if (field == "ln_s_offset") { dst.ln_s_offset = checked_f32_1d(t, cs, full_key, dev_idx); return true; }
   if (field == "q_norm_scale") {
+    TORCH_CHECK(
+        acc && acc->has_qk_norm,
+        "pack_block_weights: ", full_key,
+        " is unsupported when packed slab omits learned Q/K norm weights (compact SWA requires parameterless Q/K RMSNorm)");
     (void)checked_f32_1d(t, ds, full_key, dev_idx);
-    if (acc && acc->has_qk_norm) acc->q_norm_s = t;
+    acc->q_norm_s = t;
     return true;
   }
   if (field == "k_norm_scale") {
+    TORCH_CHECK(
+        acc && acc->has_qk_norm,
+        "pack_block_weights: ", full_key,
+        " is unsupported when packed slab omits learned Q/K norm weights (compact SWA requires parameterless Q/K RMSNorm)");
     (void)checked_f32_1d(t, ds, full_key, dev_idx);
-    if (acc && acc->has_qk_norm) acc->k_norm_s = t;
+    acc->k_norm_s = t;
     return true;
   }
   if (field == "q_norm_offset") {
+    TORCH_CHECK(
+        acc && acc->has_qk_norm,
+        "pack_block_weights: ", full_key,
+        " is unsupported when packed slab omits learned Q/K norm weights (compact SWA requires parameterless Q/K RMSNorm)");
     (void)checked_f32_1d(t, ds, full_key, dev_idx);
-    if (acc && acc->has_qk_norm) acc->q_norm_b = t;
+    acc->q_norm_b = t;
     return true;
   }
   if (field == "k_norm_offset") {
+    TORCH_CHECK(
+        acc && acc->has_qk_norm,
+        "pack_block_weights: ", full_key,
+        " is unsupported when packed slab omits learned Q/K norm weights (compact SWA requires parameterless Q/K RMSNorm)");
     (void)checked_f32_1d(t, ds, full_key, dev_idx);
-    if (acc && acc->has_qk_norm) acc->k_norm_b = t;
+    acc->k_norm_b = t;
     return true;
   }
   if (field == "ln_z_scale") { dst.ln_z_scale = checked_f32_1d(t, cz, full_key, dev_idx); return true; }
@@ -1472,12 +1572,33 @@ std::vector<int64_t> py_query_sizes(
     };
   }
   normalize_atom_slab_config(cfg);
+  const bool is_batched_pf =
+      (b_samples > 1) &&
+      (model_kind != AFM_PF_MODEL_DIFFUSION) &&
+      (model_kind != AFM_PF_MODEL_MSA_PAIRFORMER);
+  if (is_batched_pf) {
+    TORCH_CHECK(
+        b_samples <= static_cast<int64_t>(AFM_PF_MAX_BATCH),
+        "b_samples must be in [1, ",
+        AFM_PF_MAX_BATCH,
+        "], got ",
+        b_samples);
+    cfg.B_samples = 1u;
+    const uint64_t lane_vram_budget =
+        (vram_budget_bytes > 0) ? static_cast<uint64_t>(vram_budget_bytes / b_samples) : 0ULL;
+    afm_pf_set_vram_budget_bytes(&cfg, lane_vram_budget);
+  }
   const AfmPfSizes sz = query_sizes_checked(cfg);
+  const uint64_t total_tape_bytes =
+      is_batched_pf
+          ? compute_batched_tape_total(
+                compute_batched_tape_stride(sz.bwd_tape_bytes, b_samples), b_samples)
+          : sz.bwd_tape_bytes;
   return {
       static_cast<int64_t>(sz.block_stride_bytes),
       static_cast<int64_t>(sz.slab_bytes),
       static_cast<int64_t>(sz.fwd_scratch_bytes),
-      static_cast<int64_t>(sz.bwd_tape_bytes),
+      static_cast<int64_t>(total_tape_bytes),
       static_cast<int64_t>(sz.cublas_ws_bytes),
       static_cast<int64_t>(AFM_PF_ALIGN),
   };
@@ -1657,8 +1778,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> py_pairformer_fwd(
   int64_t seq_len = 0;
   int64_t c_z = 0;
   int64_t c_s = 0;
+  int64_t bsz = 1;
   validate_pair_and_seq_shapes(
-      z, s, seq_mask, pair_mask, has_single, &seq_len, &c_z, &c_s);
+      z, s, seq_mask, pair_mask, has_single, &seq_len, &c_z, &c_s, &bsz);
   const bool skip_tm = (static_cast<uint64_t>(op_flags) & AFM_PF_OP_SKIP_TRIMUL) != 0ULL;
   const int64_t eff_c_z_mid = (skip_tm || c_z == 0) ? 0 : c_z_mid;
   TORCH_CHECK(
@@ -1673,7 +1795,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> py_pairformer_fwd(
       c_z, eff_c_z_mid, c_s, /*c_m=*/0, h_tri, d_tri,
       has_single ? h_s : 0, has_single ? d_s : 0, /*h_msa=*/0, /*d_msa=*/0,
       tf, eps_norm, norm_has_offset, /*arch_id=*/0, /*has_dev=*/true, dev_idx);
-  afm_pf_set_vram_budget_bytes(&cfg, static_cast<uint64_t>(vram_budget_bytes));
+  const uint64_t lane_vram_budget =
+      (vram_budget_bytes > 0) ? static_cast<uint64_t>(vram_budget_bytes / bsz) : 0ULL;
+  afm_pf_set_vram_budget_bytes(&cfg, lane_vram_budget);
   set_cfg_single_trans_factor_if_asym(cfg, c_s, has_single ? single_trans_hidden : 0, tf);
   const AfmPfSizes sizes = query_sizes_checked(cfg);
   check_slab_and_ws(weight_slab, cublas_ws, sizes, dev_idx);
@@ -1690,12 +1814,22 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> py_pairformer_fwd(
       (mask_all_valid || (mask_sep_padded && has_seq_mask))
           ? at::Tensor{}
           : ensure_u8_mask(pair_mask, "pair_mask", dev_idx);
+  const bool has_pair_mask = pm_u8.defined() && pm_u8.numel() > 0;
+  const int64_t sm_lane_stride =
+      (has_seq_mask && bsz > 1 && sm_u8.dim() == 2 && sm_u8.size(0) == bsz) ? seq_len : 0;
+  const int64_t pm_lane_stride =
+      (has_pair_mask && bsz > 1 && pm_u8.dim() == 3 && pm_u8.size(0) == bsz)
+          ? (seq_len * seq_len)
+          : 0;
   const at::TensorOptions opts = z.options();
   const bool eff_save = save_for_bwd && (sizes.bwd_tape_bytes > 0ULL);
-  const uint64_t tape_bytes = eff_save ? sizes.bwd_tape_bytes : 0ULL;
+  const uint64_t lane_tape_stride =
+      eff_save ? compute_batched_tape_stride(sizes.bwd_tape_bytes, bsz) : 0ULL;
+  const uint64_t total_tape_bytes =
+      eff_save ? compute_batched_tape_total(lane_tape_stride, bsz) : 0ULL;
   at::Tensor s_out = has_single ? at::empty(s_exec.sizes(), s_exec.options()) : at::empty({0}, opts);
   at::Tensor z_out = at::empty(z.sizes(), opts);
-  at::Tensor tape = alloc_aligned_u8(opts, tape_bytes);
+  at::Tensor tape = alloc_aligned_u8(opts, total_tape_bytes);
   at::Tensor scratch = alloc_aligned_u8(opts, sizes.fwd_scratch_bytes);
   TORCH_CHECK(
       static_cast<uint64_t>(scratch.numel()) >= sizes.fwd_scratch_bytes,
@@ -1708,6 +1842,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> py_pairformer_fwd(
   at::Tensor extra_single_t;
   uint8_t extra_single_is_bf16 = 0u;
   if (has_extra_single_bias) {
+    TORCH_CHECK(
+        bsz == 1,
+        "extra_single_attn_bias is only supported for batch size 1, got B=",
+        bsz);
     TORCH_CHECK(has_single, "extra_single_attn_bias requires SINGLE_APB and non-empty s");
     extra_single_t = *extra_single_attn_bias;
     TORCH_CHECK(extra_single_t.is_cuda(), "extra_single_attn_bias must be a CUDA tensor");
@@ -1728,43 +1866,76 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> py_pairformer_fwd(
     extra_single_is_bf16 = (extra_single_t.scalar_type() == at::kBFloat16) ? 1u : 0u;
   }
 
-  AfmPfPairformerFwdArgsV2 args_v2{};
-  AfmPfPairformerFwdArgs& args = args_v2.base;
-  args.struct_bytes = static_cast<uint32_t>(
-      has_extra_single_bias ? sizeof(AfmPfPairformerFwdArgsV2) : sizeof(AfmPfPairformerFwdArgs));
-  args.cfg = cfg;
-  args.s_in = has_single ? s_exec.data_ptr() : nullptr;
-  args.s_out = has_single ? s_out.data_ptr() : nullptr;
-  args.z_in = z.data_ptr();
-  args.z_out = z_out.data_ptr();
-  args.seq_mask_u8 = sm_u8.defined() && sm_u8.numel() > 0 ? sm_u8.data_ptr<uint8_t>() : nullptr;
-  args.pair_mask_2d_u8 =
-      pm_u8.defined() && pm_u8.numel() > 0 ? pm_u8.data_ptr<uint8_t>() : nullptr;
-  args.slab = weight_slab.numel() > 0 ? weight_slab.data_ptr() : nullptr;
-  args.slab_bytes = static_cast<uint64_t>(weight_slab.numel());
-  args.scratch = scratch.numel() > 0 ? scratch.data_ptr() : nullptr;
-  args.scratch_bytes = static_cast<uint64_t>(scratch.numel());
-  args.cublas_ws = cublas_ws.numel() > 0 ? cublas_ws.data_ptr() : nullptr;
-  args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws.numel());
-  args.tape_out = (eff_save && tape.numel() > 0) ? tape.data_ptr() : nullptr;
-  args.tape_bytes = tape_bytes;
-  args.save_for_bwd = eff_save ? 1u : 0u;
-  args.flags = 0u;
-  if (has_extra_single_bias) {
-    args_v2.extra_single_attn_bias = extra_single_t.data_ptr();
-    args_v2.extra_single_bias_is_bf16 = extra_single_is_bf16;
+  const uint64_t z_lane_bytes =
+      static_cast<uint64_t>(seq_len) * static_cast<uint64_t>(seq_len) *
+      static_cast<uint64_t>(c_z) * static_cast<uint64_t>(z.element_size());
+  const uint64_t s_lane_bytes =
+      has_single
+          ? (static_cast<uint64_t>(seq_len) * static_cast<uint64_t>(c_s) *
+             static_cast<uint64_t>(s_exec.element_size()))
+          : 0ULL;
+  const uint8_t* z_in_base = static_cast<const uint8_t*>(z.data_ptr());
+  uint8_t* z_out_base = static_cast<uint8_t*>(z_out.data_ptr());
+  const uint8_t* s_in_base = has_single ? static_cast<const uint8_t*>(s_exec.data_ptr()) : nullptr;
+  uint8_t* s_out_base = has_single ? static_cast<uint8_t*>(s_out.data_ptr()) : nullptr;
+  const uint8_t* sm_base = has_seq_mask ? sm_u8.data_ptr<uint8_t>() : nullptr;
+  const uint8_t* pm_base = has_pair_mask ? pm_u8.data_ptr<uint8_t>() : nullptr;
+  uint8_t* tape_base = (eff_save && tape.numel() > 0) ? static_cast<uint8_t*>(tape.data_ptr()) : nullptr;
+  void* stream_ptr = current_stream_ptr(dev_idx);
+
+  for (int64_t b = 0; b < bsz; ++b) {
+    const uint64_t ub = static_cast<uint64_t>(b);
+    AfmPfPairformerFwdArgsV2 args_v2{};
+    AfmPfPairformerFwdArgs& args = args_v2.base;
+    args.struct_bytes = static_cast<uint32_t>(
+        has_extra_single_bias ? sizeof(AfmPfPairformerFwdArgsV2) : sizeof(AfmPfPairformerFwdArgs));
+    args.cfg = cfg;
+    args.s_in = has_single ? (s_in_base + ub * s_lane_bytes) : nullptr;
+    args.s_out = has_single ? (s_out_base + ub * s_lane_bytes) : nullptr;
+    args.z_in = z_in_base + ub * z_lane_bytes;
+    args.z_out = z_out_base + ub * z_lane_bytes;
+    args.seq_mask_u8 = has_seq_mask ? (sm_base + b * sm_lane_stride) : nullptr;
+    args.pair_mask_2d_u8 = has_pair_mask ? (pm_base + b * pm_lane_stride) : nullptr;
+    args.slab = weight_slab.numel() > 0 ? weight_slab.data_ptr() : nullptr;
+    args.slab_bytes = static_cast<uint64_t>(weight_slab.numel());
+    args.scratch = scratch.numel() > 0 ? scratch.data_ptr() : nullptr;
+    args.scratch_bytes = static_cast<uint64_t>(scratch.numel());
+    args.cublas_ws = cublas_ws.numel() > 0 ? cublas_ws.data_ptr() : nullptr;
+    args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws.numel());
+    args.tape_out = (tape_base != nullptr) ? (tape_base + ub * lane_tape_stride) : nullptr;
+    args.tape_bytes = eff_save ? sizes.bwd_tape_bytes : 0ULL;
+    args.save_for_bwd = eff_save ? 1u : 0u;
+    args.flags = 0u;
+    if (has_extra_single_bias) {
+      args_v2.extra_single_attn_bias = extra_single_t.data_ptr();
+      args_v2.extra_single_bias_is_bf16 = extra_single_is_bf16;
+    }
+    const int32_t rc = afm_pf_pairformer_fwd(
+        reinterpret_cast<const AfmPfPairformerFwdArgs*>(&args_v2), stream_ptr);
+    if (bsz > 1) {
+      TORCH_CHECK(
+          rc == AFM_PF_OK,
+          "afm_pf_pairformer_fwd failed at batch lane ",
+          b,
+          "/",
+          bsz,
+          " with status ",
+          rc,
+          " (",
+          afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
+          ")");
+    } else {
+      TORCH_CHECK(
+          rc == AFM_PF_OK,
+          "afm_pf_pairformer_fwd failed with status ",
+          rc,
+          " (",
+          afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
+          ")");
+    }
   }
-  const int32_t rc = afm_pf_pairformer_fwd(
-      reinterpret_cast<const AfmPfPairformerFwdArgs*>(&args_v2), current_stream_ptr(dev_idx));
-  TORCH_CHECK(
-      rc == AFM_PF_OK,
-      "afm_pf_pairformer_fwd failed with status ",
-      rc,
-      " (",
-      afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
-      ")");
   g_last_pf_tape_tier = eff_save ? static_cast<uint32_t>(sizes.reserved[0]) : 0u;
-  g_last_pf_tape_bytes = tape_bytes;
+  g_last_pf_tape_bytes = total_tape_bytes;
   return {s_out, z_out, tape};
 #else
   (void)extra_single_attn_bias;
@@ -2281,8 +2452,9 @@ std::tuple<at::Tensor, at::Tensor> py_pairformer_bwd(
   int64_t seq_len = 0;
   int64_t c_z = 0;
   int64_t c_s = 0;
+  int64_t bsz = 1;
   validate_pair_and_seq_shapes(
-      z, s, seq_mask, pair_mask, has_single, &seq_len, &c_z, &c_s);
+      z, s, seq_mask, pair_mask, has_single, &seq_len, &c_z, &c_s, &bsz);
   TORCH_CHECK(
       dz_out.sizes() == z.sizes(),
       "dz_out must match z shape ",
@@ -2311,16 +2483,20 @@ std::tuple<at::Tensor, at::Tensor> py_pairformer_bwd(
       c_z, eff_c_z_mid, c_s, /*c_m=*/0, h_tri, d_tri,
       has_single ? h_s : 0, has_single ? d_s : 0, /*h_msa=*/0, /*d_msa=*/0,
       tf, eps_norm, norm_has_offset, /*arch_id=*/0, /*has_dev=*/true, dev_idx);
-  afm_pf_set_vram_budget_bytes(&cfg, static_cast<uint64_t>(vram_budget_bytes));
+  const uint64_t lane_vram_budget =
+      (vram_budget_bytes > 0) ? static_cast<uint64_t>(vram_budget_bytes / bsz) : 0ULL;
+  afm_pf_set_vram_budget_bytes(&cfg, lane_vram_budget);
   set_cfg_single_trans_factor_if_asym(cfg, c_s, has_single ? single_trans_hidden : 0, tf);
   const AfmPfSizes sizes = query_sizes_checked(cfg);
   TORCH_CHECK(
       sizes.bwd_tape_bytes > 0ULL,
       "Native CUDA Pairformer backward unavailable for this configuration (bwd_tape_bytes == 0).");
+  const uint64_t lane_tape_stride = compute_batched_tape_stride(sizes.bwd_tape_bytes, bsz);
+  const uint64_t total_tape_bytes = compute_batched_tape_total(lane_tape_stride, bsz);
   TORCH_CHECK(
-      static_cast<uint64_t>(tape.numel()) >= sizes.bwd_tape_bytes,
+      static_cast<uint64_t>(tape.numel()) >= total_tape_bytes,
       "tape too small: need ",
-      sizes.bwd_tape_bytes,
+      total_tape_bytes,
       " bytes, got ",
       tape.numel());
   check_slab_and_ws(weight_slab, cublas_ws, sizes, dev_idx);
@@ -2337,6 +2513,13 @@ std::tuple<at::Tensor, at::Tensor> py_pairformer_bwd(
       (mask_all_valid || (mask_sep_padded && has_seq_mask))
           ? at::Tensor{}
           : ensure_u8_mask(pair_mask, "pair_mask", dev_idx);
+  const bool has_pair_mask = pm_u8.defined() && pm_u8.numel() > 0;
+  const int64_t sm_lane_stride =
+      (has_seq_mask && bsz > 1 && sm_u8.dim() == 2 && sm_u8.size(0) == bsz) ? seq_len : 0;
+  const int64_t pm_lane_stride =
+      (has_pair_mask && bsz > 1 && pm_u8.dim() == 3 && pm_u8.size(0) == bsz)
+          ? (seq_len * seq_len)
+          : 0;
   const at::TensorOptions opts = z.options();
   at::Tensor ds_in = has_single ? at::empty(s.sizes(), s.options()) : at::empty({0}, opts);
   at::Tensor dz_in = at::empty(z.sizes(), opts);
@@ -2345,35 +2528,68 @@ std::tuple<at::Tensor, at::Tensor> py_pairformer_bwd(
       static_cast<uint64_t>(scratch.numel()) >= sizes.bwd_scratch_bytes,
       "bwd_scratch allocation too small");
 
-  AfmPfPairformerBwdArgs args{};
-  args.struct_bytes = static_cast<uint32_t>(sizeof(AfmPfPairformerBwdArgs));
-  args.cfg = cfg;
-  args.ds_out = has_single ? ds_out.data_ptr() : nullptr;
-  args.dz_out = dz_out.data_ptr();
-  args.ds_in = has_single ? ds_in.data_ptr() : nullptr;
-  args.dz_in = dz_in.data_ptr();
-  args.seq_mask_u8 = sm_u8.defined() && sm_u8.numel() > 0 ? sm_u8.data_ptr<uint8_t>() : nullptr;
-  args.pair_mask_2d_u8 =
-      pm_u8.defined() && pm_u8.numel() > 0 ? pm_u8.data_ptr<uint8_t>() : nullptr;
-  args.slab = weight_slab.numel() > 0 ? weight_slab.data_ptr() : nullptr;
-  args.slab_bytes = static_cast<uint64_t>(weight_slab.numel());
-  args.tape_in = tape.numel() > 0 ? tape.data_ptr() : nullptr;
-  args.tape_bytes = static_cast<uint64_t>(tape.numel());
-  args.scratch = scratch.numel() > 0 ? scratch.data_ptr() : nullptr;
-  args.scratch_bytes = static_cast<uint64_t>(scratch.numel());
-  args.cublas_ws = cublas_ws.numel() > 0 ? cublas_ws.data_ptr() : nullptr;
-  args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws.numel());
-  args.flags = 0u;
-  const int32_t rc = afm_pf_pairformer_bwd(&args, current_stream_ptr(dev_idx));
-  TORCH_CHECK(
-      rc == AFM_PF_OK,
-      "afm_pf_pairformer_bwd failed with status ",
-      rc,
-      " (",
-      afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
-      ")");
+  const uint64_t z_lane_bytes =
+      static_cast<uint64_t>(seq_len) * static_cast<uint64_t>(seq_len) *
+      static_cast<uint64_t>(c_z) * static_cast<uint64_t>(z.element_size());
+  const uint64_t s_lane_bytes =
+      has_single
+          ? (static_cast<uint64_t>(seq_len) * static_cast<uint64_t>(c_s) *
+             static_cast<uint64_t>(s.element_size()))
+          : 0ULL;
+  const uint8_t* ds_out_base = has_single ? static_cast<const uint8_t*>(ds_out.data_ptr()) : nullptr;
+  const uint8_t* dz_out_base = static_cast<const uint8_t*>(dz_out.data_ptr());
+  uint8_t* ds_in_base = has_single ? static_cast<uint8_t*>(ds_in.data_ptr()) : nullptr;
+  uint8_t* dz_in_base = static_cast<uint8_t*>(dz_in.data_ptr());
+  const uint8_t* sm_base = has_seq_mask ? sm_u8.data_ptr<uint8_t>() : nullptr;
+  const uint8_t* pm_base = has_pair_mask ? pm_u8.data_ptr<uint8_t>() : nullptr;
+  const uint8_t* tape_base = tape.numel() > 0 ? static_cast<const uint8_t*>(tape.data_ptr()) : nullptr;
+  void* stream_ptr = current_stream_ptr(dev_idx);
+
+  for (int64_t b = 0; b < bsz; ++b) {
+    const uint64_t ub = static_cast<uint64_t>(b);
+    AfmPfPairformerBwdArgs args{};
+    args.struct_bytes = static_cast<uint32_t>(sizeof(AfmPfPairformerBwdArgs));
+    args.cfg = cfg;
+    args.ds_out = has_single ? (ds_out_base + ub * s_lane_bytes) : nullptr;
+    args.dz_out = dz_out_base + ub * z_lane_bytes;
+    args.ds_in = has_single ? (ds_in_base + ub * s_lane_bytes) : nullptr;
+    args.dz_in = dz_in_base + ub * z_lane_bytes;
+    args.seq_mask_u8 = has_seq_mask ? (sm_base + b * sm_lane_stride) : nullptr;
+    args.pair_mask_2d_u8 = has_pair_mask ? (pm_base + b * pm_lane_stride) : nullptr;
+    args.slab = weight_slab.numel() > 0 ? weight_slab.data_ptr() : nullptr;
+    args.slab_bytes = static_cast<uint64_t>(weight_slab.numel());
+    args.tape_in = (tape_base != nullptr) ? (tape_base + ub * lane_tape_stride) : nullptr;
+    args.tape_bytes = (bsz == 1) ? static_cast<uint64_t>(tape.numel()) : sizes.bwd_tape_bytes;
+    args.scratch = scratch.numel() > 0 ? scratch.data_ptr() : nullptr;
+    args.scratch_bytes = static_cast<uint64_t>(scratch.numel());
+    args.cublas_ws = cublas_ws.numel() > 0 ? cublas_ws.data_ptr() : nullptr;
+    args.cublas_ws_bytes = static_cast<uint64_t>(cublas_ws.numel());
+    args.flags = 0u;
+    const int32_t rc = afm_pf_pairformer_bwd(&args, stream_ptr);
+    if (bsz > 1) {
+      TORCH_CHECK(
+          rc == AFM_PF_OK,
+          "afm_pf_pairformer_bwd failed at batch lane ",
+          b,
+          "/",
+          bsz,
+          " with status ",
+          rc,
+          " (",
+          afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
+          ")");
+    } else {
+      TORCH_CHECK(
+          rc == AFM_PF_OK,
+          "afm_pf_pairformer_bwd failed with status ",
+          rc,
+          " (",
+          afm_pf_status_str(rc, cfg.arch_id, cfg.op_flags),
+          ")");
+    }
+  }
   g_last_pf_tape_tier = static_cast<uint32_t>(sizes.reserved[0]);
-  g_last_pf_tape_bytes = static_cast<uint64_t>(tape.numel());
+  g_last_pf_tape_bytes = total_tape_bytes;
   return {ds_in, dz_in};
 #else
   (void)seq_mask;
@@ -2467,7 +2683,8 @@ inline AfmEsmcConfig make_esmc_config(
     bool has_dev,
     int64_t dev_idx,
     int64_t op_flags = 0,
-    int64_t vram_budget_bytes = 0) {
+    int64_t vram_budget_bytes = 0,
+    int64_t seqlen_offset = 0) {
   AfmEsmcConfig cfg{};
   cfg.struct_bytes = static_cast<uint32_t>(sizeof(AfmEsmcConfig));
   cfg.arch_id = resolve_and_validate_esmc_arch_id(arch_id, has_dev, dev_idx);
@@ -2493,6 +2710,14 @@ inline AfmEsmcConfig make_esmc_config(
   if (vram_budget_bytes > 0) {
     cfg.reserved[0] = static_cast<uint64_t>(vram_budget_bytes);
   }
+  TORCH_CHECK(
+      seqlen_offset >= 0 &&
+          seqlen_offset <= static_cast<int64_t>(AFM_ESMC_MAX_ROPE_SEQLEN_OFFSET),
+      "seqlen_offset must be in [0, ",
+      AFM_ESMC_MAX_ROPE_SEQLEN_OFFSET,
+      "], got ",
+      seqlen_offset);
+  afm_esmc_set_rope_seqlen_offset(&cfg, static_cast<uint32_t>(seqlen_offset));
   return cfg;
 }
 
@@ -2923,7 +3148,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> py_esmc_fwd(
     bool x_out_is_fp32,
     int64_t op_flags = 0,
     int64_t vram_budget_bytes = 0,
-    int64_t arch_id = 0) {
+    int64_t arch_id = 0,
+    int64_t seqlen_offset = 0) {
   check_esmc_api_version();
   TORCH_CHECK(x_in.is_cuda() && x_in.dim() == 3, "x_in must be a 3D CUDA tensor [B, L, d_model]");
   const int64_t dev_idx = x_in.get_device();
@@ -2942,7 +3168,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> py_esmc_fwd(
       fp8_weight_mode, seq_id_kind, collect_all_hidden, save_for_bwd,
       residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias,
       x_in_f32, x_out_is_fp32, arch_id, /*has_dev=*/true, dev_idx,
-      op_flags, vram_budget_bytes);
+      op_flags, vram_budget_bytes, seqlen_offset);
   const AfmEsmcSizes sz = query_esmc_sizes_checked(cfg);
   TORCH_CHECK(static_cast<uint64_t>(weight_slab.numel()) >= sz.slab_bytes,
               "weight_slab too small: need ", sz.slab_bytes, ", got ", weight_slab.numel());
@@ -3028,7 +3254,8 @@ at::Tensor py_esmc_bwd(
     bool x_in_is_fp32,
     int64_t op_flags = 0,
     int64_t vram_budget_bytes = 0,
-    int64_t arch_id = 0) {
+    int64_t arch_id = 0,
+    int64_t seqlen_offset = 0) {
   check_esmc_api_version();
   TORCH_CHECK(dx_out.is_cuda() && dx_out.dim() == 3, "dx_out must be a 3D CUDA tensor [B, L, d_model]");
   const int64_t dev_idx = dx_out.get_device();
@@ -3048,7 +3275,7 @@ at::Tensor py_esmc_bwd(
       fp8_weight_mode, seq_id_kind, false, /*save_for_bwd=*/true,
       residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias,
       x_in_is_fp32, x_out_f32, arch_id, /*has_dev=*/true, dev_idx,
-      op_flags, vram_budget_bytes);
+      op_flags, vram_budget_bytes, seqlen_offset);
   const AfmEsmcSizes sz = query_esmc_sizes_checked(cfg);
   TORCH_CHECK(static_cast<uint64_t>(tape.numel()) >= sz.bwd_tape_bytes,
               "ESMC tape too small: need ", sz.bwd_tape_bytes, ", got ", tape.numel());
@@ -4319,10 +4546,14 @@ at::Tensor py_atom_swa_transformer_fwd(
     bool has_gate = false,
     bool mod_silu = false,
     bool zero_invalid_q = false,
-    bool rope_interleaved = false) {
+    bool rope_interleaved = false,
+    bool zero_invalid_attn_only = false) {
 #if defined(AFM_TORCH_HAS_CUDA) && defined(AFM_PF_OP_DIFF_QK_NORM)
   check_api_version();
   TORCH_CHECK(a.is_cuda(), "a must be a CUDA tensor");
+  TORCH_CHECK(
+      !(zero_invalid_q && zero_invalid_attn_only),
+      "zero_invalid_q and zero_invalid_attn_only cannot both be true");
   const int64_t dev_idx = a.get_device();
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev_idx));
   check_cuda_bf16(a, "a", dev_idx);
@@ -4489,6 +4720,7 @@ at::Tensor py_atom_swa_transformer_fwd(
       (mod_silu ? AFM_ATOM_IO_MOD_SILU : 0u) |
       (mask_batch ? AFM_ATOM_IO_MASK_BATCH : 0u) |
       (zero_invalid_q ? AFM_ATOM_IO_ZERO_QUERY : 0u) |
+      (zero_invalid_attn_only ? AFM_ATOM_IO_ZERO_ATTN_ONLY : 0u) |
       (rope_interleaved ? AFM_ATOM_IO_ROPE_INTERLEAVED : 0u);
   spec.rope_width = rope_width;
   const AfmPfAtomLayoutV2 lay = query_atom_v2_layout_checked(spec);
@@ -4540,6 +4772,7 @@ at::Tensor py_atom_swa_transformer_fwd(
       qk_norm ? 1u : 0u,
       mask_batch ? 1u : 0u,
       zero_invalid_q ? 1u : 0u);
+  afm_pf_swa_set_zero_invalid_attn_only(&args, zero_invalid_attn_only ? 1u : 0u);
 
   const int32_t rc = afm_pf_atom_swa_transformer_fwd(&args, current_stream_ptr(dev_idx));
   TORCH_CHECK(rc == AFM_PF_OK, "afm_pf_atom_swa_transformer_fwd failed with status ", rc);
@@ -4549,6 +4782,7 @@ at::Tensor py_atom_swa_transformer_fwd(
   (void)weight_slab; (void)cublas_ws; (void)op_flags; (void)n_blocks;
   (void)h_s; (void)d_s; (void)half_window; (void)single_trans_hidden; (void)eps_norm;
   (void)has_gate; (void)mod_silu; (void)zero_invalid_q; (void)rope_interleaved;
+  (void)zero_invalid_attn_only;
   TORCH_CHECK(
       false,
       "afm_pf_atom_swa_transformer_fwd unavailable in this build (requires Wave 11 core ABI)");
@@ -8000,7 +8234,8 @@ std::tuple<at::Tensor, at::Tensor> py_esmc_fwd_combine(
     bool combine_out_is_fp32,
     int64_t op_flags = 0,
     int64_t vram_budget_bytes = 0,
-    int64_t arch_id = 0) {
+    int64_t arch_id = 0,
+    int64_t seqlen_offset = 0) {
 #ifdef AFM_TORCH_HAS_CUDA
   auto comb_fn = resolve_esmc_fwd_combine();
   TORCH_CHECK(comb_fn != nullptr, "afm_esmc_fwd_combine unavailable in loaded core library");
@@ -8026,7 +8261,7 @@ std::tuple<at::Tensor, at::Tensor> py_esmc_fwd_combine(
       fp8_weight_mode, seq_id_kind, /*collect_all_hidden=*/false, /*save_for_bwd=*/false,
       residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias,
       x_in_f32, x_out_is_fp32, arch_id, /*has_dev=*/true, dev_idx,
-      op_flags, vram_budget_bytes);
+      op_flags, vram_budget_bytes, seqlen_offset);
   const AfmEsmcSizes sz = query_esmc_sizes_checked(cfg);
   TORCH_CHECK(static_cast<uint64_t>(weight_slab.numel()) >= sz.slab_bytes,
               "weight_slab too small: need ", sz.slab_bytes, ", got ", weight_slab.numel());
@@ -8089,7 +8324,7 @@ std::tuple<at::Tensor, at::Tensor> py_esmc_fwd_combine(
   (void)fp8_weight_mode; (void)seq_id_kind; (void)residue_scaling_factor;
   (void)rope_base; (void)ln_eps; (void)attn_ln_has_bias; (void)ffn_ln_has_bias;
   (void)x_out_is_fp32; (void)combine_out_is_fp32; (void)op_flags;
-  (void)vram_budget_bytes; (void)arch_id;
+  (void)vram_budget_bytes; (void)arch_id; (void)seqlen_offset;
   TORCH_CHECK(false, "ariax_formers torch bridge compiled without AFM_TORCH_HAS_CUDA");
   return {};
 #endif
@@ -8842,7 +9077,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("x_out_is_fp32"),
       py::arg("op_flags") = 0,
       py::arg("vram_budget_bytes") = 0,
-      py::arg("arch_id") = 0);
+      py::arg("arch_id") = 0,
+      py::arg("seqlen_offset") = 0);
   m.def(
       "afm_torch_esmc_bwd",
       &py_esmc_bwd,
@@ -8864,7 +9100,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("x_in_is_fp32"),
       py::arg("op_flags") = 0,
       py::arg("vram_budget_bytes") = 0,
-      py::arg("arch_id") = 0);
+      py::arg("arch_id") = 0,
+      py::arg("seqlen_offset") = 0);
   m.def("afm_torch_boltzgen_mini_trimul_fwd", &py_boltzgen_mini_trimul_fwd);
   m.def("afm_torch_boltzgen_miniformer_fwd", &py_boltzgen_miniformer_fwd);
   m.def("afm_torch_boltzgen_cond_trans_fwd", &py_boltzgen_cond_trans_fwd);
@@ -8954,7 +9191,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("has_gate") = false,
       py::arg("mod_silu") = false,
       py::arg("zero_invalid_q") = false,
-      py::arg("rope_interleaved") = false);
+      py::arg("rope_interleaved") = false,
+      py::arg("zero_invalid_attn_only") = false);
   m.def(
       "afm_torch_kabsch_align_fwd",
       &py_kabsch_align_fwd,
@@ -9382,7 +9620,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("combine_out_is_fp32"),
       py::arg("op_flags") = 0,
       py::arg("vram_budget_bytes") = 0,
-      py::arg("arch_id") = 0);
+      py::arg("arch_id") = 0,
+      py::arg("seqlen_offset") = 0);
   m.def(
       "afm_torch_eco_axial_rope3d_fwd",
       &py_eco_axial_rope3d_fwd,

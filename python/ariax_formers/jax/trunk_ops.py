@@ -123,29 +123,35 @@ _ALLOWED_PAIR_BLOCK_KEYS = frozenset(("tm_out", "tm_in", "ta_start", "ta_end"))
 _UNSUPPORTED_EVO_BLOCK_KEYS = frozenset(("opm", "msa_row", "msa_col", "msa_trans", "pair_trans"))
 _DEFAULT_RESIDENT_MODELS = 5
 _EXPECTED_CORE_API_VERSION = 3
-_XLA_ALIGN_PAD_BYTES = 256  # TC2_CACHE_ALIGN slack for 128B-aligned XLA 0.5.3 internal temps.
+_XLA_ALIGN_PAD_BYTES = 256  # TC2_CACHE_ALIGN slack for 128B-aligned XLA (< 0.6.2) internal temps.
 
 
-def _parse_major_minor(version: str | None) -> tuple[int, int] | None:
+def _parse_version_tuple(version: str | None) -> tuple[int, int, int] | None:
     if not isinstance(version, str):
         return None
     parts = version.strip().split(".")
     if len(parts) < 2:
         return None
     out: list[int] = []
-    for part in parts[:2]:
+    for idx, part in enumerate(parts[:3]):
         digits = "".join(itertools.takewhile(str.isdigit, part))
         if not digits:
-            return None
-        out.append(int(digits))
-    return out[0], out[1]
+            if idx < 2:
+                return None
+            out.append(0)
+        else:
+            out.append(int(digits))
+    while len(out) < 3:
+        out.append(0)
+    return out[0], out[1], out[2]
 
 
 def _jaxlib_needs_align_pad() -> bool:
-    """Return True only when running on jaxlib < 0.6 (128B XLA internal-temp workaround).
+    """Return True only when running on jaxlib < 0.6.2 (0.5.x–0.6.1 128B XLA internal-temp workaround).
 
-    On jaxlib >= 0.6, XLA honors 256B top-level buffer alignment natively, so adding
-    +256B slack to traced weight slabs causes slice_evo_slab_blocks() to reject them.
+    XLA GPU internal allocation alignment was 128B in jaxlib 0.5.x–0.6.1 and changed
+    to 256B starting in jaxlib 0.6.2, so adding +256B slack to traced weight slabs on
+    jaxlib >= 0.6.2 is unnecessary and causes slice_evo_slab_blocks() to reject them.
     Override explicitly via AFM_SLAB_ALIGN_PAD=0|1.
     """
     override = os.environ.get("AFM_SLAB_ALIGN_PAD", "").strip().lower()
@@ -161,9 +167,9 @@ def _jaxlib_needs_align_pad() -> bool:
             ver = object.__getattribute__(mod, "__dict__").get("__version__")
         except Exception:
             ver = None
-        mm = _parse_major_minor(ver)
-        if mm is not None:
-            return mm < (0, 6)
+        vt = _parse_version_tuple(ver)
+        if vt is not None:
+            return vt < (0, 6, 2)
     return False
 
 
@@ -176,9 +182,9 @@ def _is_in_jax_trace() -> bool:
 
 
 def _slab_pad_bytes(args: Sequence[Any]) -> int:
-    """Pad weight slabs by 256B only when tracing inside JIT/vmap on jaxlib < 0.6.
+    """Pad weight slabs by 256B only when tracing inside JIT/vmap on jaxlib < 0.6.2 (0.5.x–0.6.1).
 
-    Eager/host-packed slabs and jaxlib >= 0.6 traced slabs allocate exact-size
+    Eager/host-packed slabs and jaxlib >= 0.6.2 traced slabs allocate exact-size
     256B-aligned top-level GPU buffers so zero-copy slicing and MXFP8 prep stay exact.
     """
     return (
@@ -1402,46 +1408,59 @@ def release_external_tape_pool(
     slot: int | None = None,
     cc: tuple[int, int] | None = None,
     device_ordinal: int | None = None,
+    clear_jax_caches: bool = True,
 ) -> None:
-    """Explicitly release one external tape slot (or all slots on all devices)."""
-    import contextlib
+    """Explicitly release one external tape slot (or all slots on all devices).
 
+    Releasing a slot increments its native VMM epoch so stale captured graphs and
+    compiled executables fail closed. ``clear_jax_caches=True`` (default) clears
+    JAX's in-memory compilation cache via ``jax.clear_caches()`` automatically
+    once all slot locks are released; pass ``clear_jax_caches=False`` only at
+    teardown or when managing caches manually. Callers that retain compiled
+    executable handles externally (for example ``jax.jit(...).lower(...).compile()``
+    or custom executable caches) must discard and rebuild them after release.
+    """
     lib, arch_tag, dev_ord = ensure_trunk_registered(cc=cc, device_ordinal=device_ordinal, cmdbuf=False)
-    if slot is None:
-        with _EXT_TAPE_SLOT_CREATE_LOCK:
-            sorted_states = [st for _, st in sorted(_EXT_TAPE_SLOT_STATES.items())]
-        with contextlib.ExitStack() as stack:
-            for st_obj in sorted_states:
-                stack.enter_context(st_obj.lock)
-            for st_obj in sorted_states:
-                st_obj.in_release = True
-                st_obj.gen += 1
-            try:
-                if hasattr(lib, "tc2_trunk_ext_tape_release_all"):
-                    st = int(lib.tc2_trunk_ext_tape_release_all())
-                    if st != trunk_build.TC2_OK:
-                        raise RuntimeError(f"tc2_trunk_ext_tape_release_all failed: status={st}")
-                with _EXT_TAPE_LOCK:
-                    _EXT_TAPE_LAST_ADDR.clear()
-            finally:
-                for st_obj in sorted_states:
-                    st_obj.in_release = False
-    else:
+    if slot is not None:
         _validate_ext_abi_args(dev_ord, slot)
-        key = (str(arch_tag), int(dev_ord), int(slot))
-        state = _get_ext_slot_state(key)
-        with state.lock:
-            state.in_release = True
-            state.gen += 1
-            try:
-                if hasattr(lib, "tc2_trunk_ext_tape_release"):
-                    st = int(lib.tc2_trunk_ext_tape_release(int(dev_ord), int(slot)))
-                    if st != trunk_build.TC2_OK:
-                        raise RuntimeError(f"tc2_trunk_ext_tape_release failed: status={st}")
-                with _EXT_TAPE_LOCK:
-                    _EXT_TAPE_LAST_ADDR.pop(key, None)
-            finally:
-                state.in_release = False
+    try:
+        if slot is None:
+            with _EXT_TAPE_SLOT_CREATE_LOCK:
+                sorted_states = [st for _, st in sorted(_EXT_TAPE_SLOT_STATES.items())]
+            with contextlib.ExitStack() as stack:
+                for st_obj in sorted_states:
+                    stack.enter_context(st_obj.lock)
+                for st_obj in sorted_states:
+                    st_obj.in_release = True
+                    st_obj.gen += 1
+                try:
+                    if hasattr(lib, "tc2_trunk_ext_tape_release_all"):
+                        st = int(lib.tc2_trunk_ext_tape_release_all())
+                        if st != trunk_build.TC2_OK:
+                            raise RuntimeError(f"tc2_trunk_ext_tape_release_all failed: status={st}")
+                    with _EXT_TAPE_LOCK:
+                        _EXT_TAPE_LAST_ADDR.clear()
+                finally:
+                    for st_obj in sorted_states:
+                        st_obj.in_release = False
+        else:
+            key = (str(arch_tag), int(dev_ord), int(slot))
+            state = _get_ext_slot_state(key)
+            with state.lock:
+                state.in_release = True
+                state.gen += 1
+                try:
+                    if hasattr(lib, "tc2_trunk_ext_tape_release"):
+                        st = int(lib.tc2_trunk_ext_tape_release(int(dev_ord), int(slot)))
+                        if st != trunk_build.TC2_OK:
+                            raise RuntimeError(f"tc2_trunk_ext_tape_release failed: status={st}")
+                    with _EXT_TAPE_LOCK:
+                        _EXT_TAPE_LAST_ADDR.pop(key, None)
+                finally:
+                    state.in_release = False
+    finally:
+        if clear_jax_caches and hasattr(jax, "clear_caches"):
+            jax.clear_caches()
 
 
 def _split_epoch_i32(epoch: int) -> tuple[np.int32, np.int32]:

@@ -2008,6 +2008,7 @@
     "colabdesign.af.alphafold.model.modules",
     "colabdesign.af.alphafold.model.modules_multimer",
     "custom_design.colabdesign.af.model",
+    "src.custom_design.colabdesign.af.model",
     "mber.models.colabdesign.model",
     "mber.models.alphafold.model.model",
     "mber.models.alphafold.model.modules",

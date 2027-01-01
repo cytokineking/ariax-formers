@@ -54,6 +54,12 @@ class _FakeArray:
             return _FakeArray(self.shape[1:], self.dtype)
         return self
 
+    def __add__(self, other):
+        return _FakeArray(self.shape, self.dtype)
+
+    def __truediv__(self, other):
+        return _FakeArray(self.shape, self.dtype)
+
     def __sub__(self, other):
         return self
 
@@ -131,6 +137,8 @@ def _make_fake_jax_modules():
     fake_jnp.bool_ = "bool"
     fake_jnp.asarray = lambda x, dtype=None: x if isinstance(x, _FakeArray) else _FakeArray(np.asarray(x).shape, str(dtype or np.asarray(x).dtype))
     fake_jnp.zeros = lambda shape, dtype="float32": _FakeArray(tuple(shape), str(dtype))
+    fake_jnp.maximum = lambda a, b: a
+    fake_jnp.einsum = lambda eq, a, b: _FakeArray(a.shape[:-1] + (b.shape[-1],), getattr(a, "dtype", "bfloat16"))
 
     fake_jax = types.ModuleType("jax")
     fake_jax.numpy = fake_jnp
@@ -174,6 +182,15 @@ _FakeJVPTracer.__name__ = "JVPTracer"
 
 class _FakeDynamicJaxprTracer:
     __module__ = "jax._src.interpreters.partial_eval"
+
+    def __init__(self, shape: tuple[int, ...] | None = None, dtype: str = "bfloat16") -> None:
+        if shape is not None:
+            self.shape = tuple(int(d) for d in shape)
+            self.ndim = len(self.shape)
+            self.dtype = dtype
+
+    def astype(self, dt):
+        return _FakeDynamicJaxprTracer(getattr(self, "shape", None), str(dt))
 
 
 _FakeDynamicJaxprTracer.__name__ = "DynamicJaxprTracer"
@@ -465,10 +482,15 @@ def test_coarse_evo_extra_template_adapters_and_eligibility(monkeypatch: pytest.
             prepacked_slab=extra_slab, extra_mask_proven_empty=True, caps=CAPS_T0_ONLY,
         ) is None
 
-    # TemplatePairStack: accepts multimer N_tmpl=2, L=16, C_t=64, num_blocks=2; declines monomer / bad C_t / missing LN.
+    # TemplatePairStack: accepts multimer N_tmpl=2, L=16, C_t=64, num_blocks=2 -> (L, L, 128); declines monomer / bad C_t / missing LN.
+    tmpl_tail = (
+        _FakeArray((64, 128), "bfloat16"),
+        _FakeArray((128,), "bfloat16"),
+    )
     tmpl_slab = (
         _FakeArray((2 * tmpl.BF16_BLOCK_STRIDE,), "bfloat16"),
         _FakeArray((2 * tmpl.F32_BLOCK_STRIDE + 2 * tmpl.C_T,), "float32"),
+        tmpl_tail,
     )
     tmpl_acts = _FakeArray((2, 16, 16, 64), "bfloat16")
     pad_2d = _FakeArray((16, 16), "float32")
@@ -484,7 +506,7 @@ def test_coarse_evo_extra_template_adapters_and_eligibility(monkeypatch: pytest.
             safe_key=_FakeSafeKey(), use_dropout=False, skip_all_dropout=True,
             prepacked_slab=tmpl_slab, caps=CAPS_FBC8_V2,
         )
-        assert tout.shape == (2, 16, 16, 64)
+        assert tout.shape == (16, 16, 128)
         # Monomer (ta_first=True / has_tail=False) declines.
         assert b.try_run_native_template_stack(
             tmpl_acts, seq_mask, pad_2d,
@@ -504,7 +526,7 @@ def test_coarse_evo_extra_template_adapters_and_eligibility(monkeypatch: pytest.
             tmpl_acts, seq_mask, pad_2d,
             template_config=tmpl_cfg, global_config=gc,
             safe_key=_FakeSafeKey(), use_dropout=False, skip_all_dropout=True,
-            prepacked_slab=(tmpl_slab[0], _FakeArray((2 * tmpl.F32_BLOCK_STRIDE,), "float32")),
+            prepacked_slab=(tmpl_slab[0], _FakeArray((2 * tmpl.F32_BLOCK_STRIDE,), "float32"), tmpl_tail),
             caps=CAPS_FBC8_V2,
         ) is None
         # Legacy fbc7 declines.
@@ -519,7 +541,7 @@ def test_coarse_evo_extra_template_adapters_and_eligibility(monkeypatch: pytest.
             tmpl_acts, seq_mask, pad_2d,
             template_config=tmpl_cfg, global_config=gc,
             safe_key=_FakeSafeKey(), use_dropout=False, skip_all_dropout=True,
-            prepacked_slab=(_FakeJVPTracer(), tmpl_slab[1]), caps=CAPS_FBC8_V2,
+            prepacked_slab=(_FakeJVPTracer(), tmpl_slab[1], tmpl_tail), caps=CAPS_FBC8_V2,
         ) is None
 
 
@@ -1054,26 +1076,36 @@ def test_audit11_staged_grad_jit_guards_and_extra_scope_guard(monkeypatch: pytes
         ) == ("z_g", None)
 
         tmpl_act0 = tmpl_acts[0]
+        dyn_tmpl_slab = (
+            dyn_slab[0],
+            dyn_slab[1],
+            (_FakeDynamicJaxprTracer((64, 128)), _FakeDynamicJaxprTracer((128,))),
+        )
+        jvp_tmpl_slab = (
+            jvp_slab[0],
+            jvp_slab[1],
+            (_FakeArray((64, 128), "bfloat16"), _FakeArray((128,), "bfloat16")),
+        )
         assert b.template_stack(tmpl_act0, pair_mask, dyn_slab[0], dyn_slab[1], rng_tmpl, False, num_blocks=2, caps=CAPS_FBC8_V2) is tmpl_act0
         assert b.template_stack(tmpl_act0, pair_mask, jvp_slab[0], jvp_slab[1], rng_tmpl, False, num_blocks=2, caps=CAPS_FBC8_V2) is None
         assert b.try_run_native_template_stack(
             tmpl_acts, seq_mask, pair_mask,
             template_config=tmpl_cfg, global_config=gc,
             safe_key=_FakeSafeKey(), use_dropout=False, skip_all_dropout=True,
-            prepacked_slab=dyn_slab, caps=CAPS_FBC8_V2,
-        ).shape == (2, 16, 16, 64)
+            prepacked_slab=dyn_tmpl_slab, caps=CAPS_FBC8_V2,
+        ).shape == (16, 16, 128)
         assert b.try_run_native_template_stack(
             tmpl_acts, seq_mask, pair_mask,
             template_config=tmpl_cfg, global_config=gc,
             safe_key=_FakeSafeKey(), use_dropout=False, skip_all_dropout=True,
-            prepacked_slab=jvp_slab, caps=CAPS_FBC8_V2,
+            prepacked_slab=jvp_tmpl_slab, caps=CAPS_FBC8_V2,
         ) is None
         assert b.try_run_native_template_stack(
             tmpl_acts, seq_mask, pair_mask,
             template_config=tmpl_cfg, global_config=gc,
             safe_key=_FakeSafeKey(), use_dropout=False, skip_all_dropout=True,
-            prepacked_slab=dyn_slab, caps=CAPS_FBC8_V2, weights_proven_frozen=True,
-        ).shape == (2, 16, 16, 64)
+            prepacked_slab=dyn_tmpl_slab, caps=CAPS_FBC8_V2, weights_proven_frozen=True,
+        ).shape == (16, 16, 128)
 
     # 3. _af2_common._TraceMeta.slabs_proven_frozen helper.
     assert _af2_common._current_slabs_proven_frozen() is False
@@ -1159,8 +1191,18 @@ def test_audit12_template_rng_key_derivation_parity(monkeypatch: pytest.MonkeyPa
     fake_jnp.uint32 = np.uint32
     fake_jnp.uint8 = np.uint8
     fake_jnp.bool_ = np.bool_
-    fake_jnp.asarray = lambda x, dtype=None: x if isinstance(x, _FakeArray) else np.asarray(x, dtype=dtype)
-    fake_jnp.zeros = lambda shape, dtype=np.float32: np.zeros(shape, dtype=dtype)
+    fake_jnp.asarray = (
+        lambda x, dtype=None: x
+        if isinstance(x, _FakeArray)
+        else (_FakeArray(np.asarray(x).shape, "bfloat16") if dtype == "bfloat16" else np.asarray(x, dtype=dtype))
+    )
+    fake_jnp.zeros = (
+        lambda shape, dtype=np.float32: _FakeArray(tuple(shape), "bfloat16")
+        if dtype == "bfloat16"
+        else np.zeros(shape, dtype=dtype)
+    )
+    fake_jnp.maximum = lambda a, b: a
+    fake_jnp.einsum = lambda eq, a, b: _FakeArray(a.shape[:-1] + (b.shape[-1],), getattr(a, "dtype", "bfloat16"))
     fake_jnp.stack = lambda xs, axis=0: np.stack(xs, axis=axis)
 
     fake_jax = types.ModuleType("jax")
@@ -1204,6 +1246,7 @@ def test_audit12_template_rng_key_derivation_parity(monkeypatch: pytest.MonkeyPa
     tmpl_slab = (
         _FakeArray((2 * tmpl.BF16_BLOCK_STRIDE,), "bfloat16"),
         _FakeArray((2 * tmpl.F32_BLOCK_STRIDE + 2 * tmpl.C_T,), "float32"),
+        (_FakeArray((64, 128), "bfloat16"), _FakeArray((128,), "bfloat16")),
     )
     seq_mask = _FakeArray((8,), "float32")
     pad_2d = _FakeArray((8, 8), "float32")
@@ -1235,15 +1278,20 @@ def test_audit12_template_rng_key_derivation_parity(monkeypatch: pytest.MonkeyPa
                         safe_key=_FakeSafeKey(root_key), use_dropout=True, skip_all_dropout=False,
                         prepacked_slab=tmpl_slab, caps=CAPS_FBC8_V2,
                     )
-                    assert out.shape == (nt, 8, 8, 64)
+                    assert out.shape == (8, 8, 128)
                     got = np.stack(captured_keys, axis=0)
                     assert got.shape == (nt, 2, 20, 2)
                     assert np.array_equal(got[:, :, 1:5, :], expected), f"RNG mismatch for T={nt}"
     finally:
+        jax_pkg = sys.modules.get("ariax_formers.jax")
         if had_prng_pack:
             sys.modules["ariax_formers.jax.prng_pack"] = orig_prng_pack
+            if jax_pkg is not None:
+                setattr(jax_pkg, "prng_pack", orig_prng_pack)
         else:
             sys.modules.pop("ariax_formers.jax.prng_pack", None)
+            if jax_pkg is not None and hasattr(jax_pkg, "prng_pack"):
+                delattr(jax_pkg, "prng_pack")
 
 
 def test_p2_structure_module_fused_ln_declines_without_cap_bit(monkeypatch: pytest.MonkeyPatch) -> None:

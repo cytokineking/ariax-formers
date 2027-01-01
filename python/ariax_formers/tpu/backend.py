@@ -240,6 +240,8 @@ def _make_trimul_op() -> _LazyTpuOp:
             "s2_mosaic": ("ariax_formers.tpu._pallas_trimul_mosaic", "pallas_trimul_s2_mosaic"),
             "select_tiles": ("ariax_formers.tpu._pallas_trimul_mosaic", "select_trimul_mosaic_tiles"),
             "allowed_channels": ("ariax_formers.tpu._pallas_trimul_mosaic", "TRIMUL_MOSAIC_ALLOWED_CHANNELS"),
+            "get_stats": ("ariax_formers.tpu._pallas_trimul_mosaic", "get_trimul_mosaic_stats"),
+            "reset_stats": ("ariax_formers.tpu._pallas_trimul_mosaic", "reset_trimul_mosaic_stats"),
             "resolve_b7_alg": ("ariax_formers.tpu._tpu_trimul_resident", "_resolve_resident_b7_alg"),
             "select_resident_plan": ("ariax_formers.tpu._tpu_trimul_resident", "select_trimul_resident_plan"),
         },
@@ -672,6 +674,20 @@ def reset_af3_dispatch_stats() -> None:
     with _AF3_DISPATCH_LOCK:
         for k in _AF3_DISPATCH_STATS:
             _AF3_DISPATCH_STATS[k] = 0
+
+
+def get_trimul_mosaic_stats() -> dict[str, int]:
+    """Return snapshot of per-path ``pallas_trimul_3stage`` Python trace/dispatch counters."""
+    from ariax_formers.tpu import _pallas_trimul_mosaic  # noqa: PLC0415
+
+    return _pallas_trimul_mosaic.get_trimul_mosaic_stats()
+
+
+def reset_trimul_mosaic_stats() -> None:
+    """Zero all per-path ``pallas_trimul_3stage`` Python trace/dispatch counters."""
+    from ariax_formers.tpu import _pallas_trimul_mosaic  # noqa: PLC0415
+
+    _pallas_trimul_mosaic.reset_trimul_mosaic_stats()
 
 
 def _af3_ops_enabled(env: Mapping[str, str] | None = None) -> bool:

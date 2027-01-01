@@ -42,6 +42,7 @@ extern "C" {
 #define AFM_ESMC_MAX_LAYERS 128u
 #define AFM_ESMC_MAX_BATCH 256u
 #define AFM_ESMC_MAX_L 8192u
+#define AFM_ESMC_MAX_ROPE_SEQLEN_OFFSET (1u << 23)
 #define AFM_ESMC_CUBLAS_WS_BYTES (32ULL << 20)
 
 /* Canonical ESMC & ESM2 model presets (d_model, n_heads, head_dim=64, n_layers, ff_hidden). */
@@ -97,6 +98,7 @@ typedef enum AfmEsmcSeqIdKind {
 
 /* Capability bitmask returned by afm_esmc_capabilities_v2(). */
 #define AFM_ESMC_CAP_KEY_MASK_U8 (1ULL << 0)
+#define AFM_ESMC_CAP_ROPE_SEQLEN_OFFSET (1ULL << 1)
 
 /* Weight storage / GEMM precision policy. */
 typedef enum AfmEsmcFp8Mode {
@@ -149,7 +151,7 @@ typedef struct AfmEsmcConfig {
   uint8_t x_in_is_fp32;              /* +54 0=BF16, 1=FP32 input residual stream. */
   uint8_t x_out_is_fp32;             /* +55 0=BF16, 1=FP32 output/all_hidden stream. */
   uint64_t op_flags;                 /* +56 Orthogonal AFM_ESMC_FLAG_* bits (default 0). */
-  uint64_t reserved[4];              /* +64 reserved[0]=vram_budget_bytes (only if TAPE_AUTO), [1..3] must be 0. */
+  uint64_t reserved[4];              /* +64 reserved[0]=vram_budget_bytes (only if TAPE_AUTO), [1]=optional uint32_t rope_seqlen_offset (0 default; <= AFM_ESMC_MAX_ROPE_SEQLEN_OFFSET), [2..3] must be 0. */
 } AfmEsmcConfig;
 
 /* Deterministic 256B-aligned allocation sizing result (88 bytes, align 8). */
@@ -270,16 +272,36 @@ typedef struct AfmEsmcBwdArgs {
   uint32_t _pad1;          /* +196 Must be 0. */
 } AfmEsmcBwdArgs;
 
+/* These helpers have no callers when the header is checked as a standalone C file. */
+#if defined(__GNUC__) || defined(__clang__)
+#define AFM_ESMC_INLINE static inline __attribute__((__unused__))
+#else
+#define AFM_ESMC_INLINE static inline
+#endif
+
 /* Inline helpers for optional TAPE_AUTO VRAM budget (stored in cfg.reserved[0]). */
-static inline void afm_esmc_set_vram_budget_bytes(AfmEsmcConfig* cfg, uint64_t budget_bytes) {
+AFM_ESMC_INLINE void afm_esmc_set_vram_budget_bytes(AfmEsmcConfig* cfg, uint64_t budget_bytes) {
   if (cfg) {
     cfg->reserved[0] = budget_bytes;
   }
 }
 
-static inline uint64_t afm_esmc_get_vram_budget_bytes(const AfmEsmcConfig* cfg) {
+AFM_ESMC_INLINE uint64_t afm_esmc_get_vram_budget_bytes(const AfmEsmcConfig* cfg) {
   return cfg ? cfg->reserved[0] : 0ULL;
 }
+
+/* Inline helpers for optional RoPE position offset (stored in cfg.reserved[1]). */
+AFM_ESMC_INLINE void afm_esmc_set_rope_seqlen_offset(AfmEsmcConfig* cfg, uint32_t offset) {
+  if (cfg) {
+    cfg->reserved[1] = (uint64_t)offset;
+  }
+}
+
+AFM_ESMC_INLINE uint32_t afm_esmc_get_rope_seqlen_offset(const AfmEsmcConfig* cfg) {
+  return cfg ? (uint32_t)cfg->reserved[1] : 0u;
+}
+
+#undef AFM_ESMC_INLINE
 
 /* Exported C-ABI entrypoints. */
 AFM_ESMC_EXPORT uint32_t afm_esmc_api_version(void);

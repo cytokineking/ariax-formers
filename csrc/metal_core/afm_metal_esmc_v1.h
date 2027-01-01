@@ -121,12 +121,33 @@ AFM_METAL_ESMC_SA(offsetof(AfmMetalEsmcStackDescV1, s_combine_w0) == 232u,
 AFM_METAL_ESMC_SA(offsetof(AfmMetalEsmcStackDescV1, workspace) == 240u,
                   "AfmMetalEsmcStackDescV1.workspace must be at byte 240");
 
+typedef struct AfmMetalEsmcCombineLnOptV1 {
+  uint32_t struct_size;    /* sizeof(AfmMetalEsmcCombineLnOptV1) == 64 */
+  uint32_t post_final_ln;  /* 1 => accumulate final layer (n_blocks-1) AFTER final_ln */
+  float    ln_eps;         /* <= 0 => desc->eps */
+  uint32_t reserved;
+  AfmMetalSpanV1 ln_g;     /* [C] FP32 optional; if buffer != NULL apply LN before combine */
+  AfmMetalSpanV1 ln_b;     /* [C] FP32 optional; requires ln_g.buffer != NULL */
+} AfmMetalEsmcCombineLnOptV1;
+
+AFM_METAL_ESMC_SA(sizeof(AfmMetalEsmcCombineLnOptV1) == 64u,
+                  "AfmMetalEsmcCombineLnOptV1 must be 64 bytes");
+AFM_METAL_ESMC_SA(offsetof(AfmMetalEsmcCombineLnOptV1, ln_g) == 16u,
+                  "AfmMetalEsmcCombineLnOptV1.ln_g must be at byte 16");
+AFM_METAL_ESMC_SA(offsetof(AfmMetalEsmcCombineLnOptV1, ln_b) == 40u,
+                  "AfmMetalEsmcCombineLnOptV1.ln_b must be at byte 40");
+
 AFM_METAL_API uint64_t afm_metal_esmc_workspace_bytes_v1(
     const AfmMetalEsmcStackDescV1* desc);
 
 AFM_METAL_API AfmMetalStatusV1 afm_metal_esmc_stack_v1(
     void* mtl_command_encoder,
     const AfmMetalEsmcStackDescV1* desc);
+
+AFM_METAL_API AfmMetalStatusV1 afm_metal_esmc_stack_combine_ln_v1(
+    void* mtl_command_encoder,
+    const AfmMetalEsmcStackDescV1* desc,
+    const AfmMetalEsmcCombineLnOptV1* combine_ln_opt);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -898,7 +898,7 @@ FAMILY_SPECS: dict[str, FamilySpec] = {
                 contract_key="esmfold2.atom_swa",
                 expected_op="atom_swa_transformer_fwd",
                 disposition="native_candidate",
-                notes="Wave 2 Layer-2 adapter: packed Wqkv/w_up/w_down + parameterless functional qk_norm; supports 2-tuple (cos, sin) and unpadded 5-tuple attention_params (padded 5-tuple declines with swa_padded_varlen_unsupported).",
+                notes="Wave 2 Layer-2 adapter: packed Wqkv/w_up/w_down + parameterless functional qk_norm; supports 2-tuple (cos, sin), unpadded 5-tuple, and prefix-valid tail-padded 5-tuple attention_params (non-prefix/hole padded 5-tuple declines with swa_nonprefix_varlen_unsupported).",
             ),
             TargetClassSpec(
                 module_path="esm.models.esmfold2.model",
@@ -1539,6 +1539,7 @@ FAMILY_SPECS: dict[str, FamilySpec] = {
             "colabdesign.af.alphafold.model.modules",
             "colabdesign.af.alphafold.model.modules_multimer",
             "custom_design.colabdesign.af.model",
+            "src.custom_design.colabdesign.af.model",
             "mber.models.colabdesign.model",
             "mber.models.alphafold.model.model",
             "mber.models.alphafold.model.modules",

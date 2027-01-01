@@ -206,30 +206,27 @@ def host_native_accel_detected(tool: str, backend: str) -> tuple[bool, str]:
 def startup_banner_enabled(*, stream: Any = None) -> bool:
     """Return True when the once-per-process startup banner should be emitted.
 
-    Suppressed by ``AFM_DISABLE=1``, ``AFM_NO_BANNER=1``, ``AFM_QUIET=1``,
-    ``AFM_BANNER=0``, or non-zero distributed rank (``LOCAL_RANK`` / ``RANK``).
-    Defaults to TTY-only (``sys.stderr.isatty()``) unless ``AFM_BANNER=1``
-    explicitly forces output on non-TTY streams.
+    Enabled by default on both TTY and non-TTY stderr streams (ANSI color is
+    still TTY-only) so batch and GPU job logs confirm the active accelerator
+    once per process without ANSI escape noise. Suppressed by ``AFM_DISABLE=1``,
+    ``AFM_NO_BANNER=1``, ``AFM_QUIET=1``, ``AFM_BANNER=0``, or non-zero
+    distributed rank (``LOCAL_RANK`` / ``RANK``).
     """
+    _ = stream
     if afm_env.is_disabled():
         return False
     if afm_env.get_env_bool("AFM_NO_BANNER", default=False):
         return False
     if afm_env.get_env_bool("AFM_QUIET", default=False):
         return False
-    raw_banner = afm_env.get_env_raw("AFM_BANNER", default=None)
     for rank_var in ("LOCAL_RANK", "RANK"):
         rank_val = afm_env.get_env_raw(rank_var, default="")
         if rank_val and rank_val.strip() != "0":
             return False
+    raw_banner = afm_env.get_env_raw("AFM_BANNER", default=None)
     if raw_banner is not None and raw_banner.strip() != "":
         return afm_env.get_env_bool("AFM_BANNER", default=False)
-    target = sys.stderr if stream is None else stream
-    isatty = getattr(target, "isatty", None)
-    try:
-        return bool(callable(isatty) and isatty())
-    except Exception:
-        return False
+    return True
 
 
 def _stream_supports_utf8(stream: Any) -> bool:
@@ -263,7 +260,7 @@ def format_startup_banner(
     try:
         from ariax_formers import __version__ as pkg_version
     except Exception:
-        pkg_version = "1.1.0"
+        pkg_version = "unknown"
     label = _display_backend_name(backend)
     det = str(details or "").strip()
     prec = configured_precision()
@@ -632,6 +629,9 @@ def is_plugin_eligible_for_backend(
     if req in ("metal", "tpu"):
         return _check_backend(req)
     if req == "auto":
+        # Only TPU can exclude an MPS-capable PyTorch plugin in auto mode.
+        if norm_plugin in MPS_CAPABLE_PLUGINS and not afm_env.has_tpu_runtime_hint():
+            return True, "ok"
         eff = select_af2_backend(requested="auto", cuda_fallback=None)
         if eff is not None:
             return _check_backend(backend_name(eff))

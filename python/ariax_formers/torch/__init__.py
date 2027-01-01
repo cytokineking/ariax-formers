@@ -66,6 +66,8 @@ from ariax_formers.torch.weight_cache import (
     is_in_graph_capture,
 )
 
+MPS_AUTOGRAD_SUPPORTED: bool = True
+
 __all__ = [
     "AFM_PF_API_VERSION",
     "ArchitectureDescriptor",
@@ -76,6 +78,7 @@ __all__ = [
     "ESM2_OP_FLAGS",
     "EsmcFlag",
     "GLOBAL_TORCH_SLAB_CACHE",
+    "MPS_AUTOGRAD_SUPPORTED",
     "ModelKind",
     "NormKind",
     "OpFlag",

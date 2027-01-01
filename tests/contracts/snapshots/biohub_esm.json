@@ -766,7 +766,7 @@
         "return_annotation": "None"
       },
       "module_path": "esm.models.esmfold2.layers",
-      "notes": "Wave 2 Layer-2 adapter: packed Wqkv/w_up/w_down + parameterless functional qk_norm; supports 2-tuple (cos, sin) and unpadded 5-tuple attention_params (padded 5-tuple declines with swa_padded_varlen_unsupported).",
+      "notes": "Wave 2 Layer-2 adapter: packed Wqkv/w_up/w_down + parameterless functional qk_norm; supports 2-tuple (cos, sin), unpadded 5-tuple, and prefix-valid tail-padded 5-tuple attention_params (non-prefix/hole padded 5-tuple declines with swa_nonprefix_varlen_unsupported).",
       "plugin": "esmfold2",
       "qualname": "SWAAtomTransformer",
       "source_file": "esm/models/esmfold2/layers.py"

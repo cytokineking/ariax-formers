@@ -85,6 +85,9 @@ class _BoundInstancePatch:
 
     @property
     def __signature__(self) -> inspect.Signature:
+        override = getattr(self._wrapper_fn, "__signature__", None)
+        if isinstance(override, inspect.Signature):
+            return override
         sig = inspect.signature(self._orig_attr)
         params = list(sig.parameters.values())
         if (

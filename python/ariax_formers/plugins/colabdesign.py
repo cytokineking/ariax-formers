@@ -16,11 +16,13 @@ class ColabDesignPlugin(Af2PatchPlugin):
         "colabdesign.af.alphafold.model.model",
         "colabdesign.af.model",
         "custom_design.colabdesign.af.model",
+        "src.custom_design.colabdesign.af.model",
     )
     outer_model_module = "colabdesign.af.alphafold.model.model"
     extra_outer_hooks = (
         ("colabdesign.af.model", "mk_af_model", "_get_model", "colabdesign_get_model"),
         ("custom_design.colabdesign.af.model", "mk_custom_af_model", "_get_model", "colabdesign_get_model"),
+        ("src.custom_design.colabdesign.af.model", "mk_custom_af_model", "_get_model", "colabdesign_get_model"),
     )
     module_names = (
         "colabdesign.af.alphafold.model.modules_multimer",

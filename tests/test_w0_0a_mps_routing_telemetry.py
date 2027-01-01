@@ -160,6 +160,7 @@ def test_mps_capable_plugins_set_and_eligibility_matrix(monkeypatch: pytest.Monk
 
     # Auto mode resolving to mocked TPU backend.
     monkeypatch.setenv("AFM_BACKEND", "auto")
+    monkeypatch.setenv("TPU_NAME", "mock-tpu")
     monkeypatch.setattr(
         afm_backends, "select_af2_backend", lambda **_kw: _make_fake_backend("tpu")
     )

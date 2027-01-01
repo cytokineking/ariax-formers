@@ -611,6 +611,7 @@ def test_metal_infer_stack_num_blocks_and_auto_pack(monkeypatch: pytest.MonkeyPa
 
 
 def test_minimal_compat_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import ariax_formers.jax as afm_jax
     from ariax_formers.core import cuda_env, env as afm_env
     from ariax_formers.jax import batch_runner, build as jax_build
     from ariax_formers.metal import _apple
@@ -686,8 +687,11 @@ def test_minimal_compat_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     fake_trunk_ops.ensure_trunk_registered = _fake_ensure
     monkeypatch.setitem(sys.modules, "jax", fake_jax)
     monkeypatch.setitem(sys.modules, "jax.numpy", fake_jnp)
+    # The AF2 harness may have already bound both submodules on the package.
     monkeypatch.setitem(sys.modules, "ariax_formers.jax.trunk_ops", fake_trunk_ops)
-    sys.modules.pop("ariax_formers.jax.prng_pack", None)
+    monkeypatch.setattr(afm_jax, "trunk_ops", fake_trunk_ops, raising=False)
+    monkeypatch.delitem(sys.modules, "ariax_formers.jax.prng_pack", raising=False)
+    monkeypatch.delattr(afm_jax, "prng_pack", raising=False)
     try:
         from ariax_formers.jax import prng_pack
 
@@ -714,6 +718,7 @@ def test_minimal_compat_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: P
             assert seen_cmdbuf == [expected], f"AFM_CMDBUF={raw_val!r} legacy={legacy_val!r} -> {seen_cmdbuf}"
     finally:
         sys.modules.pop("ariax_formers.jax.prng_pack", None)
+        vars(afm_jax).pop("prng_pack", None)
 
     # 7d8886f: prebuilt_trunk_libs validates paired env vars and wheel manifest SHA-256
     core_so = tmp_path / "libariax_formers_core_sm90a.so.3"
@@ -1057,6 +1062,7 @@ def test_trunk_ops_wheel_avail_cmdbuf_narrow_and_slab_slicing(
         dummy_lib = types.SimpleNamespace(tc2_trunk_warmup=lambda: trunk_build.TC2_OK)
         monkeypatch.setattr(trunk_ops, "_active_cc_and_ordinal", lambda cc, dev: ((8, 9), 0, "sm89"))
         monkeypatch.setattr(trunk_ops, "_gpu_device_for_ordinal", lambda _d: None)
+        monkeypatch.setattr(trunk_ops.jax, "default_backend", lambda: "cpu")
         monkeypatch.setitem(trunk_ops._LIBS, key, dummy_lib)
         monkeypatch.setitem(trunk_ops._FFI_LIBS, key, dummy_ffi)
         monkeypatch.setitem(trunk_ops._SO_PATHS, key, tmp_path / "f.so")
@@ -1528,9 +1534,9 @@ def test_af2_common_host_memoization_and_skip_slice(
     assert len(zero_calls) == 5
 
 
-def test_slab_pad_bytes_gated_on_jaxlib_lt_0_6(monkeypatch: pytest.MonkeyPatch):
-    """Bug 2A regression: _slab_pad_bytes returns 256 only on jaxlib < 0.6 (or override=1),
-    0 on jaxlib >= 0.6 so traced slice_evo_slab_blocks succeeds zero-copy."""
+def test_slab_pad_bytes_gated_on_jaxlib_lt_0_6_2(monkeypatch: pytest.MonkeyPatch):
+    """Bug 2A regression: _slab_pad_bytes returns 256 only on jaxlib < 0.6.2 (0.5.x–0.6.1, or override=1),
+    and 0 on jaxlib >= 0.6.2 so traced slice_evo_slab_blocks succeeds zero-copy."""
     import numpy as np
 
     class _FakeTracer:
@@ -1574,6 +1580,18 @@ def test_slab_pad_bytes_gated_on_jaxlib_lt_0_6(monkeypatch: pytest.MonkeyPatch):
     from ariax_formers.jax import trunk_ops
 
     try:
+        # _parse_version_tuple parses (major, minor, patch) with default patch=0 and tag stripping.
+        assert trunk_ops._parse_version_tuple("0.5.3") == (0, 5, 3)
+        assert trunk_ops._parse_version_tuple("0.5.3.post1") == (0, 5, 3)
+        assert trunk_ops._parse_version_tuple("0.6") == (0, 6, 0)
+        assert trunk_ops._parse_version_tuple("0.6.0rc1") == (0, 6, 0)
+        assert trunk_ops._parse_version_tuple("0.6.1") == (0, 6, 1)
+        assert trunk_ops._parse_version_tuple("0.6.2.dev0") == (0, 6, 2)
+        assert trunk_ops._parse_version_tuple("0.6.dev0") == (0, 6, 0)
+        assert trunk_ops._parse_version_tuple(None) is None
+        assert trunk_ops._parse_version_tuple("0") is None
+        assert trunk_ops._parse_version_tuple("bad.ver") is None
+
         monkeypatch.delenv("AFM_SLAB_ALIGN_PAD", raising=False)
         monkeypatch.setattr(trunk_ops, "_is_in_jax_trace", lambda: False)
         sentinel = object()
@@ -1585,28 +1603,28 @@ def test_slab_pad_bytes_gated_on_jaxlib_lt_0_6(monkeypatch: pytest.MonkeyPatch):
                 m.__version__ = ver
             return m
 
-        # jaxlib 0.11.2 / 0.6.0 / 0.6.0rc1 -> no pad even when tracing.
-        for ver in ("0.11.2", "0.6.0", "0.6.0rc1"):
+        # jaxlib < 0.6.2 (0.5.3..0.6.1) -> +256B only when tracing, 0 for concrete args.
+        for ver in ("0.5.3", "0.5.3.dev0", "0.5.3.post1", "0.6.0", "0.6.0rc1", "0.6.1"):
             monkeypatch.setitem(sys.modules, "jaxlib", _mod_with_ver("jaxlib", ver))
             monkeypatch.setitem(sys.modules, "jax", _mod_with_ver("jax", ver))
-            assert trunk_ops._jaxlib_needs_align_pad() is False
-            assert trunk_ops._slab_pad_bytes([sentinel]) == 0
-            assert trunk_ops._slab_pad_bytes([object()]) == 0
+            assert trunk_ops._jaxlib_needs_align_pad() is True, ver
+            assert trunk_ops._slab_pad_bytes([sentinel]) == trunk_ops._XLA_ALIGN_PAD_BYTES, ver
+            assert trunk_ops._slab_pad_bytes([object()]) == 0, ver
 
-        # jaxlib 0.5.3 / 0.5.3.dev0 -> +256B only when tracing, 0 for concrete args.
-        for ver in ("0.5.3", "0.5.3.dev0"):
+        # jaxlib >= 0.6.2 -> no pad even when tracing.
+        for ver in ("0.6.2", "0.6.2.dev0", "0.7.0", "0.11.2"):
             monkeypatch.setitem(sys.modules, "jaxlib", _mod_with_ver("jaxlib", ver))
             monkeypatch.setitem(sys.modules, "jax", _mod_with_ver("jax", ver))
-            assert trunk_ops._jaxlib_needs_align_pad() is True
-            assert trunk_ops._slab_pad_bytes([sentinel]) == trunk_ops._XLA_ALIGN_PAD_BYTES
-            assert trunk_ops._slab_pad_bytes([object()]) == 0
+            assert trunk_ops._jaxlib_needs_align_pad() is False, ver
+            assert trunk_ops._slab_pad_bytes([sentinel]) == 0, ver
+            assert trunk_ops._slab_pad_bytes([object()]) == 0, ver
 
         # Missing jaxlib.__version__ falls back to jax.__version__.
         monkeypatch.setitem(sys.modules, "jaxlib", _mod_with_ver("jaxlib", None))
-        monkeypatch.setitem(sys.modules, "jax", _mod_with_ver("jax", "0.5.3"))
+        monkeypatch.setitem(sys.modules, "jax", _mod_with_ver("jax", "0.6.0"))
         assert trunk_ops._jaxlib_needs_align_pad() is True
         assert trunk_ops._slab_pad_bytes([sentinel]) == trunk_ops._XLA_ALIGN_PAD_BYTES
-        monkeypatch.setitem(sys.modules, "jax", _mod_with_ver("jax", "0.11.2"))
+        monkeypatch.setitem(sys.modules, "jax", _mod_with_ver("jax", "0.6.2"))
         assert trunk_ops._jaxlib_needs_align_pad() is False
         assert trunk_ops._slab_pad_bytes([sentinel]) == 0
 
@@ -1615,12 +1633,12 @@ def test_slab_pad_bytes_gated_on_jaxlib_lt_0_6(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setenv("AFM_SLAB_ALIGN_PAD", "1")
         assert trunk_ops._jaxlib_needs_align_pad() is True
         assert trunk_ops._slab_pad_bytes([sentinel]) == trunk_ops._XLA_ALIGN_PAD_BYTES
-        monkeypatch.setitem(sys.modules, "jaxlib", _mod_with_ver("jaxlib", "0.5.3"))
+        monkeypatch.setitem(sys.modules, "jaxlib", _mod_with_ver("jaxlib", "0.6.1"))
         monkeypatch.setenv("AFM_SLAB_ALIGN_PAD", "0")
         assert trunk_ops._jaxlib_needs_align_pad() is False
         assert trunk_ops._slab_pad_bytes([sentinel]) == 0
 
-        # Traced slice_evo_slab_blocks: exact slab succeeds on 0.11.2 (0 pad), padded rejects on 0.5.3.
+        # Traced slice_evo_slab_blocks: exact slab succeeds on >= 0.6.2 (0 pad), padded rejects.
         monkeypatch.delenv("AFM_SLAB_ALIGN_PAD", raising=False)
         monkeypatch.setattr(trunk_ops, "_is_jax_tracer", lambda x: isinstance(x, _FakeTracer))
         nb, aid = 2, 89
@@ -1814,6 +1832,183 @@ def test_vram_budget_prealloc_off_reserves_non_tape_headroom_l40s(
         monkeypatch.setattr(trunk_ops, "_gpu_device_for_ordinal", lambda _ord: small_dev)
         _, free_small = trunk_ops._resolve_vram_budget(preset=trunk_build.TC2_TAPE_TIER_AUTO)
         assert free_small == 13 * gib
+    finally:
+        if stubbed_jax:
+            sys.modules.pop("ariax_formers.jax.trunk_ops", None)
+            sys.modules.pop("ariax_formers.jax.prng_pack", None)
+
+
+def test_release_external_tape_pool_clears_jax_caches_outside_locks(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """release_external_tape_pool clears JAX caches once strictly outside all slot locks
+    by default (including on partial-release errors), and skips clearing when clear_jax_caches=False."""
+    import threading
+    import numpy as np
+
+    stubbed_jax = importlib.util.find_spec("jax") is None
+    if stubbed_jax:
+        fake_jax = types.ModuleType("jax")
+        fake_jax.ffi = types.SimpleNamespace(
+            ffi_call=lambda *a, **kw: None,
+            pycapsule=lambda fn: fn,
+            register_ffi_target=lambda *a, **kw: None,
+        )
+        fake_jax.numpy = np
+        fake_jax.Array = np.ndarray
+        fake_jax.jit = lambda fn, **_kw: fn
+        fake_jax.custom_vjp = lambda fn, **_kw: types.SimpleNamespace(defvjp=lambda _f, _b: fn)
+        fake_jax.tree_util = types.SimpleNamespace(
+            register_pytree_node_class=lambda cls: cls,
+            register_pytree_node=lambda *a, **kw: None,
+        )
+        fake_jax.core = types.SimpleNamespace(Tracer=object, trace_ctx=types.SimpleNamespace(trace=None))
+        fake_jax.lax = types.SimpleNamespace(slice_in_dim=lambda x, s, e: x[s:e])
+        fake_jax.config = types.SimpleNamespace(jax_default_device=None)
+        fake_jax.default_backend = lambda: "cpu"
+        fake_jax.devices = lambda *_a, **_kw: []
+        fake_jax.clear_caches = lambda: None
+        monkeypatch.setitem(sys.modules, "jax", fake_jax)
+        monkeypatch.setitem(sys.modules, "jax.ffi", fake_jax.ffi)
+        monkeypatch.setitem(sys.modules, "jax.numpy", np)
+        monkeypatch.delitem(sys.modules, "ariax_formers.jax.trunk_ops", raising=False)
+        monkeypatch.delitem(sys.modules, "ariax_formers.jax.prng_pack", raising=False)
+
+    from ariax_formers.jax import build as trunk_build, trunk_ops
+
+    def _is_lock_held(lock: threading.RLock) -> bool:
+        acquired = False
+
+        def _probe() -> None:
+            nonlocal acquired
+            acquired = lock.acquire(blocking=False)
+            if acquired:
+                lock.release()
+
+        t = threading.Thread(target=_probe)
+        t.start()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        return not acquired
+
+    try:
+        slot_states: dict[tuple[str, int, int], Any] = {}
+        last_addr: dict[tuple[str, int, int], tuple[int, int]] = {}
+        monkeypatch.setattr(trunk_ops, "_EXT_TAPE_SLOT_STATES", slot_states)
+        monkeypatch.setattr(trunk_ops, "_EXT_TAPE_LAST_ADDR", last_addr)
+
+        k0 = ("sm90a", 0, 0)
+        k1 = ("sm90a", 0, 1)
+        st0 = trunk_ops._get_ext_slot_state(k0)
+        st1 = trunk_ops._get_ext_slot_state(k1)
+
+        # Sanity-check cross-thread RLock probe before asserting unlocked state in clear_caches.
+        with st0.lock:
+            assert _is_lock_held(st0.lock) is True
+        assert _is_lock_held(st0.lock) is False
+
+        release_all_status = [trunk_build.TC2_OK]
+        release_one_status = [trunk_build.TC2_OK]
+        c_calls: list[tuple[str, Any]] = []
+
+        class _FakeLib:
+            def tc2_trunk_ext_tape_release_all(self) -> int:
+                c_calls.append(("release_all", None))
+                return release_all_status[0]
+
+            def tc2_trunk_ext_tape_release(self, dev_ord: int, slot: int) -> int:
+                c_calls.append(("release_one", (dev_ord, slot)))
+                return release_one_status[0]
+
+        fake_lib = _FakeLib()
+        monkeypatch.setattr(
+            trunk_ops,
+            "ensure_trunk_registered",
+            lambda **_kw: (fake_lib, "sm90a", 0),
+        )
+
+        clear_events: list[dict[str, Any]] = []
+
+        def _fake_clear_caches() -> None:
+            clear_events.append(
+                {
+                    "slot_locks_held": [
+                        _is_lock_held(st.lock) for st in slot_states.values()
+                    ],
+                    "ext_tape_lock_held": _is_lock_held(trunk_ops._EXT_TAPE_LOCK),
+                    "create_lock_held": _is_lock_held(trunk_ops._EXT_TAPE_SLOT_CREATE_LOCK),
+                    "in_release": [st.in_release for st in slot_states.values()],
+                }
+            )
+
+        monkeypatch.setattr(trunk_ops.jax, "clear_caches", _fake_clear_caches, raising=False)
+
+        # 1. slot=None with default clear_jax_caches=True clears once outside all locks.
+        last_addr[k0] = (0x1000, 1)
+        last_addr[k1] = (0x2000, 2)
+        trunk_ops.release_external_tape_pool()
+        assert c_calls == [("release_all", None)]
+        assert last_addr == {}
+        assert len(clear_events) == 1
+        assert not any(clear_events[0]["slot_locks_held"])
+        assert clear_events[0]["ext_tape_lock_held"] is False
+        assert clear_events[0]["create_lock_held"] is False
+        assert not any(clear_events[0]["in_release"])
+
+        # 2. slot=0 with default clear_jax_caches=True clears once outside all locks.
+        c_calls.clear()
+        clear_events.clear()
+        last_addr[k0] = (0x1000, 3)
+        last_addr[k1] = (0x2000, 4)
+        trunk_ops.release_external_tape_pool(slot=0)
+        assert c_calls == [("release_one", (0, 0))]
+        assert k0 not in last_addr and k1 in last_addr
+        assert len(clear_events) == 1
+        assert not any(clear_events[0]["slot_locks_held"])
+        assert clear_events[0]["ext_tape_lock_held"] is False
+        assert clear_events[0]["create_lock_held"] is False
+        assert not any(clear_events[0]["in_release"])
+
+        # 3. clear_jax_caches=False skips jax.clear_caches() for both slot=None and slot=0.
+        c_calls.clear()
+        clear_events.clear()
+        last_addr[k0] = (0x1000, 5)
+        trunk_ops.release_external_tape_pool(slot=0, clear_jax_caches=False)
+        trunk_ops.release_external_tape_pool(clear_jax_caches=False)
+        assert c_calls == [("release_one", (0, 0)), ("release_all", None)]
+        assert last_addr == {}
+        assert clear_events == []
+
+        # 4. Partial failure (non-zero release_all -> RuntimeError) STILL clears caches once outside locks.
+        c_calls.clear()
+        clear_events.clear()
+        release_all_status[0] = 7
+        with pytest.raises(RuntimeError, match="tc2_trunk_ext_tape_release_all failed: status=7"):
+            trunk_ops.release_external_tape_pool()
+        assert c_calls == [("release_all", None)]
+        assert len(clear_events) == 1
+        assert not any(clear_events[0]["slot_locks_held"])
+        assert clear_events[0]["ext_tape_lock_held"] is False
+        assert clear_events[0]["create_lock_held"] is False
+        assert not any(clear_events[0]["in_release"])
+        release_all_status[0] = trunk_build.TC2_OK
+
+        # 5. Single-slot failure also clears caches once outside locks, while pre-release validation
+        # errors (invalid slot) do NOT call clear_caches().
+        c_calls.clear()
+        clear_events.clear()
+        release_one_status[0] = 9
+        with pytest.raises(RuntimeError, match="tc2_trunk_ext_tape_release failed: status=9"):
+            trunk_ops.release_external_tape_pool(slot=0)
+        assert len(clear_events) == 1
+        assert not any(clear_events[0]["slot_locks_held"])
+        assert not any(clear_events[0]["in_release"])
+        release_one_status[0] = trunk_build.TC2_OK
+
+        clear_events.clear()
+        with pytest.raises(ValueError, match="slot out of range"):
+            trunk_ops.release_external_tape_pool(slot=-1)
+        assert clear_events == []
     finally:
         if stubbed_jax:
             sys.modules.pop("ariax_formers.jax.trunk_ops", None)

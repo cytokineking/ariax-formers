@@ -6223,6 +6223,9 @@ int32_t pf_atom_swa_transformer_fwd(
       args->reserved[1] != 0ULL) {
     return AFM_PF_ERR_INVALID_ARG;
   }
+  if (afm_pf_swa_get_zero_invalid_q(args) && afm_pf_swa_get_zero_invalid_attn_only(args)) {
+    return AFM_PF_ERR_INVALID_ARG;
+  }
   if (!is_valid_arch(args->arch_id)) return AFM_PF_ERR_UNSUPPORTED_ARCH;
   if ((args->op_flags & ~AFM_PF_OP_VALID_MASK) != 0ULL) return AFM_PF_ERR_INVALID_ARG;
   if (args->num_blocks == 0u || args->num_blocks > AFM_PF_MAX_BLOCKS ||
@@ -6552,6 +6555,10 @@ int32_t pf_atom_query_v2(
   const uint64_t f = spec->op_flags;
   const uint32_t io = spec->io_flags;
   if ((f & ~AFM_PF_OP_VALID_MASK) != 0ULL || (io & ~AFM_ATOM_IO_VALID_MASK) != 0u) {
+    return AFM_PF_ERR_INVALID_ARG;
+  }
+  if ((io & AFM_ATOM_IO_ZERO_ATTN_ONLY) != 0u &&
+      (spec->kind != AFM_PF_ATOM_SWA || (io & AFM_ATOM_IO_ZERO_QUERY) != 0u)) {
     return AFM_PF_ERR_INVALID_ARG;
   }
   if ((f & (AFM_PF_OP_SINGLE_SEQ_FP32 | AFM_PF_OP_SINGLE_TRANS_FP32)) != 0ULL) {

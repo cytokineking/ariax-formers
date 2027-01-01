@@ -8,6 +8,7 @@ existing scripts and benchmarks keep working.
 """
 from __future__ import annotations
 
+import glob
 import os
 import sys
 import types
@@ -364,6 +365,65 @@ def esmc_residency_mode() -> str:
     if raw in ("auto", "resident", "staged"):
         return raw
     return "auto"
+
+
+_TPU_ENV_HINTS = (
+    "TPU_NAME",
+    "TPU_ACCELERATOR_TYPE",
+    "TPU_LIBRARY_PATH",
+    "XRT_TPU_CONFIG",
+    "TPU_VISIBLE_CHIPS",
+)
+_TPU_PCI_VENDOR = "0x1ae0"
+_TPU_PCI_CLASS_PREFIXES = ("0x12", "0xff")
+
+
+def _has_vfio_tpu_device() -> bool:
+    """Detect Google TPU chips exposed via Linux VFIO sysfs without importing JAX."""
+    try:
+        entries = glob.glob("/sys/class/vfio-dev/vfio*")
+    except OSError:
+        return False
+    for entry in entries:
+        suffix = os.path.basename(entry)[4:]
+        if not suffix.isdigit():
+            continue
+        try:
+            with open(os.path.join(entry, "device", "vendor"), encoding="utf-8") as fh:
+                vendor = fh.read().strip().lower()
+        except OSError:
+            continue
+        if vendor != _TPU_PCI_VENDOR:
+            continue
+        try:
+            with open(os.path.join(entry, "device", "class"), encoding="utf-8") as fh:
+                pci_class = fh.read().strip().lower()
+        except OSError:
+            pci_class = ""
+        if pci_class and not pci_class.startswith(_TPU_PCI_CLASS_PREFIXES):
+            continue
+        return True
+    return False
+
+
+def has_tpu_runtime_hint() -> bool:
+    """Check for a possible TPU host without importing accelerator runtimes."""
+    if os.environ.get("PJRT_DEVICE", "").strip().upper() == "TPU":
+        return True
+    for key in ("JAX_PLATFORMS", "JAX_PLATFORM_NAME"):
+        raw = os.environ.get(key, "").strip().lower()
+        if not raw:
+            continue
+        tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+        if tokens:
+            if "tpu" in tokens:
+                return True
+            break
+    if any(os.environ.get(var, "").strip() for var in _TPU_ENV_HINTS):
+        return True
+    if not sys.platform.startswith("linux"):
+        return False
+    return os.path.exists("/dev/accel0") or _has_vfio_tpu_device()
 
 
 def tpu_msa_fwd_mode() -> str:

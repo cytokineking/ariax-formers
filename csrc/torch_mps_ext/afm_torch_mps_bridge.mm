@@ -1635,7 +1635,11 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> op_esmc_stack_fwd(
     int64_t flags_in,
     double eps,
     double scale,
-    double s_combine_w0) {
+    double s_combine_w0,
+    const std::optional<at::Tensor>& combine_ln_g_opt = std::nullopt,
+    const std::optional<at::Tensor>& combine_ln_b_opt = std::nullopt,
+    double combine_ln_eps = 0.0,
+    bool combine_post_final_ln = false) {
   constexpr uint32_t kEsmcStackValidFlags = 0x7Fu;
   TORCH_CHECK((static_cast<uint64_t>(flags_in) & ~uint64_t{kEsmcStackValidFlags}) == 0u,
               "esmc_stack_fwd: invalid flags bitmask");
@@ -1707,6 +1711,24 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> op_esmc_stack_fwd(
                   "esmc_stack_fwd: final_ln_b must be float32 [C]");
     }
   }
+
+  auto cln_g = ensure_opt_mps_contig(combine_ln_g_opt);
+  auto cln_b = ensure_opt_mps_contig(combine_ln_b_opt);
+  TORCH_CHECK(std::isfinite(combine_ln_eps),
+              "esmc_stack_fwd: combine_ln_eps must be finite");
+  if (cln_b.has_value()) {
+    TORCH_CHECK(cln_g.has_value(),
+                "esmc_stack_fwd: combine_ln_b requires combine_ln_g");
+    TORCH_CHECK(cln_b->scalar_type() == c10::kFloat &&
+                    cln_b->dim() == 1 && cln_b->size(0) == C,
+                "esmc_stack_fwd: combine_ln_b must be float32 [C]");
+  }
+  if (cln_g.has_value()) {
+    TORCH_CHECK(cln_g->scalar_type() == c10::kFloat &&
+                    cln_g->dim() == 1 && cln_g->size(0) == C,
+                "esmc_stack_fwd: combine_ln_g must be float32 [C]");
+  }
+  const bool use_combine_ln_opt = cln_g.has_value() || combine_post_final_ln;
 
   at::Tensor x_out = ensure_mps_contig(x_in).clone();
   at::Tensor s_comb_out;
@@ -1786,12 +1808,24 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> op_esmc_stack_fwd(
   desc.s_combine_w0 = static_cast<float>(s_combine_w0);
   desc.reserved = 0u;
 
+  AfmMetalEsmcCombineLnOptV1 comb_opt{};
+  if (use_combine_ln_opt) {
+    comb_opt.struct_size = sizeof(comb_opt);
+    comb_opt.post_final_ln = combine_post_final_ln ? 1u : 0u;
+    comb_opt.ln_eps = static_cast<float>(combine_ln_eps);
+    comb_opt.reserved = 0u;
+    comb_opt.ln_g = opt_span_from_tensor(cln_g, 4u);
+    comb_opt.ln_b = opt_span_from_tensor(cln_b, 4u);
+  }
+
   ensure_core_initialized();
   const uint64_t ws_bytes = afm_metal_esmc_workspace_bytes_v1(&desc);
   at::Tensor ws = alloc_mps_scratch(ws_bytes, x_out, "esmc_stack_fwd", desc.workspace);
 
   run_batch_on_current_mps_encoder([&](void* enc) {
-    return afm_metal_esmc_stack_v1(enc, &desc);
+    return use_combine_ln_opt
+        ? afm_metal_esmc_stack_combine_ln_v1(enc, &desc, &comb_opt)
+        : afm_metal_esmc_stack_v1(enc, &desc);
   });
   return std::make_tuple(
       x_out,
@@ -5858,7 +5892,7 @@ TORCH_LIBRARY(ariax_formers_mps, m) {
   m.def("single_apb_fwd(Tensor q, Tensor k, Tensor v, Tensor? pair_bias, Tensor? seq_mask, Tensor? gate, bool bias_bhlh, bool write_lse, float scale) -> (Tensor, Tensor)");
   m.def("trimul_full(Tensor z, Tensor? mask, Tensor? ln_in_g, Tensor? ln_in_b, Tensor w_a, Tensor w_ga, Tensor w_b, Tensor w_gb, Tensor? ln_out_g, Tensor? ln_out_b, Tensor w_out, Tensor w_g, Tensor? residual, bool is_incoming, int c_chunk, float eps_in, float eps_out) -> Tensor");
   m.def("pairformer_stack_fwd(Tensor z, Tensor? s, Tensor? pair_mask, Tensor? seq_mask, Tensor?[] block_weights, int n_blocks, int n_passes, int c_m, int h_ta, int d_ta, int h_z_ff, int h_s, int d_s, int h_s_ff, int flags, float eps) -> (Tensor, Tensor?)");
-  m.def("esmc_stack_fwd(Tensor x, Tensor cos_buf, Tensor sin_buf, Tensor? mask_or_seqid, Tensor? final_ln_g, Tensor? final_ln_b, Tensor?[] block_weights, float[] attn_res_scales, float[] ffn_res_scales, float[] s_combine_weights, int n_blocks, int h, int d, int h_ff, int norm_kind, int flags, float eps, float scale, float s_combine_w0) -> (Tensor, Tensor?)");
+  m.def("esmc_stack_fwd(Tensor x, Tensor cos_buf, Tensor sin_buf, Tensor? mask_or_seqid, Tensor? final_ln_g, Tensor? final_ln_b, Tensor?[] block_weights, float[] attn_res_scales, float[] ffn_res_scales, float[] s_combine_weights, int n_blocks, int h, int d, int h_ff, int norm_kind, int flags, float eps, float scale, float s_combine_w0, Tensor? combine_ln_g=None, Tensor? combine_ln_b=None, float combine_ln_eps=0.0, bool combine_post_final_ln=False) -> (Tensor, Tensor?)");
   m.def("opm_fwd(Tensor m, Tensor? ln_g, Tensor? ln_b, Tensor w_a, Tensor? b_a, Tensor w_b, Tensor? b_b, Tensor w_out, Tensor? b_out, Tensor? msa_mask, Tensor? z_in, float eps, float opm_eps, int flags, int chunk_s) -> Tensor");
   m.def("msa_pwa_fwd(Tensor m, Tensor z, Tensor? m_ln_g, Tensor? m_ln_b, Tensor? z_ln_g, Tensor? z_ln_b, Tensor w_v, Tensor w_g, Tensor w_b, Tensor w_o, Tensor? b_o, Tensor? pair_mask, Tensor? seq_mask, float eps, int flags, int chunk_s, int n_heads, int head_dim) -> Tensor");
   m.def("msa_attn_fwd(Tensor q, Tensor k, Tensor v, Tensor? pair_bias, Tensor? mask, Tensor? gate, bool is_col, float scale, bool write_lse) -> (Tensor, Tensor)");

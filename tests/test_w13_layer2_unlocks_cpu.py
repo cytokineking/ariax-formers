@@ -492,8 +492,8 @@ class _UnnamedInnerSwa(nn.Module):
         attn.v_proj = nn.Linear(c_atom, c_atom, bias=False)
         attn.gate_proj = nn.Linear(c_atom, c_atom, bias=False)
         attn.out_proj = nn.Linear(c_atom, c_atom, bias=False)
-        attn.q_norm = _RMSNorm(c_atom // h_s)
-        attn.k_norm = _RMSNorm(c_atom // h_s)
+        attn.q_norm = _RMSNorm(c_atom // h_s, affine=False)
+        attn.k_norm = _RMSNorm(c_atom // h_s, affine=False)
         blk.self_attn = attn
         mlp = nn.Module()
         mlp.gate_up_proj = nn.Linear(c_atom, 2 * c_atom * factor, bias=False)

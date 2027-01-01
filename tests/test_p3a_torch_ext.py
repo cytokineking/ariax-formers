@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Phase 3A tests: thin PyTorch C++ bridge, custom ops, weight cache, graphs, and 5 plugins."""
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import ariax_formers as afm
+from ariax_formers.core.contract import get_dispatch_stats
 from ariax_formers.core.paths import csrc_root
 from ariax_formers.plugins import (
     alphafold3 as af3_plugin,
@@ -1337,7 +1340,7 @@ def test_weight_validation_copm_trans_factor_and_protenix_msa_kind(monkeypatch):
     del orig_device
 
 
-def test_batched_b2_fails_open_across_all_torch_plugins():
+def test_batched_b2_dispatch_and_fallback_across_torch_plugins():
     cache = TorchWeightSlabCache()
     # Boltz-2 Pairformer
     b2 = _ArbitraryPairformerTrunk(1, c_z=128, c_s=384, h_tri=4, d_tri=32, h_s=16, d_s=24).eval()
@@ -1384,17 +1387,23 @@ def test_batched_b2_fails_open_across_all_torch_plugins():
     assert len(cache) == 0
     of3_plugin.unpatch_module(of3)
 
-    # ESMFold2 pair-only trunk
+    # ESMFold2 supports B=2 and shares one packed slab across the batch.
     esm = _MockESMFold2Trunk(1, c_z=256).eval()
     for p in esm.parameters():
         p.requires_grad_(False)
     z2_e = torch.randn(2, 3, 3, 256)
     ref_e = esm(z2_e, pm2)
     assert esmfold2_plugin.patch_module(esm, cache=cache).active
-    got_e = esm(z2_e, pm2)
-    torch.testing.assert_close(got_e, ref_e, atol=0.0, rtol=0.0)
+    try:
+        key = "esmfold2:pair_only_fwd:cpu"
+        before = get_dispatch_stats()["dispatches"].get(key, 0)
+        got_e = esm(z2_e, pm2)
+        torch.testing.assert_close(got_e, ref_e)
+        assert get_dispatch_stats()["dispatches"].get(key, 0) == before + 1
+        assert len(cache) == 1
+    finally:
+        esmfold2_plugin.unpatch_module(esm)
     assert len(cache) == 0
-    esmfold2_plugin.unpatch_module(esm)
 
 
 def test_cuda_meta_tape_is_zero_cz_mid_forwarded_per_block_bias_and_ws_keying(monkeypatch):

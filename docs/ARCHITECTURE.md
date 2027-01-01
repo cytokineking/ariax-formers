@@ -154,7 +154,7 @@ All four AF2 JAX plugins (`alphafold2`, `colabfold`, `colabdesign`, `bindcraft2`
 
 - **Monomer & Multimer parity:** Supports `opm_first` ordering, fused/unfused `TriMul`, `TemplatePairStack`, `ExtraMsaStack`, exact IEEE-FP32 `StructureModule / IPA`, Haiku RNG parity across `560/560` sites, and ColabDesign `prev_fn` slab reuse.
 - **High-`N_msa` paths & VMM tape:** Beyond the `N_msa <= 8` differentiable fast path, `AFM_DEEP_MSA_T0` (default ON) runs all 48 Evoformer blocks in one bounded-scratch native call for inference `9 <= N_msa <= 512` (`L <= 2048`), while `AFM_STAGE1_PAIR_ONLY` (default ON) handles `N_msa > 512` or differentiable `N_msa > 8`. The external VMM tape pool (`AFM_EXTERNAL_TAPE`, default ON) ensures zero-growth buffer reuse on 24–32 GB GPUs.
-- **Weight-slab caching & alignment:** `HostSlabCache` uses weakref-checked keys and passes `PackedModelSlabs` as traced JAX PyTree inputs so rotating models 1–5 causes zero XLA recompilation. `_slab_pad_bytes()` adds `256 B` alignment slack only inside `jit`/`vmap` traces (for XLA `0.5.3` temp arenas), keeping host-packed slabs exact-sized.
+- **Weight-slab caching & alignment:** `HostSlabCache` uses weakref-checked keys and passes `PackedModelSlabs` as traced JAX PyTree inputs so rotating models 1–5 causes zero XLA recompilation. `_slab_pad_bytes()` adds `256 B` alignment slack only inside `jit`/`vmap` traces (for `jaxlib < 0.6.2` temp arenas), keeping host-packed slabs exact-sized.
 - **Fail-open safety:** Eligibility checks run before advancing Haiku PRNG keys, with atomic rollback on unexpected post-entry decline.
 
 ---

@@ -963,11 +963,12 @@ def test_biohub_esmfold2_diff_and_swa_parity_and_guards(monkeypatch: pytest.Monk
         rel_l2 = (diff.norm() / ref.float().norm().clamp(min=1e-6)).item()
         assert rel_l2 < 1e-2 and max_abs < 5e-2, f"biohub swa bf16 {tag}: rel_l2={rel_l2:.3e} max_abs={max_abs:.3e}"
 
-    # Padded 5-tuple, return_intermediates=True, pair_bias_rows, partial RoPE width all decline.
+    # With six atoms per row, the second valid prefix must start at index 6.
+    # arange(10) starts it at 5, which belongs to the first row's padding.
     idx_pad = torch.arange(10, dtype=torch.int64)
     cu_pad = torch.tensor([0, 5, 10], dtype=torch.int32)
     for tag, ap, kw, expect in (
-        ("padded_5tuple", (cos, sin, idx_pad, cu_pad, 5), {}, "swa_padded_varlen_unsupported"),
+        ("nonprefix_5tuple", (cos, sin, idx_pad, cu_pad, 5), {}, "swa_nonprefix_varlen_unsupported"),
         ("return_intermediates", (cos, sin), {"return_intermediates": True}, "return_intermediates"),
         ("pair_bias_rows", (cos, sin), {"inference_cache": {"pair_bias_rows": []}}, "inference_cache"),
         ("partial_rope", (cos[..., :2], sin[..., :2]), {}, "invalid_position_embeddings"),

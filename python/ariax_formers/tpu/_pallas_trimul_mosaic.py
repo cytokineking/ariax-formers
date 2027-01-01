@@ -67,7 +67,7 @@ from ariax_formers.tpu._pallas_tpu import (
 from ariax_formers.tpu._pallas_tpu_ops import _has_pltpu, resolve_interpret_mode
 
 TRIMUL_MOSAIC_CHANNELS: int = 128
-TRIMUL_MOSAIC_ALLOWED_CHANNELS: frozenset[int] = frozenset({64, 128})
+TRIMUL_MOSAIC_ALLOWED_CHANNELS: frozenset[int] = frozenset({64, 128, 256})
 MAX_MONOLITHIC_N: int = 192
 DEFAULT_MONO_C_BLK: int = 16
 TRIMUL_S2_VMEM_PAD_ENV: str = "AFM_TPU_TRIMUL_S2_VMEM_PAD"
@@ -90,6 +90,45 @@ _BI_CANDIDATES = (64, 32, 16, 8)
 
 _SELFTEST_LOCK = threading.Lock()
 _SELFTEST_CACHE: dict[tuple, bool] = {}
+
+_TRIMUL_STATS_LOCK = threading.Lock()
+_TRIMUL_MOSAIC_STATS: dict[str, int] = {
+    "stage13_mosaic_calls": 0,
+    "stage13_mosaic_c256_calls": 0,
+    "stage2_mosaic_calls": 0,
+    "stage2_xla_calls": 0,
+    "bwd_act_mosaic_calls": 0,
+    "bwd_xla_route_calls": 0,
+}
+
+
+def _bump_trimul_mosaic_stat(key: str, count: int = 1) -> None:
+    with _TRIMUL_STATS_LOCK:
+        _TRIMUL_MOSAIC_STATS[key] = _TRIMUL_MOSAIC_STATS.get(key, 0) + int(count)
+
+
+def get_trimul_mosaic_stats() -> dict[str, int]:
+    """Return a snapshot of ``pallas_trimul_3stage`` Python trace/dispatch counters.
+
+    Counters increment during Python tracing/dispatch (not post-compile XLA runtime
+    invocations) so tests and diagnostics can verify which kernel path was traced:
+    - ``stage13_mosaic_calls``: ``_run_fwd`` dispatches using Stage 1/3 Mosaic kernels.
+    - ``stage13_mosaic_c256_calls``: subset of ``stage13_mosaic_calls`` with ``C == 256``.
+    - ``stage2_mosaic_calls``: ``_run_fwd`` dispatches using Stage 2 Mosaic forward.
+    - ``stage2_xla_calls``: ``_run_fwd`` dispatches using Stage 2 XLA ``lax.dot_general``.
+    - ``bwd_act_mosaic_calls``: ``_bwd`` dispatches using frozen-weight activation-only
+      Mosaic ``s3_bwd``/``s1_bwd`` (when ``need_dx`` and no param/mask grads).
+    - ``bwd_xla_route_calls``: ``_fwd`` dispatches routed to single-pass XLA full-param VJP.
+    """
+    with _TRIMUL_STATS_LOCK:
+        return dict(_TRIMUL_MOSAIC_STATS)
+
+
+def reset_trimul_mosaic_stats() -> None:
+    """Zero all ``pallas_trimul_3stage`` Python trace/dispatch counters."""
+    with _TRIMUL_STATS_LOCK:
+        for k in _TRIMUL_MOSAIC_STATS:
+            _TRIMUL_MOSAIC_STATS[k] = 0
 
 _is_tpu_backend = _is_tpu
 
@@ -1043,7 +1082,7 @@ def _dot_prec(act_dtype: jnp.dtype):
 
 
 def _pack_vec(r0, r1, r2, r3, r4, r5) -> jax.Array:
-    """Pack six ``(128,)`` vectors into a Mosaic-tile-aligned ``(8, 128)`` FP32 array."""
+    """Pack six ``(C,)`` vectors into a Mosaic-tile-aligned ``(8, C)`` FP32 array."""
     c = int(r0.shape[0])
     z = jnp.zeros((c,), dtype=jnp.float32)
     return jnp.stack(
@@ -2587,6 +2626,13 @@ def pallas_trimul_3stage(
     c_mxu = _c_pad_mxu(c)
 
     def _run_fwd(xx, wpg, bpg, lis, lio, lcs, lco, wo, bo, wg, bg, mk, ds):
+        _bump_trimul_mosaic_stat("stage13_mosaic_calls")
+        if c == 256:
+            _bump_trimul_mosaic_stat("stage13_mosaic_c256_calls")
+        if s2_fwd_m is not None:
+            _bump_trimul_mosaic_stat("stage2_mosaic_calls")
+        else:
+            _bump_trimul_mosaic_stat("stage2_xla_calls")
         w_a, w_b = _split_w_pg4(wpg, act_dtype)
         w_a_k = _pad_mat_mxu(w_a, c_mxu, 2 * c) if c < c_mxu else w_a
         w_b_k = _pad_mat_mxu(w_b, c_mxu, 2 * c) if c < c_mxu else w_b
@@ -2659,6 +2705,7 @@ def pallas_trimul_3stage(
         # XLA VJP (avoiding Mosaic Stage 1/3 launch overhead and duplicate dW recompute).
         # Inference and frozen-weight design (argnums=0) remain 100% on Pallas Mosaic.
         if (need_params or need_dmask) and n <= eff_xla_max_n:
+            _bump_trimul_mosaic_stat("bwd_xla_route_calls")
             def _xla_diff(xx_, wpg_, bpg_, lis_, lio_, lcs_, lco_, wo_, bo_, wg_, bg_, mk_):
                 return _run_xla_fwd(xx_, wpg_, bpg_, lis_, lio_, lcs_, lco_, wo_, bo_, wg_, bg_, mk_, ds.value)
 
@@ -2726,6 +2773,7 @@ def pallas_trimul_3stage(
         # Frozen-weight design mode (argnums=0): strictly via activation-only Mosaic kernels.
         if not need_params and not need_dmask:
             if need_dx:
+                _bump_trimul_mosaic_stat("bwd_act_mosaic_calls")
                 w_a_k = _pad_mat_mxu(w_a, c_mxu, 2 * c) if c < c_mxu else w_a
                 w_b_k = _pad_mat_mxu(w_b, c_mxu, 2 * c) if c < c_mxu else w_b
                 wo_k = _pad_mat_mxu(wo_a, c_mxu, c_mxu) if c < c_mxu else wo_a

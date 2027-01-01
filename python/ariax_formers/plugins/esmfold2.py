@@ -91,6 +91,7 @@ from ariax_formers.plugins.boltz2 import (
     _try_atom_swa_transformer_fwd,
     _try_diff_precompute_biases,
     _unwrap_trimul_engine,
+    _wrap_weighted_rigid_align,
 )
 
 _ORIGINAL_INST_FORWARDS: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
@@ -417,6 +418,29 @@ def _resolve_static_recycles(
     return False, 1
 
 
+_ESMFOLD2_MAX_BATCH = 64
+
+
+def _supported_esmfold2_batch_and_masks(z: Any, *, pair_mask: Any = None) -> bool:
+    if z.ndim not in (3, 4):
+        return False
+    bsz = 1 if z.ndim == 3 else int(z.shape[0])
+    if bsz < 1 or bsz > _ESMFOLD2_MAX_BATCH:
+        return False
+    seq_len = int(z.shape[-2])
+    if seq_len <= 0 or int(z.shape[-3]) != seq_len:
+        return False
+    if pair_mask is not None:
+        if (
+            pair_mask.ndim not in (2, 3)
+            or (pair_mask.ndim == 3 and int(pair_mask.shape[0]) not in (1, bsz))
+            or int(pair_mask.shape[-2]) != seq_len
+            or int(pair_mask.shape[-1]) != seq_len
+        ):
+            return False
+    return True
+
+
 def _dispatch_esmfold2_trunk_call(
     self: Any,
     spec: ESMFold2ModuleSpec,
@@ -441,7 +465,13 @@ def _dispatch_esmfold2_trunk_call(
         return False, fallback()
     import torch
     from ariax_formers.torch.build import detect_cuda_arch_id
-    from ariax_formers.torch.ops import ModelKind, OpFlag, pack_pairformer_slab
+    from ariax_formers.torch.ops import (
+        ModelKind,
+        OpFlag,
+        _compute_pf_t0_tape_bytes,
+        pack_pairformer_slab,
+        resolve_pf_vram_budget_bytes,
+    )
 
     bound = bind_strict(
         bind_fn,
@@ -473,7 +503,10 @@ def _dispatch_esmfold2_trunk_call(
     pm_was_none = raw_mask is None
     if raw_mask is None:
         pair_mask = torch.ones(z.shape[:-1], dtype=z.dtype, device=z.device)
-    elif raw_mask.ndim == z.ndim - 2 and tuple(raw_mask.shape) == tuple(z.shape[:-2]):
+    elif (
+        (raw_mask.ndim == z.ndim - 2 and tuple(raw_mask.shape) == tuple(z.shape[:-2]))
+        or (z.ndim == 4 and raw_mask.ndim == 1 and int(raw_mask.shape[0]) == int(z.shape[-2]))
+    ):
         rm_f = raw_mask.to(dtype=z.dtype) if raw_mask.dtype == torch.bool else raw_mask
         pair_mask = rm_f.unsqueeze(-1) * rm_f.unsqueeze(-2)
         tag = getattr(raw_mask, "_afm_mask_kind", None)
@@ -493,7 +526,7 @@ def _dispatch_esmfold2_trunk_call(
                     pass
         else:
             pair_mask = raw_mask
-    if not _supported_batch_and_masks(z, pair_mask=pair_mask):
+    if not _supported_esmfold2_batch_and_masks(z, pair_mask=pair_mask):
         record_decline("esmfold2", "trunk", "unsupported_batch_or_mask_shape")
         return False, fallback()
     if _autograd_active(torch) and pair_mask.requires_grad:
@@ -516,10 +549,11 @@ def _dispatch_esmfold2_trunk_call(
         record_decline("esmfold2", "trunk", f"unsupported_pair_mask:{mask_class}")
         return False, fallback()
     if z.device.type == "mps":
-        if save_for_bwd or self.training or _autograd_active(torch):
+        if self.training or (_autograd_active(torch) and not save_for_bwd):
             record_decline("esmfold2", "trunk", "mps_training_or_grad_disabled")
             return False, fallback()
-        if is_verify_declined("esmfold2", "pair_only_fwd", self):
+        mps_op = "pairformer_fwd" if save_for_bwd else "pair_only_fwd"
+        if is_verify_declined("esmfold2", mps_op, self):
             record_decline("esmfold2", "trunk", "verify_mismatch_cached")
             return False, fallback()
         try:
@@ -534,16 +568,32 @@ def _dispatch_esmfold2_trunk_call(
                 op_flags=slab_op_flags,
                 eps=spec.eps_norm,
                 norm_has_offset=spec.norm_has_offset,
+                allow_frozen_input_grad=save_for_bwd,
             )
         except Exception:
             mps_res = None
         if mps_res is None:
-            record_decline("esmfold2", "trunk", "mps_unsupported")
+            record_decline(
+                "esmfold2",
+                "trunk",
+                "mps_frozen_bwd_unsupported" if save_for_bwd else "mps_unsupported",
+            )
             return False, fallback()
-        out_m = maybe_verify_output("esmfold2", "pair_only_fwd", self, fallback, mps_res)
-        if is_verify_declined("esmfold2", "pair_only_fwd", self):
-            return False, out_m
-        record_dispatch("esmfold2", "pair_only_fwd", "mps")
+
+        def _mps_verify_fallback() -> Any:
+            with torch.no_grad():
+                return fallback()
+
+        out_m = maybe_verify_output(
+            "esmfold2",
+            mps_op,
+            self,
+            _mps_verify_fallback if save_for_bwd else fallback,
+            mps_res,
+        )
+        if is_verify_declined("esmfold2", mps_op, self):
+            return False, fallback() if save_for_bwd else out_m
+        record_dispatch("esmfold2", mps_op, "mps")
         return True, out_m
     if z.device.type == "cuda":
         arch_raw = detect_cuda_arch_id(z.device)
@@ -554,6 +604,16 @@ def _dispatch_esmfold2_trunk_call(
     else:
         eff_arch = 0
     call_flags = slab_op_flags | mask_flags
+    if mask_flags != int(OpFlag.MASK_ALL_VALID):
+        call_flags |= int(OpFlag.MASK_PRESERVE_INVALID_RESIDUAL)
+    orig_z_dtype = z.dtype
+    cast_bf16 = z.device.type == "cuda" and z.dtype == torch.float32
+    z_in = z.to(dtype=torch.bfloat16) if cast_bf16 else z
+    pair_mask_in = (
+        pair_mask.to(dtype=torch.bfloat16)
+        if cast_bf16 and pair_mask.dtype != torch.bfloat16
+        else pair_mask
+    )
     try:
         _record_slab_owner(self, active_cache)
         entry = active_cache.get_or_build(
@@ -588,26 +648,51 @@ def _dispatch_esmfold2_trunk_call(
                 attn_mask_bias=-1e9,
             ),
         )
-        ws = _get_workspace(z.device)
-        z_cur = z
+        ws = _get_workspace(z_in.device)
+        z_cur = z_in
         if save_for_bwd:
             if is_verify_declined("esmfold2", "pairformer_fwd", self):
                 record_decline("esmfold2", "trunk", "verify_mismatch_cached")
                 return False, fallback()
-            empty_s_dtype = torch.bfloat16 if z.dtype == torch.float32 else z.dtype
-            empty_s = torch.empty((0,), dtype=empty_s_dtype, device=z.device)
-            empty_sm = torch.empty((0,), dtype=z.dtype, device=z.device)
+            empty_s_dtype = torch.bfloat16 if z_in.dtype == torch.float32 else z_in.dtype
+            empty_s = torch.empty((0,), dtype=empty_s_dtype, device=z_in.device)
+            empty_sm = torch.empty((0,), dtype=z_in.dtype, device=z_in.device)
             pf_flags = call_flags & ~int(OpFlag.SINGLE_APB)
+            if z_in.device.type == "cuda":
+                bsz = int(z_in.shape[0]) if z_in.ndim == 4 else 1
+                min_t0 = _compute_pf_t0_tape_bytes(
+                    num_blocks=spec.n_blocks,
+                    seq_len=int(z_in.shape[-2]),
+                    c_z=spec.c_z,
+                    b_samples=bsz,
+                ) * n_passes
+                budget_b = resolve_pf_vram_budget_bytes(
+                    "auto", z_in.device, min_t0_bytes=min_t0
+                )
+                pass_budget_b = (
+                    (budget_b // n_passes) if (budget_b > 0 and n_passes > 1) else budget_b
+                )
+            else:
+                pass_budget_b = 0
             for _ in range(n_passes):
                 _, z_cur, _ = torch.ops.ariax_formers.pairformer_fwd(
-                    empty_s, z_cur, empty_sm, pair_mask, entry.slab, ws,
+                    empty_s, z_cur, empty_sm, pair_mask_in, entry.slab, ws,
                     int(ModelKind.ESMFOLD2), pf_flags, spec.n_blocks, spec.c_z_mid,
                     0, 0, 0, 0, spec.pair_trans_hidden, 0,
-                    spec.eps_norm, -1e9, spec.norm_has_offset, True,
+                    spec.eps_norm, -1e9, spec.norm_has_offset, True, pass_budget_b,
                 )
-            out = maybe_verify_output("esmfold2", "pairformer_fwd", self, fallback, z_cur)
+            if z_cur.dtype != orig_z_dtype:
+                z_cur = z_cur.to(dtype=orig_z_dtype)
+
+            def _pf_verify_fallback() -> Any:
+                with torch.no_grad():
+                    return fallback()
+
+            out = maybe_verify_output(
+                "esmfold2", "pairformer_fwd", self, _pf_verify_fallback, z_cur
+            )
             if is_verify_declined("esmfold2", "pairformer_fwd", self):
-                return False, out
+                return False, fallback()
             record_dispatch("esmfold2", "pairformer_fwd", z.device.type)
             return True, out
         else:
@@ -616,11 +701,13 @@ def _dispatch_esmfold2_trunk_call(
                 return False, fallback()
             for _ in range(n_passes):
                 z_cur, _ = torch.ops.ariax_formers.pair_only_fwd(
-                    z_cur, pair_mask, entry.slab, ws,
+                    z_cur, pair_mask_in, entry.slab, ws,
                     int(ModelKind.ESMFOLD2), call_flags, spec.n_blocks, spec.c_z_mid,
                     0, 0, spec.pair_trans_hidden,
                     spec.eps_norm, spec.norm_has_offset, False,
                 )
+            if z_cur.dtype != orig_z_dtype:
+                z_cur = z_cur.to(dtype=orig_z_dtype)
             out = maybe_verify_output("esmfold2", "pair_only_fwd", self, fallback, z_cur)
             if is_verify_declined("esmfold2", "pair_only_fwd", self):
                 return False, out
@@ -985,6 +1072,46 @@ class ESMFold2Plugin(UpstreamPlugin):
         if kabsch_added:
             found_any = True
             patched.extend(kabsch_added)
+
+        dsh_mod_name = "transformers.models.esmfold2.modeling_esmfold2_common"
+        try:
+            dsh_mod = importlib.import_module(dsh_mod_name)
+        except (ImportError, ModuleNotFoundError):
+            dsh_mod = None
+        dsh_cls = getattr(dsh_mod, "DiffusionStructureHead", None) if dsh_mod is not None else None
+        if isinstance(dsh_cls, type):
+            raw_dsh_attr = next(
+                (
+                    base.__dict__["_weighted_rigid_align"]
+                    for base in dsh_cls.__mro__
+                    if "_weighted_rigid_align" in base.__dict__
+                ),
+                None,
+            )
+            dsh_callable = (
+                raw_dsh_attr.__func__
+                if isinstance(raw_dsh_attr, staticmethod)
+                else raw_dsh_attr
+            )
+            cur_owner = PATCH_MANAGER.get_owner(dsh_cls, "_weighted_rigid_align")
+            if callable(dsh_callable) and (cur_owner is None or cur_owner == self.name):
+                def _make_dsh_wra(orig_desc: Any) -> Any:
+                    if isinstance(orig_desc, staticmethod):
+                        return staticmethod(_wrap_weighted_rigid_align(orig_desc.__func__, self.name))
+                    return _wrap_weighted_rigid_align(orig_desc, self.name)
+
+                PATCH_MANAGER.patch_attr_with(
+                    dsh_cls,
+                    "_weighted_rigid_align",
+                    _make_dsh_wra,
+                    owner_plugin=self.name,
+                    allow_same_owner=True,
+                )
+                sym = f"{dsh_mod_name}.DiffusionStructureHead._weighted_rigid_align"
+                if sym not in self._patched_symbols:
+                    self._patched_symbols.append(sym)
+                patched.append(sym)
+                found_any = True
 
         if not found_any:
             reason = "esmfold2_not_installed"
@@ -1798,6 +1925,32 @@ def _extract_ef2_diff_tensors(mod: Any, spec: ESMFold2DiffSpec) -> dict[str, Any
     return out
 
 
+def _diff_has_pair_norm_bias(inst: Any, spec: ESMFold2DiffSpec) -> bool:
+    """Return True if any attention block defines a ``pair_norm``/``ln_z`` bias (zero GPU sync)."""
+    if spec.dialect == "biohub":
+        for attn_b in inst.attn_blocks:
+            ln_z = _get_norm(attn_b, ("norm_z", "layer_norm_z", "ln_z", "pair_norm"))
+            if ln_z is not None and getattr(ln_z, "bias", None) is not None:
+                return True
+        return False
+    layers = _get_diff_layers(inst)
+    if layers is None:
+        return False
+    if spec.dialect == "hf":
+        for blk in layers:
+            attn = _get_sub(blk, ("self_attn", "attention", "attention_pair_bias"))
+            ln_z = _get_norm(blk, ("pair_norm", "norm_z")) or _get_norm(attn, ("pair_norm", "norm_z"))
+            if ln_z is not None and getattr(ln_z, "bias", None) is not None:
+                return True
+        return False
+    for blk in layers:
+        attn = _get_sub(blk, ("attention", "attention_pair_bias", "self_attn"))
+        ln_z = _get_norm(attn, ("norm_z", "layer_norm_z", "ln_z", "pair_norm"))
+        if ln_z is not None and getattr(ln_z, "bias", None) is not None:
+            return True
+    return False
+
+
 def _get_swa_mod_linear(obj: Any) -> Any | None:
     import torch.nn as nn
 
@@ -2028,12 +2181,17 @@ def _swa_inspect_block(mod: Any, blk: Any) -> dict[str, Any] | None:
     if (qn is None) != (kn is None):
         return None
     if qn is not None and kn is not None:
-        qw = getattr(qn, "weight", None)
-        kw = getattr(kn, "weight", None)
-        if isinstance(qw, torch.Tensor) and int(qw.numel()) != d_s:
+        # Compact CUDA SWA runs parameterless Q/K RMSNorm (no learned scale/bias).
+        if not (isinstance(qn, torch.nn.Module) and isinstance(kn, torch.nn.Module)):
             return None
-        if isinstance(kw, torch.Tensor) and int(kw.numel()) != d_s:
-            return None
+        for nm in (qn, kn):
+            nm_cls = type(nm).__name__.lower()
+            if isinstance(nm, torch.nn.LayerNorm) or ("layernorm" in nm_cls and "rms" not in nm_cls):
+                return None
+            if getattr(nm, "weight", None) is not None or getattr(nm, "bias", None) is not None:
+                return None
+            if any(True for _ in nm.parameters()):
+                return None
         has_qk_norm = True
     elif hasattr(attn, "use_qk_rmsnorm") or hasattr(attn, "use_qk_norm"):
         has_qk_norm = bool(getattr(attn, "use_qk_rmsnorm", False) or getattr(attn, "use_qk_norm", False))
@@ -2463,6 +2621,7 @@ def _dispatch_esmfold2_diff_call(
                 record_decline(plugin_name, "diff_transformer", "bias_head_count_mismatch")
                 return _fb()
         eff_precomp = bool(spec.precomputed_bias or is_bias_list)
+        has_pair_norm_bias = False
         if not eff_precomp:
             assert isinstance(z_bias, torch.Tensor)
             if (
@@ -2476,19 +2635,7 @@ def _dispatch_esmfold2_diff_call(
                 # diff_transformer_fwd accepts only shared z_in [L, L, C_z] or [1, L, L, C_z].
                 record_decline(plugin_name, "diff_transformer", "batched_z_unsupported")
                 return _fb()
-            if spec.dialect == "biohub":
-                from ariax_formers.plugins.boltz2 import _is_nonzero_bias
-
-                for attn_b in inst.attn_blocks:
-                    ln_z = _get_norm(attn_b, ("norm_z", "layer_norm_z", "ln_z", "pair_norm"))
-                    ln_zb = getattr(ln_z, "bias", None) if ln_z is not None else None
-                    if ln_zb is not None:
-                        if is_in_graph_capture():
-                            record_decline(plugin_name, "diff_transformer", "pair_norm_bias_unverified_in_capture")
-                            return _fb()
-                        if _is_nonzero_bias(ln_zb):
-                            record_decline(plugin_name, "diff_transformer", "nonzero_pair_norm_bias")
-                            return _fb()
+            has_pair_norm_bias = _diff_has_pair_norm_bias(inst, spec)
         if _autograd_active(torch) and (
             a.requires_grad
             or s_cond.requires_grad
@@ -2801,6 +2948,10 @@ def _dispatch_esmfold2_diff_call(
                         dispatch_slab = stripped_entry.slab
 
         if dispatch_slab is None:
+            if not eff_precomp and has_pair_norm_bias:
+                record_decline(plugin_name, "diff_transformer", "pair_norm_bias_requires_precomp")
+                return _fb()
+
             def _extract_slab_weights() -> dict[str, Any]:
                 w = _extract_ef2_diff_tensors(inst, spec)
                 if eff_precomp and not spec.precomputed_bias:
@@ -3074,6 +3225,64 @@ def _validate_4d_swa_mask(
     )
 
 
+def _extract_prefix_valid_varlen_mask(
+    indices: Any,
+    cu_seqlens: Any,
+    bsz_s: int,
+    n_atoms_s: int,
+    device: Any,
+    *,
+    torch_mod: Any,
+) -> tuple[bool, Any | None, bool, str]:
+    """Validate Biohub varlen ``(indices, cu_seqlens)`` as identity or prefix-valid tail-padded.
+
+    Returns ``(ok, atom_mask_u8_or_none, zero_invalid_attn_only, decline_reason)``.
+    """
+    if indices.ndim != 1 or cu_seqlens.ndim != 1:
+        return False, None, False, "swa_invalid_varlen_params"
+    if int(cu_seqlens.numel()) != bsz_s + 1:
+        return False, None, False, "swa_nonprefix_varlen_unsupported"
+    if indices.dtype not in (torch_mod.int32, torch_mod.int64) or cu_seqlens.dtype not in (
+        torch_mod.int32,
+        torch_mod.int64,
+    ):
+        return False, None, False, "swa_invalid_varlen_params"
+    total_idx = int(indices.numel())
+    cu_list = [int(v) for v in cu_seqlens.detach().tolist()]
+    if cu_list[0] != 0 or cu_list[-1] != total_idx:
+        return False, None, False, "swa_nonprefix_varlen_unsupported"
+    lens: list[int] = []
+    for b in range(bsz_s):
+        len_b = cu_list[b + 1] - cu_list[b]
+        if len_b < 0 or len_b > n_atoms_s:
+            return False, None, False, "swa_nonprefix_varlen_unsupported"
+        lens.append(len_b)
+    if all(len_b == n_atoms_s for len_b in lens):
+        exp_idx = torch_mod.arange(bsz_s * n_atoms_s, device=indices.device, dtype=indices.dtype)
+        if not torch_mod.equal(indices, exp_idx):
+            return False, None, False, "swa_nonprefix_varlen_unsupported"
+        return True, None, False, ""
+    if total_idx == 0:
+        exp_prefix = torch_mod.empty((0,), device=indices.device, dtype=indices.dtype)
+    else:
+        parts = [
+            torch_mod.arange(len_b, device=indices.device, dtype=indices.dtype) + (b * n_atoms_s)
+            for b, len_b in enumerate(lens)
+            if len_b > 0
+        ]
+        exp_prefix = (
+            torch_mod.cat(parts, dim=0)
+            if parts
+            else torch_mod.empty((0,), device=indices.device, dtype=indices.dtype)
+        )
+    if not torch_mod.equal(indices, exp_prefix):
+        return False, None, False, "swa_nonprefix_varlen_unsupported"
+    pos = torch_mod.arange(n_atoms_s, device=device, dtype=torch_mod.int64).unsqueeze(0)
+    lens_t = torch_mod.tensor(lens, device=device, dtype=torch_mod.int64).unsqueeze(1)
+    atom_mask = (pos < lens_t).to(dtype=torch_mod.uint8)
+    return True, atom_mask, True, ""
+
+
 def _dispatch_esmfold2_atom_swa_call(
     inst: Any,
     orig_fn: Any,
@@ -3125,6 +3334,7 @@ def _dispatch_esmfold2_atom_swa_call(
         a_probe = bound.values.get("a")
         if isinstance(a_probe, torch.Tensor) and a_probe.device.type == "mps":
             _decline_early("mps_unsupported_atom_swa")
+        zero_invalid_attn_only = False
         if swa_contract is _EF2_ATOM_SWA_HF_CONTRACT:
             a = bound.values.get("a")
             atom_cond = bound.values.get("atom_conditioning")
@@ -3237,28 +3447,25 @@ def _dispatch_esmfold2_atom_swa_call(
                 or (int(spec.single_trans_hidden) // int(spec.c_atom)) not in (2, 4)
             ):
                 _decline_early("unsupported_ffn_expansion")
+            atom_mask = None
             if len(attn_params) == 5:
                 indices, cu_seqlens = attn_params[2], attn_params[3]
                 if not (isinstance(indices, torch.Tensor) and isinstance(cu_seqlens, torch.Tensor)):
                     _decline_early("swa_invalid_varlen_params")
-                if int(indices.numel()) != bsz_s * n_atoms_s or int(cu_seqlens.numel()) != bsz_s + 1:
-                    # Biohub zeroes attn_out[invalid] while keeping residual x[invalid] and running FFN;
-                    # atom_swa_transformer_fwd either skips zeroing attn_out or zeroes x[invalid] itself.
-                    _decline_early("swa_padded_varlen_unsupported")
-                if indices.is_cuda and is_in_graph_capture():
-                    _decline_early("swa_varlen_validation_during_capture")
                 if bool(getattr(indices, "is_meta", False)) or bool(getattr(cu_seqlens, "is_meta", False)):
                     _decline_early("swa_varlen_meta_unverified")
-                exp_idx = torch.arange(bsz_s * n_atoms_s, device=indices.device, dtype=indices.dtype)
-                exp_cu = torch.arange(bsz_s + 1, device=cu_seqlens.device, dtype=cu_seqlens.dtype) * n_atoms_s
-                if not (
-                    torch.equal(indices.reshape(-1), exp_idx)
-                    and torch.equal(cu_seqlens.reshape(-1), exp_cu)
-                ):
-                    _decline_early("swa_nonidentity_varlen_unsupported")
+                if (indices.is_cuda or cu_seqlens.is_cuda) and is_in_graph_capture():
+                    _decline_early("swa_varlen_validation_during_capture")
+                ok_varlen, varlen_mask, zero_invalid_attn_only, varlen_reason = (
+                    _extract_prefix_valid_varlen_mask(
+                        indices, cu_seqlens, bsz_s, n_atoms_s, a.device, torch_mod=torch
+                    )
+                )
+                if not ok_varlen:
+                    _decline_early(varlen_reason)
+                atom_mask = varlen_mask
             rope_cos = rope_cos.contiguous()
             rope_sin = rope_sin.contiguous()
-            atom_mask = None
             swa_layers = _get_swa_layers_for_detect(inst)
             assert swa_layers is not None
             import torch.nn as _nn
@@ -3341,23 +3548,43 @@ def _dispatch_esmfold2_atom_swa_call(
             if isinstance(atom_mask, torch.Tensor)
             else torch.ones(a_in.shape[:-1], dtype=torch.uint8, device=a_in.device)
         )
-        res = _try_atom_swa_transformer_fwd(
-            a_in,
-            mod_in,
-            rope_cos,
-            rope_sin,
-            mask_arg,
-            entry.slab,
-            ws,
-            op_flags=op_flags,
-            n_blocks=spec.n_blocks,
-            h_s=spec.h_s,
-            d_s=spec.d_s,
-            half_window=spec.half_window,
-            single_trans_hidden=spec.single_trans_hidden,
-            eps_norm=spec.eps_norm,
-            has_gate=spec.has_gate,
-        )
+        if zero_invalid_attn_only:
+            res = torch_ops.atom_swa_transformer_fwd(
+                a_in,
+                mod_in,
+                rope_cos,
+                rope_sin,
+                mask_arg,
+                entry.slab,
+                ws,
+                op_flags=op_flags,
+                n_blocks=spec.n_blocks,
+                h_s=spec.h_s,
+                d_s=spec.d_s,
+                half_window=spec.half_window,
+                single_trans_hidden=spec.single_trans_hidden,
+                eps_norm=spec.eps_norm,
+                has_gate=spec.has_gate,
+                zero_invalid_attn_only=True,
+            )
+        else:
+            res = _try_atom_swa_transformer_fwd(
+                a_in,
+                mod_in,
+                rope_cos,
+                rope_sin,
+                mask_arg,
+                entry.slab,
+                ws,
+                op_flags=op_flags,
+                n_blocks=spec.n_blocks,
+                h_s=spec.h_s,
+                d_s=spec.d_s,
+                half_window=spec.half_window,
+                single_trans_hidden=spec.single_trans_hidden,
+                eps_norm=spec.eps_norm,
+                has_gate=spec.has_gate,
+            )
         if res is None:
             _decline_early("native_op_returned_none")
         out_t = _restore_tensor_dtype(res[0] if isinstance(res, tuple) else res, orig_a_dt)
@@ -3452,6 +3679,7 @@ def _run_esmfold2_esmc_combine(
     save_for_bwd: bool = False,
     x_out_is_fp32: bool = True,
     apply_softmax: bool = False,
+    seqlen_offset: int = 0,
 ) -> tuple[Any, Any]:
     """Run ESMC inside ESMFold2 with streaming ``esm_s_combine`` weights.
 
@@ -3463,6 +3691,8 @@ def _run_esmfold2_esmc_combine(
     import torch
     from ariax_formers.plugins import esmc as _esmc_plugin
 
+    off = int(seqlen_offset)
+    off_kw = {"seqlen_offset": off} if off else {}
     if esm_s_combine is not None and not save_for_bwd:
         cw = esm_s_combine.to(device=x.device, dtype=torch.float32)
         if apply_softmax:
@@ -3478,6 +3708,7 @@ def _run_esmfold2_esmc_combine(
                 x_out_is_fp32=bool(x_out_is_fp32),
                 combine_weights=cw.contiguous(),
                 combine_out_is_fp32=True,
+                **off_kw,
             )
         except (RuntimeError, NotImplementedError, ValueError, TypeError):
             pass
@@ -3490,6 +3721,7 @@ def _run_esmfold2_esmc_combine(
         collect_all=True,
         save_for_bwd=bool(save_for_bwd),
         x_out_is_fp32=bool(x_out_is_fp32),
+        **off_kw,
     )
     if esm_s_combine is None:
         return x_out, all_h

@@ -711,6 +711,18 @@ def query_metal_device_caps(
     }
 
 
+def _emit_mps_startup_banner() -> None:
+    try:
+        from ariax_formers.core import backends as _afm_backends
+        from ariax_formers.metal import _metal_memory_policy as _metal_mem
+
+        chip = str(_metal_mem._chip_name() or "").strip()
+        det = f"{chip}, MPS" if chip else "Apple Silicon MPS"
+        _afm_backends.emit_startup_banner("metal", det)
+    except Exception:
+        pass
+
+
 def load_metal_mps_ext(*, auto_build: bool = True) -> Any:
     """Load ``libariax_formers_torch_mps.so`` into ``torch.ops.ariax_formers_mps``."""
     import torch
@@ -722,9 +734,11 @@ def load_metal_mps_ext(*, auto_build: bool = True) -> Any:
     cached_ext = _find_cached_metal_mps_ext(str(torch.__version__))
     if cached_ext is not None:
         torch.ops.load_library(str(cached_ext))
+        _emit_mps_startup_banner()
         return torch.ops.ariax_formers_mps
     if not auto_build:
         raise RuntimeError("ariax_formers_mps extension is not loaded and auto_build=False.")
     res = build_metal_mps_backend(build_torch_ext=True)
     torch.ops.load_library(str(res.torch_ext))
+    _emit_mps_startup_banner()
     return torch.ops.ariax_formers_mps

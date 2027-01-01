@@ -1716,12 +1716,11 @@ def test_startup_banner_once_per_process_and_opt_outs(monkeypatch):
     afm_backends.reset_activation_banners()
 
     buf = io.StringIO()
-    assert afm_backends.emit_startup_banner("cuda", "PyTorch sm120a", stream=buf) is False
-    monkeypatch.setenv("AFM_BANNER", "1")
+    # Emits cleanly once per process on non-TTY streams by default (no ANSI escape noise).
     assert afm_backends.emit_startup_banner("cuda", "PyTorch sm120a", stream=buf) is True
     assert afm_backends.emit_startup_banner("cuda", "second call", stream=buf) is False
-    monkeypatch.delenv("AFM_BANNER", raising=False)
     out = buf.getvalue()
+    assert out.count("Powered by ariax-formers") == 1
     assert "▄▀█ █▀█ █ ▄▀█ ▀▄▀ ▄▄ █▀▀ █▀█ █▀█ █▀▄▀█ █▀▀ █▀█ █▀" in out
     assert f"Powered by ariax-formers {afm.__version__}" in out
     assert "CUDA (PyTorch sm120a)" in out

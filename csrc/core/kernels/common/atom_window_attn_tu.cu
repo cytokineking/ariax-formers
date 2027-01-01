@@ -3735,7 +3735,8 @@ __global__ void __launch_bounds__(128) aw_dit_gated_res_rms_mod_v2_kernel(
     float eps,
     uint64_t mask_batch_stride,
     uint8_t zero_invalid_queries,
-    uint8_t mod_silu = 0u) {
+    uint8_t mod_silu = 0u,
+    uint8_t zero_invalid_delta = 0u) {
   const uint32_t wid = threadIdx.x >> 5;
   const uint32_t lane = threadIdx.x & 31u;
   const uint64_t row = static_cast<uint64_t>(blockIdx.x) * 4ULL + wid;
@@ -3744,13 +3745,15 @@ __global__ void __launch_bounds__(128) aw_dit_gated_res_rms_mod_v2_kernel(
   const uint32_t a_idx = static_cast<uint32_t>(row - b_idx * N_atoms);
   bf* xo = x_out + row * C;
   bf* uo = u_next ? (u_next + row * C) : nullptr;
-  if (zero_invalid_queries && atom_mask && atom_mask[b_idx * mask_batch_stride + a_idx] == 0u) {
+  const bool is_invalid = atom_mask && atom_mask[b_idx * mask_batch_stride + a_idx] == 0u;
+  if (zero_invalid_queries && is_invalid) {
     for (uint32_t c = lane; c < C; c += 32u) {
       xo[c] = aw_f32_to_bf16(0.0f);
       if (uo) uo[c] = aw_f32_to_bf16(0.0f);
     }
     return;
   }
+  const bool zero_d = (zero_invalid_delta != 0u) && is_invalid;
   const bf* xi = x_in + row * C;
   const bf* di = delta + row * C;
   const uint64_t m_row = mod_broadcast_b ? static_cast<uint64_t>(a_idx) : row;
@@ -3759,9 +3762,13 @@ __global__ void __launch_bounds__(128) aw_dit_gated_res_rms_mod_v2_kernel(
 
   float sum_sq = 0.0f;
   for (uint32_t c = lane; c < C; c += 32u) {
-    float g = aw_bf16_to_f32(gate_p[c]);
-    if (mod_silu) g *= aw_sigmoid_f32(g);
-    const float y = fmaf(g, aw_bf16_to_f32(di[c]), aw_bf16_to_f32(xi[c]));
+    const float xv = aw_bf16_to_f32(xi[c]);
+    float y = xv;
+    if (!zero_d) {
+      float g = aw_bf16_to_f32(gate_p[c]);
+      if (mod_silu) g *= aw_sigmoid_f32(g);
+      y = fmaf(g, aw_bf16_to_f32(di[c]), xv);
+    }
     xo[c] = aw_f32_to_bf16(y);
     if (uo) {
       const float yr = aw_bf16_to_f32(xo[c]);
@@ -4733,6 +4740,9 @@ int32_t pf_atom_swa_transformer_fwd_launch(
   if (p.B_samples > AFM_PF_MAX_BATCH || p.D_a > 64u || (p.D_a & 1u) != 0u) {
     return AFM_PF_ERR_INVALID_ARG;
   }
+  if (p.zero_invalid_queries && p.zero_invalid_attn_only) {
+    return AFM_PF_ERR_INVALID_ARG;
+  }
   if (!a_in || !a_out || !p.blocks) return AFM_PF_ERR_INVALID_ARG;
   if ((rope_cos == nullptr) != (rope_sin == nullptr)) return AFM_PF_ERR_INVALID_ARG;
   if (!p.mod_is_precomputed && !c_cond) return AFM_PF_ERR_INVALID_ARG;
@@ -4866,6 +4876,7 @@ int32_t pf_atom_swa_transformer_fwd_launch(
     }
 
     // 3) +-half_window SWA attention (TC 32x160 for D==32 && half_window==64; scalar fallback).
+    const uint8_t attn_zero_q = (p.zero_invalid_queries || p.zero_invalid_attn_only) ? 1u : 0u;
     const bf* gp = p.has_gate ? (qkv + 3ULL * HD) : nullptr;
     const bool use_swa_tc = (p.D_a == kAwD32) && (p.half_window == kAtomSwaHalfWindow) &&
                             aw_is_16b_aligned(qkv) && ((qkv_stride & 7ULL) == 0ULL);
@@ -4874,13 +4885,13 @@ int32_t pf_atom_swa_transformer_fwd_launch(
       atom_swa_32x160_d32_fwd_kernel<<<grid, 128u, 0, stream>>>(
           qkv, qkv + HD, qkv + 2ULL * HD, gp, atom_mask_u8,
           o_attn, p.B_samples, p.N_atoms, W, p.H_a, qkv_stride, scale_log2e,
-          p.mask_batch_stride, p.zero_invalid_queries);
+          p.mask_batch_stride, attn_zero_q);
     } else {
       atom_swa_scalar_fwd_kernel<<<grid, 128u, 0, stream>>>(
           qkv, qkv + HD, qkv + 2ULL * HD, gp, atom_mask_u8,
           o_attn, p.B_samples, p.N_atoms, W, p.H_a, p.D_a,
           static_cast<int32_t>(p.half_window), qkv_stride, scale,
-          p.mask_batch_stride, p.zero_invalid_queries);
+          p.mask_batch_stride, attn_zero_q);
     }
     if (cudaGetLastError() != cudaSuccess) return AFM_PF_ERR_CUDA;
 
@@ -4897,7 +4908,7 @@ int32_t pf_atom_swa_transformer_fwd_launch(
     aw_dit_gated_res_rms_mod_v2_kernel<<<static_cast<unsigned>((BN + 3ULL) / 4ULL), 128u, 0, stream>>>(
         cur_a, qkv, mod, atom_mask_u8, next_a, u_buf,
         BN, p.N_atoms, C_a, 2u, 3u, 4u, p.mod_broadcast_b, p.eps,
-        p.mask_batch_stride, p.zero_invalid_queries, precomp_mod_silu);
+        p.mask_batch_stride, p.zero_invalid_queries, precomp_mod_silu, p.zero_invalid_attn_only);
     if (cudaGetLastError() != cudaSuccess) return AFM_PF_ERR_CUDA;
 
     // 5) SwiGLU MLP (reusing small-M 32x64x32 TC kernel when BN <= 512!) + raw gate_mlp residual.
@@ -5227,6 +5238,8 @@ int32_t pf_atom_swa_transformer_fwd_backend(
   const uint8_t qk_norm = afm_pf_swa_get_qk_norm(args);
   const uint8_t mask_batch = afm_pf_swa_get_mask_batch(args);
   const uint8_t zero_invalid_q = afm_pf_swa_get_zero_invalid_q(args);
+  const uint8_t zero_invalid_attn_only = afm_pf_swa_get_zero_invalid_attn_only(args);
+  if (zero_invalid_q && zero_invalid_attn_only) return AFM_PF_ERR_INVALID_ARG;
   if (rope_dtype > AFM_PF_ROPE_DTYPE_BF16 || rope_layout > AFM_PF_ROPE_LAYOUT_INTERLEAVED) {
     return AFM_PF_ERR_INVALID_ARG;
   }
@@ -5304,6 +5317,7 @@ int32_t pf_atom_swa_transformer_fwd_backend(
   p.qk_norm = qk_norm;
   p.mask_batch_stride = mask_batch ? static_cast<uint64_t>(args->N_atoms) : 0ULL;
   p.zero_invalid_queries = zero_invalid_q;
+  p.zero_invalid_attn_only = zero_invalid_attn_only;
   p.eps = args->eps_a;
   p.eps_qk = args->eps_qk;
   p.scale_override = args->scale_override;
@@ -5412,6 +5426,8 @@ int32_t pf_atom_fwd_v2_backend(
     p.qk_norm = ((f & AFM_PF_OP_DIFF_QK_NORM) != 0ULL) ? 1u : 0u;
     p.mask_batch_stride = (io & AFM_ATOM_IO_MASK_BATCH) ? static_cast<uint64_t>(sp.N) : 0ULL;
     p.zero_invalid_queries = (io & AFM_ATOM_IO_ZERO_QUERY) ? 1u : 0u;
+    p.zero_invalid_attn_only = (io & AFM_ATOM_IO_ZERO_ATTN_ONLY) ? 1u : 0u;
+    if (p.zero_invalid_queries && p.zero_invalid_attn_only) return AFM_PF_ERR_INVALID_ARG;
     p.eps = call->eps_a;
     p.eps_qk = call->eps_qk;
     p.scale_override = call->scale;

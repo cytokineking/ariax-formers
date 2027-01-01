@@ -134,6 +134,7 @@ _STATIC_TRIGGER_NAMES: dict[str, tuple[str, ...]] = {
     "rfd3na.model.layers.blocks": ("rf3_rfd3",),
     "rfd3na.model.layers.pairformer_layers": ("rf3_rfd3",),
     "rfproteina.nn.local_latents_transformer": ("rfd4_proteina",),
+    "src.custom_design.colabdesign.af.model": ("colabdesign",),
     "transformers.models.esm.modeling_esm": ("esmc",),
     "transformers.models.esm.modeling_esmfold": ("hf_esmfold", "esmfold2"),
     "transformers.models.esmc.modeling_esmc": ("esmc",),
@@ -149,6 +150,7 @@ _KNOWN_BUILTINS = frozenset(
 _EXPLICIT_API_HOST_PACKAGES: dict[str, tuple[str, ...]] = {
     "colabdesign": ("functions",),
     "custom_design": ("functions",),
+    "src.custom_design": ("functions",),
 }
 
 
@@ -180,17 +182,21 @@ def _safe_module_attr(mod: Any, name: str, default: Any = None) -> Any:
 
 def _package_uses_explicit_api(fullname: str) -> bool:
     """Return True if *fullname* or a loaded host package declares explicit Tier-1 ownership."""
-    root_name = fullname.split(".", 1)[0]
-    root = sys.modules.get(root_name)
-    if root is not None and bool(_safe_module_attr(root, "__ariax_formers_explicit_api__", False)):
-        return True
-    mod = sys.modules.get(fullname)
-    if mod is not None and bool(_safe_module_attr(mod, "__ariax_formers_explicit_api__", False)):
-        return True
-    for host_name in _EXPLICIT_API_HOST_PACKAGES.get(root_name, ()):
-        host = sys.modules.get(host_name)
-        if host is not None and bool(_safe_module_attr(host, "__ariax_formers_explicit_api__", False)):
+    parts = fullname.split(".")
+    root_name = parts[0]
+    two_seg = f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else ""
+    prefix_names = (root_name, two_seg) if two_seg else (root_name,)
+    check_names = (*prefix_names, fullname) if fullname not in prefix_names else prefix_names
+    for mod_name in check_names:
+        mod = sys.modules.get(mod_name)
+        if mod is not None and bool(_safe_module_attr(mod, "__ariax_formers_explicit_api__", False)):
             return True
+    for prefix in prefix_names:
+        for host_name in _EXPLICIT_API_HOST_PACKAGES.get(prefix, ()):
+            host = sys.modules.get(host_name)
+            if host is not None and bool(_safe_module_attr(host, "__ariax_formers_explicit_api__", False)):
+                return True
+    match_keys = (*check_names, "*")
     for loaded in tuple(sys.modules.values()):
         if loaded is None:
             continue
@@ -198,10 +204,10 @@ def _package_uses_explicit_api(fullname: str) -> bool:
         if not targets:
             continue
         if isinstance(targets, str):
-            if targets in (root_name, fullname, "*"):
+            if targets in match_keys:
                 return True
         elif isinstance(targets, (tuple, list, set, frozenset)):
-            if root_name in targets or fullname in targets or "*" in targets:
+            if any(k in targets for k in match_keys):
                 return True
     return False
 
@@ -272,6 +278,13 @@ def _is_standalone_mps_auto(
     from ariax_formers.core import env as afm_env
 
     return bool(afm_env.mps_enabled())
+
+
+def _has_tpu_runtime_hint() -> bool:
+    """Keep the shared hint check lazy during sitecustomize registration."""
+    from ariax_formers.core import env as afm_env
+
+    return afm_env.has_tpu_runtime_hint()
 
 
 def _resolve_backend_target(
@@ -408,7 +421,28 @@ class _PostImportLoader:
 
 _SESSION_LISTENERS: list[Any] = []
 _SESSION_LISTENERS_LOCK: Any | None = None
+_AUTO_PATCH_LOCAL: Any | None = None
 _VERBOSE_ATEXIT_REGISTERED: bool = False
+
+
+def _get_auto_patch_local() -> Any:
+    global _AUTO_PATCH_LOCAL
+    loc = _AUTO_PATCH_LOCAL
+    if loc is None:
+        with _get_listeners_lock():
+            loc = _AUTO_PATCH_LOCAL
+            if loc is None:
+                import threading
+
+                loc = threading.local()
+                _AUTO_PATCH_LOCAL = loc
+    return loc
+
+
+def is_auto_patch_active() -> bool:
+    """Return True while the lazy auto-patch hook is calling ``plugin.patch()``."""
+    loc = _AUTO_PATCH_LOCAL
+    return loc is not None and int(getattr(loc, "depth", 0)) > 0
 
 
 def _emit_verbose_dispatch_summary() -> None:
@@ -784,13 +818,19 @@ class _AriaxAutoPatchFinder:
                 raise
             return
         req_backend = afm_backends.configured_backend()
-        if req_backend in ("auto", "metal") and any(
+        has_non_cuda_only = any(
             name not in afm_backends.CUDA_ONLY_PLUGINS for name, _ in candidates
-        ):
+        )
+        if req_backend in ("auto", "metal") and has_non_cuda_only:
             _maybe_configure_metal_before_jax(strict=eff_strict, allow_auto=True)
         from ariax_formers.core import env as afm_env
 
-        target_obj, resolved_name = _resolve_backend_target(afm_backends, req_backend)
+        if req_backend == "auto" and not has_non_cuda_only and not _has_tpu_runtime_hint():
+            # Pure-PyTorch triggers in auto mode only depend on CUDA/MPS/CPU (plus TPU when hinted);
+            # skip select_af2_backend so we never import _af2_common or jax unnecessarily.
+            target_obj, resolved_name = None, "cpu"
+        else:
+            target_obj, resolved_name = _resolve_backend_target(afm_backends, req_backend)
         # Validate the entire trigger before applying any patches in strict mode.
         eligible = []
         for name, plugin_obj in candidates:
@@ -834,7 +874,12 @@ class _AriaxAutoPatchFinder:
                     with lock:
                         self._session_order.append(name)
                     _notify_plugin_listeners(name)
-                res = plugin.patch(strict=eff_strict)
+                auto_loc = _get_auto_patch_local()
+                auto_loc.depth = int(getattr(auto_loc, "depth", 0)) + 1
+                try:
+                    res = plugin.patch(strict=eff_strict)
+                finally:
+                    auto_loc.depth = max(0, int(getattr(auto_loc, "depth", 1)) - 1)
             except Exception:
                 if eff_strict:
                     raise

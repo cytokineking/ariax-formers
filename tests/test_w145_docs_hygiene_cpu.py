@@ -451,6 +451,7 @@ def test_kernel_api_reference_symbols_exist_and_importable() -> None:
             "is_in_graph_capture", "load_torch_ext", "DEFAULT_CUBLAS_WS_BYTES",
             "allocate_cublas_workspace", "capture_guard", "capture_pairformer_graph", "CapturedGraph",
             "ModelKind", "NormKind", "OpFlag", "EsmcFlag", "ESM2_OP_FLAGS",
+            "MPS_AUTOGRAD_SUPPORTED",
             "pack_pairformer_slab", "pack_ref_slab", "unpack_ref_slab",
             "pairformer_fwd", "pair_only_fwd", "pairformer_bwd",
             "msa_module_fwd", "diff_transformer_fwd", "esm2_forward",

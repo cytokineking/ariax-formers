@@ -1,6 +1,6 @@
 # Hardware Capabilities Matrix
 
-> **Version:** `ariax-formers v1.1.0` · **License:** `LicenseRef-AriaxBio-SAL-1.2`
+> **Version:** `ariax-formers v1.1.2` · **License:** `LicenseRef-AriaxBio-SAL-1.2`
 
 Use this guide to choose the right machine for structure prediction, binder design, or protein language modeling. Through standard hooks and plugins, any unsupported chip, model, or shape **fails open cleanly** to stock PyTorch or JAX without crashing.
 
@@ -37,17 +37,17 @@ Use this guide to choose the right machine for structure prediction, binder desi
 | **AF2 / Multimer / ColabFold / ColabDesign / BindCraft2** | JAX | Certified (`F`, `F+B`) | Certified (`F`, `F+B`) | Certified (`F`, `F+B`) | Certified (`F`, `F+B`) | Planned | Certified (`F`, `F+B` + remat) | Native ops + cap-gated trunks (`M5 Max` measured) | Fail-open |
 | **AlphaFold 3 Pairformer / MSA / Diffusion** | JAX | Certified (`F+B` PF, `F` MSA/Diff) | Certified (`F+B` PF, `F` MSA/Diff) | Certified (`F+B` PF, `F` MSA/Diff) | Certified (`F+B` PF, `F` MSA/Diff) | Planned | Certified on `v6e-1` (`F`, `F+B`, `L<=1024`) | Cap-gated external FFI (`csrc/jax_metal_ffi/`) | Fail-open |
 | **Boltz-2 / OpenFold3 / Protenix v2** | PyTorch | Certified (`F`, `F+B`) | Certified (`F`, `F+B`) | Certified (`F`, `F+B`) | Preview | Planned | Scoped Tier-1 XLA inference *(Tier-2 fails open)* | Default-on MPS (inference `convert()`) | Fail-open |
-| **OpenDDE-v2 / Biohub ESMFold2-Fast** | PyTorch | Certified (`F`, EF2 `F+B`) | Certified (core) | Certified (core) | Preview | Planned | Scoped Tier-1 XLA inference *(Tier-2 fails open)* | Default-on MPS (inference `convert()`) | Fail-open |
+| **OpenDDE-v2 / Biohub ESMFold2-Fast** | PyTorch | Certified (`F`, EF2 `F+B`) | Certified (core) | Certified (core) | Preview | Planned | Scoped Tier-1 XLA inference *(Tier-2 fails open)* | Default-on MPS (`F`, EF2 `F+B`) | Fail-open |
 | **BoltzGen** | PyTorch | Certified (`F`) | Certified (Diff) | Certified (Diff) | Preview | Planned | Fail-open | Default-on MPS (inference `convert()`) | Fail-open |
-| **PLMs (`ESMC`, `ESM3`, `ESM2`, `HF ESMFold`)** | PyTorch | Certified (`F`, `F+B`, LoRA) | Certified (`ESMC`) | Certified (`ESMC`, `ESM3`) | Preview | Planned | Fail-open | Default-on MPS + opt-in W8A16 | Fail-open |
+| **PLMs (`ESMC`, `ESM3`, `ESM2`, `HF ESMFold`)** | PyTorch | Certified (`F`, `F+B`, LoRA) | Certified (`ESMC`) | Certified (`ESMC`, `ESM3`) | Preview | Planned | Fail-open | Default-on MPS (`F`, frozen ESMC `F+B`) + opt-in W8A16 | Fail-open |
 | **`ProteinMPNN` / `SolubleMPNN` / `LigandMPNN`** | PyTorch + JAX | Certified (PyTorch + JAX FFI) | Certified | Certified | Preview | Planned | Fail-open | Default-on MPS (`mpnn_decode`) | Fail-open |
 | **Standalone `Flash-IPA`** (`OpenFold`, `BioEmu`, `IgFold`) | PyTorch | Certified (`F+B`, FP32) | Certified (`F+B`, FP32) | Certified (`F+B`, FP32) | Preview | Planned | Fail-open | Default-on MPS (`F` + `ipa_bwd_v2`) | Fail-open |
 | **Sparse kNN / Edge-Attention / Reduce** | PyTorch | Certified (`F+B`) | Certified (`F+B`) | Certified (`F+B`) | Preview | Planned | Fail-open | Default-on MPS (`F` + `F+B` ops) | Fail-open |
 | **All-Atom `F+B` & Ecosystem (`RF3`/`RFD4`/`Mol-1`/`ProMera-2`/`BioEmu2`/`Chai-1`)** | PyTorch | Kernel-verified | Kernel-verified | Kernel-verified | Preview | Planned | Fail-open | Default-on MPS (op/shape-dependent) | Fail-open |
 
-### Non-CUDA Backend Notes (`v1.1.0`)
+### Non-CUDA Backend Notes (`v1.1.2`)
 
-- **Apple Silicon PyTorch MPS:** Default-on under `AFM_BACKEND=auto` across all 17 PyTorch plugins (opt out via `AFM_MPS=0`, `AFM_BACKEND=cpu`, or `AFM_DISABLE=1`). Structural `convert()` on MPS is inference-only (rejects training, active autograd, and direct `pack_ref_slab()` calls); dedicated `torch.ops.ariax_formers_mps.*` ops expose deterministic backward passes (`triattn_bwd`, `single_apb_bwd`, `pair_swiglu_bwd`, `trimul_bwd`, `ipa_bwd_v2`, `edge_attn_bwd`, `edge_reduce_bwd`). Opt-in W8A16 inference requires both `AFM_PRECISION=fast` and `AFM_W8=esmc|diff|all`.
+- **Apple Silicon PyTorch MPS:** Default-on under `AFM_BACKEND=auto` across all 17 PyTorch plugins (opt out via `AFM_MPS=0`, `AFM_BACKEND=cpu`, or `AFM_DISABLE=1`). Structural `convert()` on MPS is inference-only for general models (rejecting training and direct `pack_ref_slab()` calls), with frozen-weight differentiable `ESMFold2` `C_z=256` pair-only `F+B` (checkpointed native Metal backward kernels) and chunk-checkpointed frozen-weight `ESMC` `F+B` enabled (`ariax_formers.torch.MPS_AUTOGRAD_SUPPORTED = True`); dedicated `torch.ops.ariax_formers_mps.*` ops expose deterministic backward passes (`triattn_bwd`, `single_apb_bwd`, `pair_swiglu_bwd`, `trimul_bwd`, `ipa_bwd_v2`, `edge_attn_bwd`, `edge_reduce_bwd`). Opt-in W8A16 inference requires both `AFM_PRECISION=fast` and `AFM_W8=esmc|diff|all`.
 - **Apple Silicon JAX Metal:** AF2 negotiates a 48-bit `metaljax` capability mask (coarse trunks, gradient trunks, and Flash-IPA activate only when advertised). AF3 uses capability-gated external FFI (`csrc/jax_metal_ffi/`) when `metaljax` exports `metaljax_register_external_ffi`.
 - **Google Cloud TPU (`torch_xla_bridge`):** JAX runs natively via Pallas Mosaic. For PyTorch on TPU, Tier-2 plugins fail open cleanly; Tier-1 `convert()` includes a scoped inference-only `torch_xla_bridge` for eligible `Pairformer`, `pair_only`, and `MSA` calls (CPU/shim-verified; training and active gradients are rejected).
 

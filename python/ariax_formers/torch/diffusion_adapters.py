@@ -174,6 +174,7 @@ class UnifiedDiffusionSpec:
     layers_attr: str = "layers"
     model_kind: int = int(ModelKind.DIFFUSION)
     extra_meta: dict[str, Any] = field(default_factory=dict)
+    has_pair_norm_bias: bool = False
 
 
 @dataclass(frozen=True)
@@ -488,10 +489,56 @@ def _resolve_adaln_generic(
     if adaln is None:
         return None
 
+    og_sub_names = (
+        ("output_projection_gate", "output_projection", "output_projection_linear", "out_gate", "output_gate", "og", "proj_og", "linear_og", "linear_a_last", "linear_s", "attn_gate")
+        if slot == "attn"
+        else ("output_projection_gate", "output_gate", "out_gate", "og", "proj_og", "linear_og", "linear_s", "mlp_gate", "output_projection", "output_projection_linear")
+    )
+    og_blk_names = (
+        ("output_projection", "output_projection_linear", "attn_gate", "out_gate", "og_attn", "attn_og", "attn_out_gate", "output_proj_1", "proj_og_attn", "gate_attn")
+        if slot == "attn"
+        else ("output_projection_transition", "mlp_gate", "output_gate", "og_trans", "trans_og", "trans_out_gate", "output_proj_2", "proj_og_trans", "gate_trans")
+    )
+
+    def _find_og() -> nn.Linear | None:
+        lin = _get_linear(sub, og_sub_names)
+        if lin is None and blk is not None:
+            lin = _get_linear(blk, og_blk_names)
+        return lin
+
     ln_s = _get_norm(
         adaln, ("s_norm", "ln_s", "norm_s", "layer_norm_s", "layernorm_s", "cond_norm", "norm")
     )
     if ln_s is None:
+        # Biohub ESMFold2 functional AdaptiveLayerNorm: 1D s_scale + s_gate + s_shift (no ln_s child).
+        raw_s_scale = getattr(adaln, "s_scale", None)
+        s_gate = _get_linear(adaln, ("s_gate", "gamma", "proj_gamma", "linear_gamma"))
+        s_shift = _get_linear(adaln, ("s_shift", "s_bias", "beta", "proj_beta", "linear_beta"))
+        if (
+            isinstance(raw_s_scale, torch.Tensor)
+            and raw_s_scale.ndim == 1
+            and getattr(adaln, "s_scale_bias", None) is None
+            and s_gate is not None
+            and s_shift is not None
+            and s_shift.bias is None
+            and int(raw_s_scale.numel()) == int(s_gate.in_features) == int(s_shift.in_features)
+            and int(s_gate.out_features) == int(s_shift.out_features)
+        ):
+            og_lin = _find_og()
+            if og_lin is None:
+                return None
+            return {
+                "adaln": adaln,
+                "ln_s": None,
+                "ln_s_w": raw_s_scale,
+                "eps": _norm_eps(adaln, 1e-5),
+                "gamma_w": s_gate.weight,
+                "gamma_b": s_gate.bias,
+                "beta_w": s_shift.weight,
+                "og": og_lin,
+                "packed_s_affine": False,
+                "bare_s_scale": True,
+            }
         return None
     ln_s_w = getattr(ln_s, "weight", None)
     if not isinstance(ln_s_w, torch.Tensor):
@@ -505,27 +552,14 @@ def _resolve_adaln_generic(
         gamma_b = s_scale_bias if isinstance(s_scale_bias, torch.Tensor) else None
         if gamma_b is None and packed_s_affine.bias is not None:
             gamma_b, _ = packed_s_affine.bias.chunk(2, dim=0)
-        og_lin = _get_linear(
-            sub,
-            (
-                ("output_projection_gate", "output_projection", "out_gate", "output_gate", "og", "proj_og", "linear_og", "linear_a_last", "linear_s")
-                if slot == "attn"
-                else ("output_projection_gate", "output_gate", "out_gate", "og", "proj_og", "linear_og", "linear_s", "output_projection")
-            ),
-        )
-        if og_lin is None and blk is not None:
-            og_names = (
-                ("output_projection", "output_projection_linear", "attn_gate", "out_gate", "og_attn", "attn_og")
-                if slot == "attn"
-                else ("output_projection_transition", "mlp_gate", "output_gate", "og_trans", "trans_og")
-            )
-            og_lin = _get_linear(blk, og_names)
+        og_lin = _find_og()
         if og_lin is None:
             return None
         return {
             "adaln": adaln,
             "ln_s": ln_s,
             "ln_s_w": ln_s_w,
+            "eps": _norm_eps(ln_s, 1e-5),
             "gamma_w": gamma_w,
             "gamma_b": gamma_b,
             "beta_w": beta_w,
@@ -534,10 +568,13 @@ def _resolve_adaln_generic(
             "bare_s_scale": False,
         }
 
-    # Biohub ESMFold2: bare nn.Parameter s_scale OR standard Linear gamma/s_scale/gate_proj
-    gamma_lin = _get_linear(adaln, ("s_scale", "gamma", "proj_gamma", "linear_gamma", "linear_s", "gate_proj"))
+    # Biohub ESMFold2: bare nn.Parameter s_scale OR standard Linear gamma/s_scale/s_gate/gate_proj
+    gamma_lin = _get_linear(
+        adaln, ("s_scale", "s_gate", "gamma", "proj_gamma", "linear_gamma", "linear_s", "gate_proj")
+    )
     beta_lin = _get_linear(
-        adaln, ("s_bias", "beta", "proj_beta", "linear_beta", "linear_s_nobias", "linear_nobias_s", "shift_proj")
+        adaln,
+        ("s_bias", "s_shift", "beta", "proj_beta", "linear_beta", "linear_s_nobias", "linear_nobias_s", "shift_proj"),
     )
     bare_s_scale = False
     gamma_w: torch.Tensor | None = None
@@ -557,25 +594,14 @@ def _resolve_adaln_generic(
     if beta_lin.bias is not None:
         return None
 
-    og_sub_names = (
-        ("output_projection_gate", "output_projection", "output_projection_linear", "out_gate", "output_gate", "og", "proj_og", "linear_og", "linear_a_last", "linear_s", "attn_gate")
-        if slot == "attn"
-        else ("output_projection_gate", "output_gate", "out_gate", "og", "proj_og", "linear_og", "linear_s", "mlp_gate", "output_projection", "output_projection_linear")
-    )
-    og_lin = _get_linear(sub, og_sub_names)
-    if og_lin is None and blk is not None:
-        og_blk_names = (
-            ("output_projection", "output_projection_linear", "attn_gate", "out_gate", "og_attn", "attn_og", "attn_out_gate", "output_proj_1", "proj_og_attn", "gate_attn")
-            if slot == "attn"
-            else ("output_projection_transition", "mlp_gate", "output_gate", "og_trans", "trans_og", "trans_out_gate", "output_proj_2", "proj_og_trans", "gate_trans")
-        )
-        og_lin = _get_linear(blk, og_blk_names)
+    og_lin = _find_og()
     if og_lin is None:
         return None
     return {
         "adaln": adaln,
         "ln_s": ln_s,
         "ln_s_w": ln_s_w,
+        "eps": _norm_eps(ln_s, 1e-5),
         "gamma_w": gamma_w,
         "gamma_b": gamma_b,
         "beta_w": beta_lin.weight,
@@ -753,39 +779,98 @@ def detect_unified_diffusion_transformer(mod: nn.Module) -> UnifiedDiffusionSpec
         and len(attn_blocks) > 0
         and len(attn_blocks) == len(trans_blocks)
     ):
-        apb0 = _unwrap_ckpt(attn_blocks[0])
-        tr0 = _unwrap_ckpt(trans_blocks[0])
-        qkvgo = _resolve_apb_qkvgo(apb0)
-        a_ad = _resolve_adaln_generic(apb0, None, "attn")
-        t_ad = _resolve_adaln_generic(tr0, None, "trans")
-        t_w = _resolve_trans_weights(tr0)
-        if qkvgo is None or a_ad is None or t_ad is None or t_w is None:
-            return None
-        c_s = int(qkvgo["q_w"].shape[1])
-        hd = int(qkvgo["q_w"].shape[0])
-        c_s_cond = int(a_ad["ln_s_w"].numel())
-        if tuple(a_ad["gamma_w"].shape) != (c_s, c_s_cond) or int(t_ad["gamma_w"].shape[1]) != c_s_cond:
-            return None
-        ln_z, z_lin = _get_pair_norm_and_proj(apb0, None, _get_norm(mod, ("layer_norm_z", "norm_z", "ln_z", "layernorm_z")))
-        precomp = z_lin is None
-        h_s = _infer_declared_heads(apb0, (qkvgo["attn_obj"],))
-        if not precomp and z_lin is not None:
-            h_s = int(z_lin.out_features)
-            c_z = int(z_lin.in_features)
-        else:
-            c_z = 0
-            if h_s <= 0:
-                h_s = hd // 48 if hd % 48 == 0 else (hd // 32 if hd % 32 == 0 else 1)
-        if h_s <= 0 or hd % h_s != 0:
-            return None
-        d_s = hd // h_s
-        norm_kind = int(NormKind.RMS) if _is_rms_norm_mod(a_ad["ln_s"]) else int(NormKind.LAYER)
-        has_q_bias = qkvgo["q_b"] is not None
-        has_go_bias = (qkvgo["g_b"] is not None) or (qkvgo["o_b"] is not None)
-        _, _, has_qk_norm = _get_qk_norms(apb0)
-        post_ln = _get_post_lnorm(tr0)
-        has_post_ln = post_ln is not None
-        has_rope = _has_rope_3d(mod, None, apb0)
+        stack_ln_z = _get_norm(mod, ("layer_norm_z", "norm_z", "ln_z", "layernorm_z"))
+        c_s = c_z = h_s = d_s = c_s_cond = hidden = 0
+        eps_norm = 1e-5
+        precomp = has_q_bias = has_go_bias = has_qk_norm = has_post_ln = has_rope = False
+        has_pair_norm_bias = False
+        norm_kind = int(NormKind.LAYER)
+        trans_kind = "swiglu"
+        swap_ab = False
+
+        for blk_idx, (raw_a, raw_t) in enumerate(zip(attn_blocks, trans_blocks)):
+            apb_i = _unwrap_ckpt(raw_a)
+            tr_i = _unwrap_ckpt(raw_t)
+            qkvgo_i = _resolve_apb_qkvgo(apb_i)
+            a_ad_i = _resolve_adaln_generic(apb_i, None, "attn")
+            t_ad_i = _resolve_adaln_generic(tr_i, None, "trans")
+            t_w_i = _resolve_trans_weights(tr_i)
+            if qkvgo_i is None or a_ad_i is None or t_ad_i is None or t_w_i is None:
+                return None
+            b_cs = int(qkvgo_i["q_w"].shape[1])
+            b_hd = int(qkvgo_i["q_w"].shape[0])
+            if b_cs <= 0 or b_hd <= 0 or tuple(qkvgo_i["o_w"].shape) != (b_cs, b_hd):
+                return None
+            if qkvgo_i["k_b"] is not None or qkvgo_i["v_b"] is not None:
+                return None
+            b_cond = int(a_ad_i["ln_s_w"].numel())
+            if b_cond <= 0 or int(t_ad_i["ln_s_w"].numel()) != b_cond:
+                return None
+            for ad_i in (a_ad_i, t_ad_i):
+                if (
+                    tuple(ad_i["gamma_w"].shape) != (b_cs, b_cond)
+                    or tuple(ad_i["beta_w"].shape) != (b_cs, b_cond)
+                    or tuple(ad_i["og"].weight.shape) != (b_cs, b_cond)
+                ):
+                    return None
+            b_hidden = int(t_w_i["hidden"])
+            if b_hidden <= 0 or b_hidden % b_cs != 0:
+                return None
+            b_eps = float(a_ad_i["eps"])
+            if not math.isclose(float(t_ad_i["eps"]), b_eps, rel_tol=1e-6, abs_tol=1e-12):
+                return None
+            ln_z_i, z_lin_i = _get_pair_norm_and_proj(apb_i, None, stack_ln_z)
+            b_precomp = z_lin_i is None
+            if not b_precomp:
+                assert z_lin_i is not None
+                if z_lin_i.bias is not None or int(z_lin_i.in_features) <= 0 or int(z_lin_i.out_features) <= 0:
+                    return None
+                b_hs = int(z_lin_i.out_features)
+                b_cz = int(z_lin_i.in_features)
+                if ln_z_i is not None and not math.isclose(_norm_eps(ln_z_i, b_eps), b_eps, rel_tol=1e-6, abs_tol=1e-12):
+                    return None
+                if ln_z_i is not None and getattr(ln_z_i, "bias", None) is not None:
+                    has_pair_norm_bias = True
+            else:
+                b_cz = 0
+                b_hs = _infer_declared_heads(apb_i, (qkvgo_i["attn_obj"],))
+                if b_hs <= 0:
+                    b_hs = b_hd // 48 if b_hd % 48 == 0 else (b_hd // 32 if b_hd % 32 == 0 else 1)
+            if b_hs <= 0 or b_hd % b_hs != 0:
+                return None
+            b_ds = b_hd // b_hs
+            b_q_bias = qkvgo_i["q_b"] is not None
+            b_go_bias = (qkvgo_i["g_b"] is not None) or (qkvgo_i["o_b"] is not None)
+            if blk_idx == 0:
+                c_s, c_z, h_s, d_s, c_s_cond, hidden = b_cs, b_cz, b_hs, b_ds, b_cond, b_hidden
+                eps_norm = b_eps
+                precomp = b_precomp
+                has_q_bias = b_q_bias
+                has_go_bias = b_go_bias
+                norm_kind = (
+                    int(NormKind.RMS)
+                    if (a_ad_i["ln_s"] is not None and _is_rms_norm_mod(a_ad_i["ln_s"]))
+                    else int(NormKind.LAYER)
+                )
+                trans_kind = str(t_w_i["trans_kind"])
+                swap_ab = bool(t_w_i["swap_ab"])
+                _, _, has_qk_norm = _get_qk_norms(apb_i)
+                has_post_ln = _get_post_lnorm(tr_i) is not None
+                has_rope = _has_rope_3d(mod, None, apb_i)
+            elif (
+                b_cs != c_s
+                or b_cz != c_z
+                or b_hs != h_s
+                or b_ds != d_s
+                or b_cond != c_s_cond
+                or b_hidden != hidden
+                or b_precomp != precomp
+                or b_q_bias != has_q_bias
+                or b_go_bias != has_go_bias
+                or not math.isclose(b_eps, eps_norm, rel_tol=1e-6, abs_tol=1e-12)
+            ):
+                return None
+
         flags = int(OpFlag.SINGLE_APB | OpFlag.SINGLE_ADALN | OpFlag.TRANS_SWIGLU)
         if precomp:
             flags |= int(OpFlag.SINGLE_PRECOMPUTED_BIAS)
@@ -797,7 +882,7 @@ def detect_unified_diffusion_transformer(mod: nn.Module) -> UnifiedDiffusionSpec
             flags |= int(OpFlag.DIFF_QK_NORM)
         if has_post_ln:
             flags |= int(OpFlag.DIFF_POST_LNORM)
-        if t_w["swap_ab"]:
+        if swap_ab:
             flags |= int(OpFlag.DIFF_SWIGLU_SWAP_AB)
         return UnifiedDiffusionSpec(
             layout="biohub_esmfold2",
@@ -807,9 +892,9 @@ def detect_unified_diffusion_transformer(mod: nn.Module) -> UnifiedDiffusionSpec
             c_z=c_z,
             h_s=h_s,
             d_s=d_s,
-            single_trans_hidden=int(t_w["hidden"]),
-            trans_factor=max(1, int(t_w["hidden"]) // c_s),
-            trans_kind=str(t_w["trans_kind"]),
+            single_trans_hidden=hidden,
+            trans_factor=max(1, hidden // c_s),
+            trans_kind=trans_kind,
             precomputed_bias=precomp,
             packed_bias_channels_last=False,
             bias_is_list=precomp,
@@ -819,14 +904,15 @@ def detect_unified_diffusion_transformer(mod: nn.Module) -> UnifiedDiffusionSpec
             has_post_lnorm=has_post_ln,
             has_extra_attn_bias=False,
             has_rope_3d=has_rope,
-            swiglu_swap_ab=bool(t_w["swap_ab"]),
+            swiglu_swap_ab=swap_ab,
             stack_level_ln_z=False,
             returns_tuple=True,
             norm_kind=norm_kind,
-            eps_norm=_norm_eps(a_ad["ln_s"], 1e-5),
+            eps_norm=eps_norm,
             attn_mask_bias=-1e9,
             op_flags=flags,
             layers_attr="attn_blocks",
+            has_pair_norm_bias=has_pair_norm_bias,
         )
 
     found = _get_module_layers(mod)
@@ -977,6 +1063,18 @@ def detect_unified_diffusion_transformer(mod: nn.Module) -> UnifiedDiffusionSpec
     if t_w["swap_ab"]:
         flags |= int(OpFlag.DIFF_SWIGLU_SWAP_AB)
 
+    has_pair_norm_bias = False
+    if not precomp:
+        for raw_blk in layers:
+            blk_i = _unwrap_ckpt(raw_blk)
+            apb_i = _get_sub(blk_i, ("attention_pair_bias", "pair_bias_attn", "self_attn", "attention", "attn"))
+            if apb_i is None:
+                continue
+            ln_z_i, _ = _get_pair_norm_and_proj(apb_i, blk_i, stack_ln_z)
+            if ln_z_i is not None and getattr(ln_z_i, "bias", None) is not None:
+                has_pair_norm_bias = True
+                break
+
     extra_meta: dict[str, Any] = {}
     if packed_bias_cl:
         extra_meta["packed_depth_heads"] = len(layers) * h_s
@@ -1009,12 +1107,13 @@ def detect_unified_diffusion_transformer(mod: nn.Module) -> UnifiedDiffusionSpec
         stack_level_ln_z=stack_level_ln_z,
         returns_tuple=False,
         norm_kind=norm_kind,
-        eps_norm=_norm_eps(a_ad["ln_s"], 1e-5),
+        eps_norm=float(a_ad["eps"]),
         attn_mask_bias=attn_mask_bias,
         op_flags=flags,
         layers_attr=layers_attr,
         model_kind=model_kind,
         extra_meta=extra_meta,
+        has_pair_norm_bias=has_pair_norm_bias,
     )
 
 
@@ -1176,14 +1275,17 @@ def detect_unified_atom_transformer(mod: nn.Module) -> UnifiedAtomSpec | None:
         if (qn_raw is None) != (kn_raw is None):
             return None
         if qn_raw is not None and kn_raw is not None:
+            # Compact CUDA SWA runs parameterless Q/K RMSNorm (no learned scale/bias).
             if not (isinstance(qn_raw, nn.Module) and isinstance(kn_raw, nn.Module)):
                 return None
-            qw = getattr(qn_raw, "weight", None)
-            kw = getattr(kn_raw, "weight", None)
-            if isinstance(qw, torch.Tensor) and int(qw.numel()) != d_s:
-                return None
-            if isinstance(kw, torch.Tensor) and int(kw.numel()) != d_s:
-                return None
+            for nm in (qn_raw, kn_raw):
+                nm_cls = type(nm).__name__.lower()
+                if isinstance(nm, nn.LayerNorm) or ("layernorm" in nm_cls and "rms" not in nm_cls):
+                    return None
+                if getattr(nm, "weight", None) is not None or getattr(nm, "bias", None) is not None:
+                    return None
+                if any(True for _ in nm.parameters()):
+                    return None
             has_qk_norm = True
         else:
             has_qk_norm = bool(qk_flag)

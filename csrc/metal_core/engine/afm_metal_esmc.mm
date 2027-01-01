@@ -966,17 +966,10 @@ AfmMetalStatusV1 encode_layernorm(
 
 } /* namespace */
 
-extern "C" {
-
-uint64_t afm_metal_esmc_workspace_bytes_v1(const AfmMetalEsmcStackDescV1* desc) {
-  EsmcWorkspaceLayout layout{};
-  if (!compute_esmc_workspace_layout(desc, layout)) return 0u;
-  return layout.total_bytes;
-}
-
-AfmMetalStatusV1 afm_metal_esmc_stack_v1(
+AfmMetalStatusV1 run_esmc_stack_impl(
     void* mtl_command_encoder,
-    const AfmMetalEsmcStackDescV1* desc) {
+    const AfmMetalEsmcStackDescV1* desc,
+    const AfmMetalEsmcCombineLnOptV1* comb_opt) {
   if (mtl_command_encoder == nullptr || desc == nullptr) {
     return AFM_METAL_ERR_INVALID_ARG;
   }
@@ -1039,6 +1032,21 @@ AfmMetalStatusV1 afm_metal_esmc_stack_v1(
   const uint64_t mask_align = has_seqid ? 4u : 1u;
   const uint64_t mc_f32_bytes = M * C * 4u;
 
+  if (comb_opt != nullptr) {
+    if (comb_opt->ln_b.buffer != nullptr && comb_opt->ln_g.buffer == nullptr) {
+      return AFM_METAL_ERR_INVALID_ARG;
+    }
+    if (!valid_opt_span(comb_opt->ln_g, false, c_f32_bytes, 4u) ||
+        !valid_opt_span(comb_opt->ln_b, false, c_f32_bytes, 4u)) {
+      return AFM_METAL_ERR_ALIGNMENT;
+    }
+    if (!std::isfinite(comb_opt->ln_eps)) {
+      return AFM_METAL_ERR_INVALID_ARG;
+    }
+  }
+  const bool comb_has_ln = (comb_opt != nullptr) && (comb_opt->ln_g.buffer != nullptr);
+  const bool comb_post_final_ln = (comb_opt != nullptr) && (comb_opt->post_final_ln != 0u);
+
   if (!valid_span(desc->x_inout, layout.mc_bytes, eb) ||
       !valid_opt_span(desc->cos_buf, do_rope, rope_bytes, 4u) ||
       !valid_opt_span(desc->sin_buf, do_rope, rope_bytes, 4u) ||
@@ -1077,7 +1085,11 @@ AfmMetalStatusV1 afm_metal_esmc_stack_v1(
       (do_rope && spans_overlap(desc->workspace, desc->sin_buf)) ||
       ((has_kmask || has_seqid) && spans_overlap(desc->workspace, desc->mask_or_seqid)) ||
       (has_combine && spans_overlap(desc->workspace, desc->s_combine_out)) ||
-      (has_combine && spans_overlap(desc->x_inout, desc->s_combine_out))) {
+      (has_combine && spans_overlap(desc->x_inout, desc->s_combine_out)) ||
+      (comb_has_ln && spans_overlap(desc->workspace, comb_opt->ln_g)) ||
+      (comb_has_ln && spans_overlap(desc->workspace, comb_opt->ln_b)) ||
+      (comb_has_ln && has_combine && spans_overlap(desc->s_combine_out, comb_opt->ln_g)) ||
+      (comb_has_ln && has_combine && spans_overlap(desc->s_combine_out, comb_opt->ln_b))) {
     return AFM_METAL_ERR_INVALID_ARG;
   }
 
@@ -1168,6 +1180,9 @@ AfmMetalStatusV1 afm_metal_esmc_stack_v1(
   }
 
   const float eff_eps = (desc->eps > 0.0f) ? desc->eps : 1e-5f;
+  const float comb_ln_eps = (comb_opt != nullptr && comb_opt->ln_eps > 0.0f)
+      ? comb_opt->ln_eps
+      : eff_eps;
   const float eff_scale = (desc->scale != 0.0f)
       ? desc->scale
       : (1.0f / std::sqrt(static_cast<float>(desc->D)));
@@ -1186,16 +1201,43 @@ AfmMetalStatusV1 afm_metal_esmc_stack_v1(
       ? slice_arena(arena, layout.s1_k_stats_off, layout.stats_bytes)
       : AfmMetalSpanV1{};
 
+  /* s2_x_ln sits at arena offset 0 (size mc_bytes) for both GELU and SwiGLU layouts. */
   const AfmMetalSpanV1 s2_x_ln     = slice_arena(arena, layout.s2_x_ln_off,     layout.mc_bytes);
   const AfmMetalSpanV1 s2_hidden   = slice_arena(arena, layout.s2_hidden_off,   layout.mhff_bytes);
   const AfmMetalSpanV1 s2_ffn_out  = slice_arena(arena, layout.s2_ffn_out_off,  layout.mc_bytes);
   const AfmMetalSpanV1 s2_swiglu_sc =
       slice_arena(arena, layout.s2_swiglu_sc_off, layout.s2_swiglu_sc_bytes);
 
-  /* Streaming s_combine initialization: s_combine_out = w0 * float(x_in). */
+  auto emit_combine = [&](bool is_init, float weight) -> AfmMetalStatusV1 {
+    if (is_init) {
+      if (comb_has_ln && weight != 0.0f) {
+        const AfmMetalStatusV1 st = encode_layernorm(
+            mtl_command_encoder, layout.M, desc->C, desc->dtype,
+            comb_ln_eps, desc->x_inout, comb_opt->ln_g, comb_opt->ln_b, s2_x_ln);
+        if (st != AFM_METAL_OK) return st;
+        encode_elem_op(enc, comb_init_pso, s2_x_ln, desc->s_combine_out, true, M * C, weight);
+      } else {
+        encode_elem_op(enc, comb_init_pso, desc->x_inout, desc->s_combine_out, true, M * C, weight);
+      }
+      return AFM_METAL_OK;
+    }
+    if (weight == 0.0f) return AFM_METAL_OK;
+    if (comb_has_ln) {
+      const AfmMetalStatusV1 st = encode_layernorm(
+          mtl_command_encoder, layout.M, desc->C, desc->dtype,
+          comb_ln_eps, desc->x_inout, comb_opt->ln_g, comb_opt->ln_b, s2_x_ln);
+      if (st != AFM_METAL_OK) return st;
+      encode_elem_op(enc, comb_acc_pso, s2_x_ln, desc->s_combine_out, true, M * C, weight);
+    } else {
+      encode_elem_op(enc, comb_acc_pso, desc->x_inout, desc->s_combine_out, true, M * C, weight);
+    }
+    return AFM_METAL_OK;
+  };
+
+  /* Streaming s_combine initialization: s_combine_out = w0 * float([LN](x_in)). */
   if (has_combine) {
-    encode_elem_op(enc, comb_init_pso, desc->x_inout, desc->s_combine_out, true,
-                   M * C, desc->s_combine_w0);
+    const AfmMetalStatusV1 st = emit_combine(/*is_init=*/true, desc->s_combine_w0);
+    if (st != AFM_METAL_OK) return st;
   }
 
   /* Translate stack attention flags to AfmMetalEsmcAttnDescV1 / EsmcAttnParamsGpu flags. */
@@ -1483,20 +1525,52 @@ AfmMetalStatusV1 afm_metal_esmc_stack_v1(
       }
     }
 
-    /* 7. Streaming FP32 s_combine accumulation (post-layer unnormalized residual). */
-    if (has_combine && blk.s_combine_weight != 0.0f) {
-      encode_elem_op(enc, comb_acc_pso, desc->x_inout, desc->s_combine_out, true,
-                     M * C, blk.s_combine_weight);
+    /* 7. Streaming FP32 s_combine accumulation (optionally post-LN and/or deferred past final_ln). */
+    if (has_combine && !(comb_post_final_ln && has_final_ln && (i + 1u == desc->n_blocks))) {
+      st = emit_combine(/*is_init=*/false, blk.s_combine_weight);
+      if (st != AFM_METAL_OK) return st;
     }
   }
 
   /* Optional final LayerNorm in-place on x_inout. */
   if (has_final_ln) {
-    return encode_layernorm(mtl_command_encoder, layout.M, desc->C, desc->dtype,
-                            eff_eps, desc->x_inout, desc->final_ln_g, desc->final_ln_b,
-                            desc->x_inout);
+    const AfmMetalStatusV1 st = encode_layernorm(
+        mtl_command_encoder, layout.M, desc->C, desc->dtype,
+        eff_eps, desc->x_inout, desc->final_ln_g, desc->final_ln_b,
+        desc->x_inout);
+    if (st != AFM_METAL_OK) return st;
+  }
+  /* Deferred final-layer combine after final_ln when post_final_ln is enabled. */
+  if (has_combine && comb_post_final_ln && has_final_ln && desc->n_blocks > 0u) {
+    return emit_combine(/*is_init=*/false, desc->blocks[desc->n_blocks - 1u].s_combine_weight);
   }
   return AFM_METAL_OK;
+}
+
+extern "C" {
+
+uint64_t afm_metal_esmc_workspace_bytes_v1(const AfmMetalEsmcStackDescV1* desc) {
+  EsmcWorkspaceLayout layout{};
+  if (!compute_esmc_workspace_layout(desc, layout)) return 0u;
+  return layout.total_bytes;
+}
+
+AfmMetalStatusV1 afm_metal_esmc_stack_v1(
+    void* mtl_command_encoder,
+    const AfmMetalEsmcStackDescV1* desc) {
+  return run_esmc_stack_impl(mtl_command_encoder, desc, nullptr);
+}
+
+AfmMetalStatusV1 afm_metal_esmc_stack_combine_ln_v1(
+    void* mtl_command_encoder,
+    const AfmMetalEsmcStackDescV1* desc,
+    const AfmMetalEsmcCombineLnOptV1* combine_ln_opt) {
+  if (combine_ln_opt != nullptr &&
+      (combine_ln_opt->struct_size != sizeof(AfmMetalEsmcCombineLnOptV1) ||
+       combine_ln_opt->post_final_ln > 1u)) {
+    return AFM_METAL_ERR_INVALID_ARG;
+  }
+  return run_esmc_stack_impl(mtl_command_encoder, desc, combine_ln_opt);
 }
 
 } /* extern "C" */

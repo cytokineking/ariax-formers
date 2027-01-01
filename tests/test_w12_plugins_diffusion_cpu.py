@@ -694,6 +694,7 @@ class _StrictSWABlock(nn.Module):
         *,
         use_qkvg: bool = False,
         with_qk_norm: bool = True,
+        affine_qk_norm: bool = False,
         one_sided_qk: bool = False,
         mod_alias: str = "adaln_modulation",
         eps: float = 1e-6,
@@ -713,9 +714,9 @@ class _StrictSWABlock(nn.Module):
             attn.gate_proj = nn.Linear(c_atom, c_atom, bias=False)
         attn.out_proj = nn.Linear(c_atom, c_atom, bias=False)
         if with_qk_norm:
-            attn.q_norm = nn.RMSNorm(c_atom // h_s)
+            attn.q_norm = nn.RMSNorm(c_atom // h_s, elementwise_affine=affine_qk_norm)
             if not one_sided_qk:
-                attn.k_norm = nn.RMSNorm(c_atom // h_s)
+                attn.k_norm = nn.RMSNorm(c_atom // h_s, elementwise_affine=affine_qk_norm)
         self.attn = attn
         ffn = nn.Module()
         ffn.gate_up_proj = nn.Linear(c_atom, 4 * c_atom, bias=False)
@@ -739,7 +740,7 @@ class _StrictSWAMod(nn.Module):
 
 
 def test_w12_strict_swa_detector_and_extraction() -> None:
-    # Valid: fused qkvg + adaln6 alias + learned q_norm/k_norm.
+    # Valid: fused qkvg + adaln6 alias + parameterless q_norm/k_norm RMSNorm.
     ok_qkvg = _freeze(_StrictSWAMod([_StrictSWABlock(64, 2, use_qkvg=True, with_qk_norm=True, mod_alias="adaln6") for _ in range(2)]))
     sp_pipe = esmfold2_plugin.detect_esmfold2_atom_swa_module(ok_qkvg)
     sp_da = da.detect_unified_atom_transformer(ok_qkvg)
@@ -747,8 +748,9 @@ def test_w12_strict_swa_detector_and_extraction() -> None:
     assert sp_da is not None and sp_da.has_qk_norm is True and bool(sp_da.op_flags & int(OpFlag.DIFF_QK_NORM))
     w_pipe = esmfold2_plugin._extract_esmfold2_atom_swa_tensors(ok_qkvg, sp_pipe)
     w_da = da.extract_unified_atom_weights(ok_qkvg, sp_da)
-    for k in ("b0.apb.q.w", "b0.apb.g.w", "b0.apb.q_norm.w", "b0.apb.k_norm.w", "b0.adaln6.w"):
+    for k in ("b0.apb.q.w", "b0.apb.g.w", "b0.adaln6.w"):
         assert k in w_pipe and k in w_da
+    assert "b0.apb.q_norm.w" not in w_pipe and "b0.apb.k_norm.w" not in w_pipe
 
     # Valid without QK norm -> DIFF_QK_NORM MUST be False / unset!
     ok_no_qk = _freeze(_StrictSWAMod([_StrictSWABlock(64, 2, with_qk_norm=False, mod_alias="mod") for _ in range(2)]))
@@ -763,6 +765,7 @@ def test_w12_strict_swa_detector_and_extraction() -> None:
         _StrictSWAMod([_StrictSWABlock(64, 2)], half_window=None, window_size=(32, 64)),
         _StrictSWAMod([_StrictSWABlock(66, 2)], half_window=64),  # odd D=33
         _StrictSWAMod([_StrictSWABlock(64, 2, one_sided_qk=True)], half_window=64),
+        _StrictSWAMod([_StrictSWABlock(64, 2, with_qk_norm=True, affine_qk_norm=True)], half_window=64),  # learned Q/K norm weights
         _StrictSWAMod([_StrictSWABlock(64, 2), _StrictSWABlock(64, 2, eps=1e-5)], half_window=64),  # eps mismatch
         _StrictSWAMod([_StrictSWABlock(64, 2), _StrictSWABlock(64, 4)], half_window=64),  # head mismatch
         _StrictSWAMod([_StrictSWABlock(64, 2)], half_window=64, rope_style="interleaved"),

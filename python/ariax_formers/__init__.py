@@ -16,7 +16,7 @@ import os
 import sys
 from typing import Any, Iterator
 
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 
 _AUTOTUNER_EXPORTS = frozenset(
     {

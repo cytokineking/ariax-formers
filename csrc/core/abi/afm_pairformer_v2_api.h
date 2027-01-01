@@ -147,8 +147,9 @@ typedef struct AfmPfNormDesc {
 #define AFM_PF_SWA_EXT_QK_NORM        (1ULL << 4)
 #define AFM_PF_SWA_EXT_MASK_BATCH     (1ULL << 5)
 #define AFM_PF_SWA_EXT_ZERO_INVALID_Q (1ULL << 6)
-#define AFM_PF_SWA_EXT_HAS_QK_WEIGHTS (1ULL << 7)
-#define AFM_PF_SWA_EXT_VALID_MASK     ((1ULL << 8) - 1ULL)
+#define AFM_PF_SWA_EXT_HAS_QK_WEIGHTS          (1ULL << 7)
+#define AFM_PF_SWA_EXT_ZERO_INVALID_ATTN_ONLY  (1ULL << 8)
+#define AFM_PF_SWA_EXT_VALID_MASK              ((1ULL << 9) - 1ULL)
 
 /* Explicit extended flags for AfmPfAtomTransformerFwdArgs.reserved[0] (0 => legacy defaults). */
 #define AFM_PF_ATOM_EXT_ACTIVE         (1ULL << 0)
@@ -1207,6 +1208,29 @@ static inline uint8_t afm_pf_swa_get_zero_invalid_q(const AfmPfAtomSwaFwdArgs* a
   return (args->reserved[0] & AFM_PF_SWA_EXT_ZERO_INVALID_Q) != 0ULL ? 1u : 0u;
 }
 
+static inline void afm_pf_swa_set_zero_invalid_attn_only(
+    AfmPfAtomSwaFwdArgs* args, uint8_t v) {
+  if (!args) return;
+  if (v) {
+    if ((args->reserved[0] & AFM_PF_SWA_EXT_ACTIVE) == 0ULL) {
+      if (args->cond_broadcast_b) {
+        args->reserved[0] |= AFM_PF_SWA_EXT_ROPE_BCAST;
+      }
+      if ((args->op_flags & AFM_PF_OP_DIFF_QK_NORM) != 0ULL) {
+        args->reserved[0] |= AFM_PF_SWA_EXT_QK_NORM;
+      }
+    }
+    args->reserved[0] |= AFM_PF_SWA_EXT_ACTIVE | AFM_PF_SWA_EXT_ZERO_INVALID_ATTN_ONLY;
+  } else {
+    args->reserved[0] &= ~AFM_PF_SWA_EXT_ZERO_INVALID_ATTN_ONLY;
+  }
+}
+
+static inline uint8_t afm_pf_swa_get_zero_invalid_attn_only(const AfmPfAtomSwaFwdArgs* args) {
+  if (!args || (args->reserved[0] & AFM_PF_SWA_EXT_ACTIVE) == 0ULL) return 0u;
+  return (args->reserved[0] & AFM_PF_SWA_EXT_ZERO_INVALID_ATTN_ONLY) != 0ULL ? 1u : 0u;
+}
+
 static inline void afm_pf_atom_set_ext(
     AfmPfAtomTransformerFwdArgs* args,
     uint8_t bias_shared,
@@ -1254,7 +1278,8 @@ static inline uint8_t afm_pf_atom_get_zero_invalid_q(const AfmPfAtomTransformerF
 #define AFM_ATOM_IO_HAS_MOD_BIAS     (1u << 12)
 #define AFM_ATOM_IO_FFN_DOWN_BIAS    (1u << 13)
 #define AFM_ATOM_IO_ROPE_INTERLEAVED (1u << 14)
-#define AFM_ATOM_IO_VALID_MASK       0x7FFFu
+#define AFM_ATOM_IO_ZERO_ATTN_ONLY   (1u << 15)
+#define AFM_ATOM_IO_VALID_MASK       0xFFFFu
 
 typedef struct AfmPfAtomSpecV2 {
   uint32_t struct_bytes; /* +0  = 64 */

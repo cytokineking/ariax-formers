@@ -155,6 +155,10 @@ class EsmcFlag(IntFlag):
     PROJ_BIAS = 1 << 8
 
 
+_AFM_ESMC_CAP_ROPE_SEQLEN_OFFSET = 1 << 1
+AFM_ESMC_MAX_ROPE_SEQLEN_OFFSET = 1 << 23
+
+
 class RouteKind(IntEnum):
     """Exact mirror of ``AfmPfRouteKind`` in ``csrc/core/abi/afm_pairformer_v2_api.h``."""
 
@@ -465,8 +469,10 @@ def _compute_pf_t0_tape_bytes(
     c_z: int,
     c_s: int = 0,
     has_single: bool = False,
+    b_samples: int = 1,
 ) -> int:
     """Exact T0 minimum boundary-only tape bytes matching ``pf_bwd_plan_tape``."""
+    bsz = max(1, int(b_samples))
     nb = max(1, int(num_blocks))
     l_dim = max(0, int(seq_len))
     cz = max(0, int(c_z))
@@ -476,7 +482,10 @@ def _compute_pf_t0_tape_bytes(
     want_s = bool(has_single) and int(c_s) > 0
     s_bytes = (l_dim * int(c_s) * 2) if want_s else 0
     t0_stride = _align256(_align256(z_bytes) + (_align256(s_bytes) if want_s else 0))
-    return _align256(nb * t0_stride)
+    lane_t0 = _align256(nb * t0_stride)
+    if bsz <= 1:
+        return lane_t0
+    return bsz * _align256(lane_t0)
 
 
 def resolve_pf_vram_budget_bytes(
@@ -804,6 +813,8 @@ def _trimul_ref(
     b = b * torch.sigmoid(_linear_f32(zf, weights[f"{prefix}.gb.w"], weights.get(f"{prefix}.gb.b")))
 
     pm = pair_mask.float()
+    if pm.ndim == zf.ndim - 2 and pm.shape[-2:] == zf.shape[-3:-1]:
+        pm = pm.unsqueeze(0)
     if pm.ndim == zf.ndim - 1:
         pm = pm.unsqueeze(-1)
     a = a * pm
@@ -1049,7 +1060,7 @@ def _apb_ref(
         ex_b = extra_single_attn_bias.float()
         if ex_b.ndim == 2:
             ex_b = ex_b.view(*((1,) * (logits.ndim - 2)), seq_len, seq_len)
-        elif ex_b.ndim == 3 and int(ex_b.shape[0]) == 1 and logits.ndim == 4:
+        elif ex_b.ndim == 3 and logits.ndim == 4 and int(ex_b.shape[0]) in (1, int(logits.shape[0])):
             ex_b = ex_b.unsqueeze(1)
         elif ex_b.ndim == 3 and logits.ndim == 4:
             ex_b = ex_b.unsqueeze(0)
@@ -1180,6 +1191,11 @@ def _run_pairformer_ref(
         dtype=z.dtype,
         device=z.device,
     )
+    if z.ndim == 3:
+        if eff_seq_mask.ndim == 2 and int(eff_seq_mask.shape[0]) == 1:
+            eff_seq_mask = eff_seq_mask.squeeze(0)
+        if eff_pair_mask.ndim == 3 and int(eff_pair_mask.shape[0]) == 1:
+            eff_pair_mask = eff_pair_mask.squeeze(0)
 
     zf = z.float()
     sf = s.float() if has_single else torch.empty_like(s, dtype=torch.float32)
@@ -1985,9 +2001,11 @@ def _query_pf_bwd_tape_bytes_meta(
     c_s = int(s.shape[-1]) if has_single else 0
     want_s = has_single and c_s > 0
     s_bytes = (seq_len * c_s * 2) if want_s else 0
+    apb_lse_bytes = (int(h_s) * seq_len * 4) if (want_s and int(h_s) > 0) else 0
+    apb_o_bytes = (seq_len * int(h_s) * int(d_s) * 2) if (want_s and int(h_s) > 0 and int(d_s) > 0) else 0
     apb_bias_bytes = (int(h_s) * l2 * 2) if (want_s and int(h_s) > 0) else 0
     # Mirror default 5-arg pf_bwd_plan_tape_from_cfg flags:
-    # save_ta_olse=False, save_apb_olse=False, save_apb_bias=True,
+    # save_ta_olse=False, save_apb_olse=True, save_apb_bias=True,
     # save_tm_tcll=!bwd_cfg_uses_v1_skip_tcll(cfg).
     v1_geom = (
         has_tm
@@ -2019,6 +2037,10 @@ def _query_pf_bwd_tape_bytes_meta(
             cur = _pf_chk_alloc(cur, s_bytes)
         s_post_saved = False
         if inc_t1a and want_s:
+            if apb_o_bytes > 0:
+                cur = _pf_chk_alloc(cur, apb_o_bytes)
+            if apb_lse_bytes > 0:
+                cur = _pf_chk_alloc(cur, apb_lse_bytes)
             if apb_bias_bytes > 0:
                 cur = _pf_chk_alloc(cur, apb_bias_bytes)
             cur = _pf_chk_alloc(cur, s_bytes)
@@ -2037,29 +2059,35 @@ def _query_pf_bwd_tape_bytes_meta(
                 cur = _pf_chk_alloc(cur, s_bytes)
         return _align256(cur)
 
+    bsz = int(z.shape[0]) if (len(z.shape) == 4 and int(z.shape[0]) > 1) else 1
     t0_blk = _blk_bytes(False, False, False)
     t0_total = _align256(nb * t0_blk)
-    budget = int(vram_budget_bytes)
+    raw_budget = int(vram_budget_bytes)
+    budget = (raw_budget // bsz) if (bsz > 1 and raw_budget > 0) else raw_budget
     if budget <= 0 or budget < t0_total:
-        return t0_total
-    sample_t1a = _blk_bytes(True, False, False)
-    sample_t1b = _blk_bytes(False, True, False)
-    sample_full = _blk_bytes(True, True, True)
-    t1a_extra = max(0, sample_t1a - t0_blk)
-    t1b_extra = max(0, sample_t1b - t0_blk)
-    rem = budget - t0_total
-    global_t1a = False
-    global_t1b = False
-    if t1a_extra > 0 and rem >= t1a_extra * nb:
-        global_t1a = True
-        rem -= t1a_extra * nb
-    if t1b_extra > 0 and rem >= t1b_extra * nb:
-        global_t1b = True
-        rem -= t1b_extra * nb
-    sample_base = _blk_bytes(global_t1a, global_t1b, False)
-    t2_extra = max(0, sample_full - sample_base)
-    k_full = min(nb, rem // t2_extra) if t2_extra > 0 else 0
-    return _align256((nb - k_full) * sample_base + k_full * sample_full)
+        lane_tape = t0_total
+    else:
+        sample_t1a = _blk_bytes(True, False, False)
+        sample_t1b = _blk_bytes(False, True, False)
+        sample_full = _blk_bytes(True, True, True)
+        t1a_extra = max(0, sample_t1a - t0_blk)
+        t1b_extra = max(0, sample_t1b - t0_blk)
+        rem = budget - t0_total
+        global_t1a = False
+        global_t1b = False
+        if t1a_extra > 0 and rem >= t1a_extra * nb:
+            global_t1a = True
+            rem -= t1a_extra * nb
+        if t1b_extra > 0 and rem >= t1b_extra * nb:
+            global_t1b = True
+            rem -= t1b_extra * nb
+        sample_base = _blk_bytes(global_t1a, global_t1b, False)
+        t2_extra = max(0, sample_full - sample_base)
+        k_full = min(nb, rem // t2_extra) if t2_extra > 0 else 0
+        lane_tape = _align256((nb - k_full) * sample_base + k_full * sample_full)
+    if bsz <= 1:
+        return lane_tape
+    return bsz * _align256(lane_tape)
 
 
 def _query_esmc_tape_bytes_meta(
@@ -2162,6 +2190,18 @@ def query_pairformer_sizes(
     pt_h = int(pair_trans_hidden) if int(pair_trans_hidden) > 0 else (c_z * eff_tf if eff_tf > 0 else 0)
     st_h = int(single_trans_hidden) if int(single_trans_hidden) > 0 else (int(c_s) * eff_tf if int(c_s) > 0 and eff_tf > 0 else 0)
     mt_h = int(msa_trans_hidden) if int(msa_trans_hidden) > 0 else (int(c_m) * eff_tf if int(c_m) > 0 and eff_tf > 0 else 0)
+    z_batch = int(z.shape[0]) if len(z.shape) == 4 else 1
+    eff_b = int(b_samples) if int(b_samples) > 1 else z_batch
+    is_batched_pf = (
+        eff_b > 1
+        and int(model_kind) not in (int(ModelKind.DIFFUSION), int(ModelKind.MSA_PAIRFORMER))
+    )
+    query_b = 1 if is_batched_pf else int(b_samples)
+    query_budget = (
+        (int(vram_budget_bytes) // eff_b)
+        if (is_batched_pf and int(vram_budget_bytes) > 0)
+        else int(vram_budget_bytes)
+    )
     raw = query_fn(
         int(model_kind),
         int(op_flags),
@@ -2188,16 +2228,22 @@ def query_pairformer_sizes(
         float(opm_eps),
         bool(norm_has_offset),
         bool(save_for_bwd),
-        int(b_samples),
+        query_b,
         eff_arch,
         eff_tf,
-        int(vram_budget_bytes),
+        query_budget,
+    )
+    lane_tape = int(raw[3])
+    total_tape = (
+        eff_b * _align256(lane_tape)
+        if (is_batched_pf and lane_tape > 0)
+        else lane_tape
     )
     return {
         "block_stride_bytes": int(raw[0]),
         "slab_bytes": int(raw[1]),
         "fwd_scratch_bytes": int(raw[2]),
-        "bwd_tape_bytes": int(raw[3]),
+        "bwd_tape_bytes": total_tape,
         "cublas_ws_bytes": int(raw[4]),
         "align_bytes": int(raw[5]),
     }
@@ -3076,8 +3122,39 @@ def pack_esmc_slab(
     return pack_ref_slab(flat, model_kind=0, op_flags=int(op_flags), n_blocks=n_layers, device=dev)
 
 
-def _apply_esmc_rope_f32(t: torch.Tensor, rope_base: float) -> torch.Tensor:
+def _validate_esmc_seqlen_offset(seqlen_offset: int) -> int:
+    if isinstance(seqlen_offset, bool):
+        raise ValueError(f"seqlen_offset must be an integer, not bool (got {seqlen_offset!r})")
+    off = int(seqlen_offset)
+    if off < 0 or off > AFM_ESMC_MAX_ROPE_SEQLEN_OFFSET:
+        raise ValueError(
+            f"seqlen_offset must be in [0, {AFM_ESMC_MAX_ROPE_SEQLEN_OFFSET}], got {off}"
+        )
+    return off
+
+
+def _check_esmc_cuda_rope_offset_support(ext: Any, fn_name: str, off: int) -> None:
+    if off == 0:
+        return
+    cap_fn = getattr(ext, "afm_torch_esmc_capabilities_v2", None)
+    if not callable(cap_fn):
+        cap_fn = getattr(ext, "afm_torch_esmc_capabilities", None)
+    if not callable(cap_fn):
+        raise NotImplementedError(
+            f"Loaded CUDA bridge does not expose afm_torch_esmc_capabilities_v2; "
+            f"cannot verify RoPE seqlen_offset={off} support for {fn_name}"
+        )
+    caps = int(cap_fn())
+    if not (caps & _AFM_ESMC_CAP_ROPE_SEQLEN_OFFSET):
+        raise NotImplementedError(
+            f"Loaded CUDA bridge lacks AFM_ESMC_CAP_ROPE_SEQLEN_OFFSET "
+            f"(caps=0x{caps:x}); rebuild ariax_formers core/bridge to use seqlen_offset={off}"
+        )
+
+
+def _apply_esmc_rope_f32(t: torch.Tensor, rope_base: float, seqlen_offset: int = 0) -> torch.Tensor:
     # t: [B, H, L, 64] FP32, GPT-NeoX non-interleaved halves.
+    off = _validate_esmc_seqlen_offset(seqlen_offset)
     seq_len = int(t.shape[2])
     head_dim = int(t.shape[3])
     half = head_dim // 2
@@ -3085,7 +3162,7 @@ def _apply_esmc_rope_f32(t: torch.Tensor, rope_base: float) -> torch.Tensor:
         torch.tensor(float(rope_base), dtype=torch.float32, device=t.device),
         -torch.arange(0, half, dtype=torch.float32, device=t.device) * (2.0 / float(head_dim)),
     )
-    pos = torch.arange(seq_len, dtype=torch.float32, device=t.device)
+    pos = torch.arange(off, off + seq_len, dtype=torch.float32, device=t.device)
     angles = pos[:, None] * inv_freq[None, :]
     cos = torch.cos(angles)[None, None, :, :]
     sin = torch.sin(angles)[None, None, :, :]
@@ -3109,8 +3186,12 @@ def _run_esmc_ref(
     ffn_ln_has_bias: bool,
     x_out_is_fp32: bool,
     op_flags: int = 0,
+    seqlen_offset: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     bsz, seq_len, d_model = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+    off = _validate_esmc_seqlen_offset(seqlen_offset)
+    if off + seq_len > 0xFFFFFFFF:
+        raise ValueError(f"seqlen_offset + seq_len exceeds uint32 max: {off} + {seq_len}")
     head_dim = d_model // int(n_heads)
     xf = x.to(dtype=torch.float32)
     out_dtype = (
@@ -3160,8 +3241,8 @@ def _run_esmc_ref(
         q = q.reshape(bsz, seq_len, int(n_heads), head_dim).transpose(1, 2)
         k = k.reshape(bsz, seq_len, int(n_heads), head_dim).transpose(1, 2)
         v = v.reshape(bsz, seq_len, int(n_heads), head_dim).transpose(1, 2)
-        q = _apply_esmc_rope_f32(q, rope_base)
-        k = _apply_esmc_rope_f32(k, rope_base)
+        q = _apply_esmc_rope_f32(q, rope_base, seqlen_offset=off)
+        k = _apply_esmc_rope_f32(k, rope_base, seqlen_offset=off)
         scores = torch.matmul(q, k.transpose(-1, -2)) * (float(head_dim) ** -0.5)
         if key_mask_only is not None and has_any_key is not None:
             safe_scores = scores.masked_fill(~key_mask_only[:, None, None, :], float("-inf"))
@@ -3226,7 +3307,9 @@ def _run_esmc_bwd_ref(
     ffn_ln_has_bias: bool,
     x_in_is_fp32: bool,
     op_flags: int = 0,
+    seqlen_offset: int = 0,
 ) -> torch.Tensor:
+    off = _validate_esmc_seqlen_offset(seqlen_offset)
     _, weights = unpack_ref_slab(weight_slab, device=x.device)
     with torch.enable_grad():
         x_req = x.detach().clone().to(dtype=torch.float32 if x_in_is_fp32 else x.dtype).requires_grad_(True)
@@ -3238,6 +3321,7 @@ def _run_esmc_bwd_ref(
             attn_ln_has_bias=attn_ln_has_bias, ffn_ln_has_bias=ffn_ln_has_bias,
             x_out_is_fp32=(dx_out.dtype == torch.float32),
             op_flags=op_flags,
+            seqlen_offset=off,
         )
         (dx_in,) = torch.autograd.grad(x_out, x_req, grad_outputs=dx_out.detach(), allow_unused=True)
     if dx_in is None:
@@ -3253,7 +3337,8 @@ def _run_esmc_bwd_ref(
         "int n_layers, int n_heads, int ff_hidden, int fp8_weight_mode, int seq_id_kind, "
         "bool collect_all_hidden, bool save_for_bwd, float residue_scaling_factor, "
         "float rope_base, float ln_eps, bool attn_ln_has_bias, bool ffn_ln_has_bias, "
-        "bool x_out_is_fp32, int op_flags=0, int vram_budget_bytes=0) -> (Tensor, Tensor, Tensor)"
+        "bool x_out_is_fp32, int op_flags=0, int vram_budget_bytes=0, int seqlen_offset=0) "
+        "-> (Tensor, Tensor, Tensor)"
     ),
 )
 def esmc_fwd(
@@ -3276,17 +3361,43 @@ def esmc_fwd(
     x_out_is_fp32: bool,
     op_flags: int = 0,
     vram_budget_bytes: int = 0,
+    seqlen_offset: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    off = _validate_esmc_seqlen_offset(seqlen_offset)
     _check_esmc_fp8_sm(x.device, int(fp8_weight_mode))
     ext = _maybe_cuda_ext(x)
     if ext is not None:
-        out = ext.afm_torch_esmc_fwd(
-            x, sequence_id, weight_slab, cublas_ws,
-            n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
-            collect_all_hidden, save_for_bwd, residue_scaling_factor,
-            rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias, x_out_is_fp32,
-            op_flags, vram_budget_bytes,
-        )
+        if off > 0:
+            _check_esmc_cuda_rope_offset_support(ext, "afm_torch_esmc_fwd", off)
+            try:
+                out = ext.afm_torch_esmc_fwd(
+                    x, sequence_id, weight_slab, cublas_ws,
+                    n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
+                    collect_all_hidden, save_for_bwd, residue_scaling_factor,
+                    rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias, x_out_is_fp32,
+                    op_flags, vram_budget_bytes,
+                    seqlen_offset=off,
+                )
+            except TypeError as exc:
+                msg = str(exc)
+                if (
+                    "seqlen_offset" in msg
+                    or "unexpected keyword argument" in msg
+                    or "incompatible function arguments" in msg
+                ):
+                    raise NotImplementedError(
+                        f"Loaded CUDA bridge afm_torch_esmc_fwd does not accept seqlen_offset={off}; "
+                        "rebuild ariax_formers core/bridge."
+                    ) from exc
+                raise
+        else:
+            out = ext.afm_torch_esmc_fwd(
+                x, sequence_id, weight_slab, cublas_ws,
+                n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
+                collect_all_hidden, save_for_bwd, residue_scaling_factor,
+                rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias, x_out_is_fp32,
+                op_flags, vram_budget_bytes,
+            )
         _record_native_pf_hit("esmc_fwd", ext)
         return out
     _reject_mps_ref_slab(x.device)
@@ -3297,7 +3408,7 @@ def esmc_fwd(
         collect_all_hidden=collect_all_hidden, residue_scaling_factor=residue_scaling_factor,
         rope_base=rope_base, ln_eps=ln_eps,
         attn_ln_has_bias=attn_ln_has_bias, ffn_ln_has_bias=ffn_ln_has_bias,
-        x_out_is_fp32=x_out_is_fp32, op_flags=op_flags,
+        x_out_is_fp32=x_out_is_fp32, op_flags=op_flags, seqlen_offset=off,
     )
     tape_bytes = _query_esmc_tape_bytes_meta(
         x, n_layers, n_heads, save_for_bwd,
@@ -3328,8 +3439,9 @@ def _esmc_fwd_fake(
     x_out_is_fp32: bool,
     op_flags: int = 0,
     vram_budget_bytes: int = 0,
+    seqlen_offset: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    _ = (sequence_id, weight_slab, cublas_ws, fp8_weight_mode, seq_id_kind, residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias)
+    _ = (sequence_id, weight_slab, cublas_ws, fp8_weight_mode, seq_id_kind, residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias, seqlen_offset)
     out_dtype = (
         torch.float32
         if x_out_is_fp32
@@ -3357,7 +3469,7 @@ def _esmc_fwd_fake(
         "Tensor tape, int n_layers, int n_heads, int ff_hidden, int fp8_weight_mode, "
         "int seq_id_kind, float residue_scaling_factor, float rope_base, float ln_eps, "
         "bool attn_ln_has_bias, bool ffn_ln_has_bias, bool x_in_is_fp32, "
-        "int op_flags=0, int vram_budget_bytes=0) -> Tensor"
+        "int op_flags=0, int vram_budget_bytes=0, int seqlen_offset=0) -> Tensor"
     ),
 )
 def _esmc_bwd_custom_op(
@@ -3380,16 +3492,41 @@ def _esmc_bwd_custom_op(
     x_in_is_fp32: bool,
     op_flags: int = 0,
     vram_budget_bytes: int = 0,
+    seqlen_offset: int = 0,
 ) -> torch.Tensor:
+    off = _validate_esmc_seqlen_offset(seqlen_offset)
     _check_esmc_fp8_sm(dx_out.device, int(fp8_weight_mode))
     ext = _maybe_cuda_ext(dx_out)
     if ext is not None:
-        out = ext.afm_torch_esmc_bwd(
-            dx_out.contiguous(), sequence_id, weight_slab, cublas_ws, tape,
-            n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
-            residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias,
-            x_in_is_fp32, op_flags, vram_budget_bytes,
-        )
+        if off > 0:
+            _check_esmc_cuda_rope_offset_support(ext, "afm_torch_esmc_bwd", off)
+            try:
+                out = ext.afm_torch_esmc_bwd(
+                    dx_out.contiguous(), sequence_id, weight_slab, cublas_ws, tape,
+                    n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
+                    residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias,
+                    x_in_is_fp32, op_flags, vram_budget_bytes,
+                    seqlen_offset=off,
+                )
+            except TypeError as exc:
+                msg = str(exc)
+                if (
+                    "seqlen_offset" in msg
+                    or "unexpected keyword argument" in msg
+                    or "incompatible function arguments" in msg
+                ):
+                    raise NotImplementedError(
+                        f"Loaded CUDA bridge afm_torch_esmc_bwd does not accept seqlen_offset={off}; "
+                        "rebuild ariax_formers core/bridge."
+                    ) from exc
+                raise
+        else:
+            out = ext.afm_torch_esmc_bwd(
+                dx_out.contiguous(), sequence_id, weight_slab, cublas_ws, tape,
+                n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
+                residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias,
+                x_in_is_fp32, op_flags, vram_budget_bytes,
+            )
         _record_native_pf_hit("esmc_bwd", ext)
         return out
     raise RuntimeError(
@@ -3419,22 +3556,24 @@ def esmc_bwd(
     x_in_is_fp32: bool,
     op_flags: int = 0,
     vram_budget_bytes: int = 0,
+    seqlen_offset: int = 0,
 ) -> torch.Tensor:
     """Dispatch ESMC backward: CPU/non-native runs outside ``@custom_op`` TLS."""
+    off = _validate_esmc_seqlen_offset(seqlen_offset)
     _check_esmc_fp8_sm(dx_out.device, int(fp8_weight_mode))
     if _maybe_cuda_ext(dx_out) is not None:
         return torch.ops.ariax_formers.esmc_bwd(
             dx_out, x, sequence_id, weight_slab, cublas_ws, tape,
             n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
             residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias,
-            x_in_is_fp32, op_flags, vram_budget_bytes,
+            x_in_is_fp32, op_flags, vram_budget_bytes, off,
         )
     return _run_esmc_bwd_ref(
         dx_out, x, sequence_id, weight_slab,
         n_layers=n_layers, n_heads=n_heads, seq_id_kind=seq_id_kind,
         residue_scaling_factor=residue_scaling_factor, rope_base=rope_base, ln_eps=ln_eps,
         attn_ln_has_bias=attn_ln_has_bias, ffn_ln_has_bias=ffn_ln_has_bias,
-        x_in_is_fp32=x_in_is_fp32, op_flags=op_flags,
+        x_in_is_fp32=x_in_is_fp32, op_flags=op_flags, seqlen_offset=off,
     )
 
 
@@ -3459,8 +3598,9 @@ def _esmc_bwd_fake(
     x_in_is_fp32: bool,
     op_flags: int = 0,
     vram_budget_bytes: int = 0,
+    seqlen_offset: int = 0,
 ) -> torch.Tensor:
-    _ = (sequence_id, weight_slab, cublas_ws, tape, n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind, residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias, op_flags, vram_budget_bytes)
+    _ = (sequence_id, weight_slab, cublas_ws, tape, n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind, residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias, op_flags, vram_budget_bytes, seqlen_offset)
     in_dtype = torch.float32 if x_in_is_fp32 else x.dtype
     return torch.empty(dx_out.shape, dtype=in_dtype, device=dx_out.device)
 
@@ -3475,7 +3615,7 @@ def _esmc_setup_context(
         n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
         _collect_all_hidden, _save_for_bwd, residue_scaling_factor,
         rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias, _x_out_is_fp32,
-        op_flags, vram_budget_bytes,
+        op_flags, vram_budget_bytes, seqlen_offset,
     ) = inputs
     _x_out, all_hidden, tape = output
     ctx.set_materialize_grads(False)
@@ -3487,6 +3627,7 @@ def _esmc_setup_context(
         _safe_non_inf_for_save(cublas_ws),
         _safe_non_inf_for_save(tape),
     )
+    ctx.seqlen_offset = int(seqlen_offset)
     ctx.meta = (
         n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
         residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias,
@@ -3501,20 +3642,21 @@ def _esmc_backward(
     _dtape: torch.Tensor | None,
 ) -> Tuple[Any, ...]:
     if dx_out is None or not ctx.needs_input_grad[0]:
-        return (None,) * 19
+        return (None,) * 20
     x, sequence_id, weight_slab, cublas_ws, tape = ctx.saved_tensors
     (
         n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
         residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias,
         x_in_is_fp32, op_flags, vram_budget_bytes,
     ) = ctx.meta
+    seqlen_offset = int(ctx.seqlen_offset)
     dx_out = dx_out.contiguous()
     if _maybe_cuda_ext(dx_out) is not None:
         dx_in = torch.ops.ariax_formers.esmc_bwd(
             dx_out, x, sequence_id, weight_slab, cublas_ws, tape,
             n_layers, n_heads, ff_hidden, fp8_weight_mode, seq_id_kind,
             residue_scaling_factor, rope_base, ln_eps, attn_ln_has_bias, ffn_ln_has_bias,
-            x_in_is_fp32, op_flags, vram_budget_bytes,
+            x_in_is_fp32, op_flags, vram_budget_bytes, seqlen_offset,
         )
     else:
         dx_in = _run_esmc_bwd_ref(
@@ -3522,9 +3664,9 @@ def _esmc_backward(
             n_layers=n_layers, n_heads=n_heads, seq_id_kind=seq_id_kind,
             residue_scaling_factor=residue_scaling_factor, rope_base=rope_base, ln_eps=ln_eps,
             attn_ln_has_bias=attn_ln_has_bias, ffn_ln_has_bias=ffn_ln_has_bias,
-            x_in_is_fp32=x_in_is_fp32, op_flags=op_flags,
+            x_in_is_fp32=x_in_is_fp32, op_flags=op_flags, seqlen_offset=seqlen_offset,
         )
-    return (dx_in if ctx.needs_input_grad[0] else None, *(None,) * 18)
+    return (dx_in if ctx.needs_input_grad[0] else None, *(None,) * 19)
 
 
 torch.library.register_autograd(
@@ -3559,6 +3701,7 @@ def esm2_forward(
     x_out_is_fp32: bool = False,
     op_flags: int = 0,
     vram_budget_bytes: int | None = None,
+    seqlen_offset: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run an ESM2 encoder stack (NO QK-LN, linear biases, exact GELU, residue_scaling=1.0).
 
@@ -3568,6 +3711,7 @@ def esm2_forward(
     ``TAPE_RESIDENT``, or T0 (neither flag) via ``op_flags``. When ``TAPE_AUTO`` is set
     and ``vram_budget_bytes`` is ``None``, defaults to 3 GiB; an explicit ``0`` is honored.
     """
+    off = _validate_esmc_seqlen_offset(seqlen_offset)
     if sequence_id is not None and sequence_id.numel() > 0:
         if sequence_id.dtype == torch.int32:
             seq_id_kind = int(EsmcSeqIdKind.I32)
@@ -3601,7 +3745,7 @@ def esm2_forward(
         bool(collect_all_hidden), bool(save_for_bwd),
         1.0, float(rope_base), float(ln_eps),
         True, True, bool(x_out_is_fp32),
-        eff_flags, eff_budget,
+        eff_flags, eff_budget, off,
     )
 
 
@@ -5346,8 +5490,11 @@ def _atom_swa_transformer_ref(
     mod_silu: bool = False,
     zero_invalid_q: bool = False,
     rope_interleaved: bool = False,
+    zero_invalid_attn_only: bool = False,
 ) -> torch.Tensor:
     _ = (single_trans_hidden, has_gate)
+    if zero_invalid_q and zero_invalid_attn_only:
+        raise ValueError("zero_invalid_q and zero_invalid_attn_only cannot both be true")
     flags = int(op_flags)
     qk_norm = bool(flags & int(OpFlag.DIFF_QK_NORM))
     use_rope = (rope_cos.numel() > 0 and rope_sin.numel() > 0)
@@ -5424,12 +5571,14 @@ def _atom_swa_transformer_ref(
         denom = ex.sum(dim=-1, keepdim=True)
         probs = torch.where(denom > 0.0, ex / torch.where(denom > 0.0, denom, torch.ones_like(denom)), torch.zeros_like(ex))
         attn_out = torch.einsum("bhij,bjhd->bihd", probs, v_masked)
-        if zero_invalid_q and mask_b is not None:
+        if (zero_invalid_q or zero_invalid_attn_only) and mask_b is not None:
             attn_out = torch.where(mask_b.view(bsz, n_atoms, 1, 1), attn_out, torch.zeros_like(attn_out))
         if f"{p}.apb.g.w" in weights:
             g = torch.sigmoid(_linear_f32(x_m, weights[f"{p}.apb.g.w"], weights.get(f"{p}.apb.g.b"))).reshape(bsz, n_atoms, hs, ds)
             attn_out = attn_out * g
         o = _linear_f32(attn_out.reshape(bsz, n_atoms, hs * ds), weights[f"{p}.apb.o.w"], weights.get(f"{p}.apb.o.b"))
+        if zero_invalid_attn_only and mask_b is not None:
+            o = torch.where(mask_b.unsqueeze(-1), o, torch.zeros_like(o))
         xf = xf + gate_a * o
 
         h_n = _norm_f32(xf, None, None, eps=eps_norm, has_offset=False, is_rms=True)
@@ -5449,7 +5598,7 @@ def _atom_swa_transformer_ref(
         "Tensor weight_slab, Tensor cublas_ws, int op_flags, int n_blocks, int h_s, int d_s, "
         "int half_window=64, int single_trans_hidden=0, float eps_norm=1e-5, "
         "bool has_gate=False, bool mod_silu=False, bool zero_invalid_q=False, "
-        "bool rope_interleaved=False) -> Tensor"
+        "bool rope_interleaved=False, bool zero_invalid_attn_only=False) -> Tensor"
     ),
 )
 def _atom_swa_transformer_fwd_op(
@@ -5471,7 +5620,10 @@ def _atom_swa_transformer_fwd_op(
     mod_silu: bool = False,
     zero_invalid_q: bool = False,
     rope_interleaved: bool = False,
+    zero_invalid_attn_only: bool = False,
 ) -> torch.Tensor:
+    if zero_invalid_q and zero_invalid_attn_only:
+        raise ValueError("zero_invalid_q and zero_invalid_attn_only cannot both be true")
     ext = _maybe_cuda_ext(a)
     if ext is not None and hasattr(ext, "afm_torch_atom_swa_transformer_fwd"):
         rc_arg = rope_cos
@@ -5481,7 +5633,15 @@ def _atom_swa_transformer_fwd_op(
                 raise ValueError(f"interleaved RoPE requires even d_s, got {d_s}")
             rc_arg = rope_cos[..., ::2].contiguous()
             rs_arg = rope_sin[..., ::2].contiguous()
-        if has_gate or mod_silu or zero_invalid_q or rope_interleaved:
+        if zero_invalid_attn_only:
+            out = ext.afm_torch_atom_swa_transformer_fwd(
+                a, mod_6way, rc_arg, rs_arg, atom_mask, weight_slab, cublas_ws,
+                int(op_flags), int(n_blocks), int(h_s), int(d_s),
+                int(half_window), int(single_trans_hidden), float(eps_norm),
+                bool(has_gate), bool(mod_silu), bool(zero_invalid_q),
+                bool(rope_interleaved), bool(zero_invalid_attn_only),
+            )
+        elif has_gate or mod_silu or zero_invalid_q or rope_interleaved:
             out = ext.afm_torch_atom_swa_transformer_fwd(
                 a, mod_6way, rc_arg, rs_arg, atom_mask, weight_slab, cublas_ws,
                 int(op_flags), int(n_blocks), int(h_s), int(d_s),
@@ -5505,6 +5665,7 @@ def _atom_swa_transformer_fwd_op(
         eps_norm=eps_norm,
         has_gate=has_gate, mod_silu=mod_silu,
         zero_invalid_q=zero_invalid_q, rope_interleaved=rope_interleaved,
+        zero_invalid_attn_only=zero_invalid_attn_only,
     )
 
 
@@ -5528,8 +5689,9 @@ def _atom_swa_transformer_fwd_fake(
     mod_silu: bool = False,
     zero_invalid_q: bool = False,
     rope_interleaved: bool = False,
+    zero_invalid_attn_only: bool = False,
 ) -> torch.Tensor:
-    _ = (mod_6way, rope_cos, rope_sin, atom_mask, weight_slab, cublas_ws, op_flags, n_blocks, h_s, d_s, half_window, single_trans_hidden, eps_norm, has_gate, mod_silu, zero_invalid_q, rope_interleaved)
+    _ = (mod_6way, rope_cos, rope_sin, atom_mask, weight_slab, cublas_ws, op_flags, n_blocks, h_s, d_s, half_window, single_trans_hidden, eps_norm, has_gate, mod_silu, zero_invalid_q, rope_interleaved, zero_invalid_attn_only)
     return torch.empty_like(a)
 
 
@@ -5553,13 +5715,15 @@ def atom_swa_transformer_fwd(
     mod_silu: bool = False,
     zero_invalid_q: bool = False,
     rope_interleaved: bool = False,
+    zero_invalid_attn_only: bool = False,
 ) -> torch.Tensor:
     """Multi-block ESMFold2 ``+-64`` SWA + 3D RoPE + 6-way adaLN-Zero atom stack."""
     return torch.ops.ariax_formers.atom_swa_transformer_fwd(
         a, mod_6way, rope_cos, rope_sin, atom_mask, weight_slab, cublas_ws,
         int(op_flags), int(n_blocks), int(h_s), int(d_s),
         int(half_window), int(single_trans_hidden), float(eps_norm),
-        bool(has_gate), bool(mod_silu), bool(zero_invalid_q), bool(rope_interleaved),
+        bool(has_gate), bool(mod_silu), bool(zero_invalid_q),
+        bool(rope_interleaved), bool(zero_invalid_attn_only),
     )
 
 

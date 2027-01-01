@@ -732,19 +732,26 @@ def test_doctor_arch_gate_abi3_mps_recommendations_tpu_and_banner(
     assert "PyTorch MPS disabled" in metal_entry_off["details"]
     monkeypatch.delenv("AFM_MPS", raising=False)
 
-    # 6. Banner TTY gate + ASCII fallback for LANG=C.
+    # 6. Banner emits once per process by default on non-TTY (plain text), respects AFM_BANNER=0, + ASCII fallback.
     monkeypatch.delenv("AFM_DISABLE", raising=False)
     monkeypatch.delenv("AFM_NO_BANNER", raising=False)
     monkeypatch.delenv("AFM_QUIET", raising=False)
     monkeypatch.delenv("AFM_BANNER", raising=False)
     afm_backends.reset_activation_banners()
     non_tty = io.StringIO()
-    assert afm_backends.emit_startup_banner("cuda", "sm_90a", stream=non_tty) is False
-    assert non_tty.getvalue() == ""
-
-    monkeypatch.setenv("AFM_BANNER", "1")
     assert afm_backends.emit_startup_banner("cuda", "sm_90a", stream=non_tty) is True
-    assert "ariax-formers" in non_tty.getvalue()
+    assert afm_backends.emit_startup_banner("cuda", "second call", stream=non_tty) is False
+    non_tty_out = non_tty.getvalue()
+    assert "ariax-formers" in non_tty_out
+    assert non_tty_out.count("Powered by ariax-formers") == 1
+    assert "\033[" not in non_tty_out
+
+    afm_backends.reset_activation_banners()
+    monkeypatch.setenv("AFM_BANNER", "0")
+    suppressed = io.StringIO()
+    assert afm_backends.emit_startup_banner("cuda", "sm_90a", stream=suppressed) is False
+    assert suppressed.getvalue() == ""
+    monkeypatch.delenv("AFM_BANNER", raising=False)
 
     class _AsciiTTY(io.StringIO):
         encoding = "ascii"
@@ -752,7 +759,6 @@ def test_doctor_arch_gate_abi3_mps_recommendations_tpu_and_banner(
         def isatty(self) -> bool:
             return True
 
-    monkeypatch.delenv("AFM_BANNER", raising=False)
     afm_backends.reset_activation_banners()
     ascii_tty = _AsciiTTY()
     assert afm_backends.emit_startup_banner("metal", "Apple M4", stream=ascii_tty) is True

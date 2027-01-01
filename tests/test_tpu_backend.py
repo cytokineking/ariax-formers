@@ -708,6 +708,7 @@ def test_wave_t7_jax_ops_c64_b7alg_ptmask_and_ln_proj_bias_on_cpu(
         _pallas_transition_tpu,
         _pallas_trimul_mosaic,
         _tpu_trimul_resident,
+        backend as _tpu_backend_mod,
         get_tpu_af2_backend,
     )
 
@@ -789,11 +790,18 @@ def test_wave_t7_jax_ops_c64_b7alg_ptmask_and_ln_proj_bias_on_cpu(
     # Verify _pair_trans_fwd_mask_p DCE rule accepts unused outputs.
     assert _pallas_transition_tpu.PAIR_TRANS_RELU_MASK_CKPT_NAME == "tpu_pair_trans_relu_mask"
 
-    # 4. T7-5: C=64 TemplatePairStack Mosaic (TriMul 3-stage + TriAttn FusedV2 C64).
-    assert ops["trimul"].allowed_channels == frozenset({64, 128})
+    # 4. T7-5 + W1-3A: C=64 TemplatePairStack & C=256 ESMFold2-scale Mosaic (TriMul 3-stage + TriAttn FusedV2 C64).
+    assert ops["trimul"].allowed_channels == frozenset({64, 128, 256})
     x_c64 = jnp.zeros((16, 16, 64), jnp.bfloat16)
     assert _pallas_trimul_mosaic.can_use_pallas_trimul_mosaic(x_c64, variant="3stage", interpret=True) is True
     assert _pallas_trimul_mosaic.can_use_pallas_trimul_mosaic(x_c64, variant="monolithic", interpret=True) is False
+    x_c256 = jnp.zeros((16, 16, 256), jnp.bfloat16)
+    assert _pallas_trimul_mosaic.can_use_pallas_trimul_mosaic(x_c256, variant="3stage", interpret=True) is True
+    assert _pallas_trimul_mosaic.can_use_pallas_trimul_mosaic(x_c256, variant="monolithic", interpret=True) is False
+    assert callable(ops["trimul"].get_stats)
+    assert callable(ops["trimul"].reset_stats)
+    assert callable(_tpu_backend_mod.get_trimul_mosaic_stats)
+    assert callable(_tpu_backend_mod.reset_trimul_mosaic_stats)
     c64_plan_ok = ops["triattn"].select_fused_v2_c64_plan(128, 64, 4, 16, chip="v6e")
     assert c64_plan_ok["eligible"] is True
     assert ops["triattn"].select_fused_v2_c64_plan(128, 64, 4, 32, chip="v6e")["eligible"] is False

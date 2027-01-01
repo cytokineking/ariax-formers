@@ -21,6 +21,7 @@ Design invariants:
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
 from dataclasses import dataclass
 import functools
 import importlib
@@ -68,6 +69,7 @@ _LOG = logging.getLogger(__name__)
 _STATE_LOCK = threading.RLock()
 _MOD_PACK_LOCKS: weakref.WeakKeyDictionary[Any, threading.Lock] = weakref.WeakKeyDictionary()
 _ORIGINAL_INST_FORWARDS: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+_PATCHED_SPECS: weakref.WeakKeyDictionary[Any, EsmcStandaloneSpec] = weakref.WeakKeyDictionary()
 _AUTO_PATCHED_INSTANCES: weakref.WeakSet[Any] = weakref.WeakSet()
 _SLAB_CACHE: weakref.WeakKeyDictionary[Any, OrderedDict[tuple[Any, ...], Any]] = (
     weakref.WeakKeyDictionary()
@@ -84,6 +86,168 @@ _RESIDENCY_TOTAL_RELOADS = 0
 _RESIDENCY_TOTAL_PARKS = 0
 _RESIDENCY_PEAK_EMBED_BYTES = 0
 _FORBIDDEN_SUB8_W8_TOKENS = ("e4m0", "e4m2", "int4", "fp4", "nf4", "mxfp4", "sub8")
+_ESMC_SHIM_COMBINE_TLS = threading.local()
+
+
+def current_esmc_shim_combine_request() -> dict[str, Any] | None:
+    """Return active post-LN ESMC shim combine request on this thread, if any."""
+    stack = getattr(_ESMC_SHIM_COMBINE_TLS, "stack", None)
+    if not stack:
+        return None
+    return stack[-1]
+
+
+@contextlib.contextmanager
+def esmc_shim_combine_context(
+    esm_s_combine: Any,
+    *,
+    apply_softmax: bool = False,
+    ln_weight: Any | None = None,
+    ln_bias: Any | None = None,
+    ln_eps: float = 1e-5,
+    post_final_ln: bool = True,
+) -> Any:
+    """Scope streaming post-LN + post-final-LN ``LanguageModelShim`` combine weights."""
+    req: dict[str, Any] = {
+        "weights": esm_s_combine,
+        "apply_softmax": bool(apply_softmax),
+        "ln_weight": ln_weight,
+        "ln_bias": ln_bias,
+        "ln_eps": float(ln_eps),
+        "post_final_ln": bool(post_final_ln),
+    }
+    stack = getattr(_ESMC_SHIM_COMBINE_TLS, "stack", None)
+    if stack is None:
+        stack = []
+        _ESMC_SHIM_COMBINE_TLS.stack = stack
+    stack.append(req)
+    try:
+        yield
+    finally:
+        stack.pop()
+
+
+def _can_fuse_esmc_final_ln(norm_mod: Any, spec: EsmcStandaloneSpec) -> bool:
+    """Return True iff *norm_mod* is an affine ``nn.LayerNorm`` matching ``spec.ln_eps``."""
+    import torch
+    import torch.nn as nn
+
+    if not isinstance(norm_mod, nn.LayerNorm):
+        return False
+    if not bool(getattr(norm_mod, "elementwise_affine", True)):
+        return False
+    if not isinstance(getattr(norm_mod, "weight", None), torch.Tensor):
+        return False
+    return abs(float(getattr(norm_mod, "eps", 1e-5)) - float(spec.ln_eps)) <= 1e-12
+
+
+def _to_fp32_on_ref_device(t: Any, ref: Any) -> Any:
+    import torch
+
+    if isinstance(ref.device, torch.device) and t.device != ref.device:
+        return t.to(device=ref.device, dtype=torch.float32)
+    return t.float()
+
+
+def _apply_deferred_esmc_final_ln_combine(
+    x_normed_raw: Any,
+    s_comb: Any,
+    w_last: Any,
+    combine_req: Mapping[str, Any],
+    default_ln_eps: float,
+) -> Any:
+    import torch.nn.functional as F
+
+    h_last = x_normed_raw.float()
+    cln_w = combine_req["ln_weight"]
+    if cln_w is not None:
+        cln_b = combine_req["ln_bias"]
+        comb_eps = float(combine_req["ln_eps"])
+        eff_eps = comb_eps if comb_eps > 0.0 else float(default_ln_eps)
+        cln_w_f = _to_fp32_on_ref_device(cln_w, h_last)
+        cln_b_f = _to_fp32_on_ref_device(cln_b, h_last) if cln_b is not None else None
+        h_last = F.layer_norm(h_last, (int(h_last.shape[-1]),), cln_w_f, cln_b_f, eff_eps)
+    w_last_f = _to_fp32_on_ref_device(w_last, s_comb)
+    return s_comb.float() + w_last_f * h_last
+
+
+def _combine_stock_hidden_states(
+    hidden_states: Any,
+    combine_req: Mapping[str, Any],
+    *,
+    default_ln_eps: float,
+) -> Any | None:
+    """Combine stock hidden states using *combine_req* for ``AFM_VERIFY=1``."""
+    import torch
+    import torch.nn.functional as F
+
+    if not isinstance(hidden_states, (tuple, list)) or not hidden_states:
+        return None
+    weights = combine_req["weights"]
+    first_h = hidden_states[0]
+    if not isinstance(weights, torch.Tensor) or not isinstance(first_h, torch.Tensor):
+        return None
+    cw_f = _to_fp32_on_ref_device(weights, first_h)
+    if cw_f.ndim != 1:
+        return None
+    eff_cw = torch.softmax(cw_f, dim=0) if combine_req["apply_softmax"] else cw_f
+    n_w = int(eff_cw.shape[0])
+    if len(hidden_states) != n_w:
+        return None
+    cln_w = combine_req["ln_weight"]
+    cln_b = combine_req["ln_bias"]
+    comb_eps = float(combine_req["ln_eps"])
+    eff_eps = comb_eps if comb_eps > 0.0 else float(default_ln_eps)
+    c_dim = int(first_h.shape[-1])
+    cln_w_f = _to_fp32_on_ref_device(cln_w, first_h) if cln_w is not None else None
+    cln_b_f = _to_fp32_on_ref_device(cln_b, first_h) if cln_b is not None else None
+    acc: Any | None = None
+    for i in range(n_w):
+        hi = hidden_states[i]
+        if not isinstance(hi, torch.Tensor):
+            return None
+        hf = hi.float()
+        if cln_w_f is not None:
+            hf = F.layer_norm(hf, (c_dim,), cln_w_f, cln_b_f, eff_eps)
+        term = hf * eff_cw[i]
+        acc = term if acc is None else (acc + term)
+    return acc
+
+
+def _resolve_esmc_combine_request(mod: Any) -> dict[str, Any] | None:
+    """Resolve active streaming combine request (shim TLS -> module attr -> esmfold2 TLS)."""
+    import torch
+
+    shim_req = current_esmc_shim_combine_request()
+    if shim_req is not None:
+        return shim_req
+    attr_cw = getattr(mod, "_afm_esm_s_combine", None)
+    if isinstance(attr_cw, torch.Tensor):
+        return {
+            "weights": attr_cw,
+            "apply_softmax": bool(getattr(mod, "_afm_esm_s_combine_softmax", False)),
+            "ln_weight": None,
+            "ln_bias": None,
+            "ln_eps": 1e-5,
+            "post_final_ln": False,
+        }
+    try:
+        from ariax_formers.plugins import esmfold2 as _ef2_mod
+
+        ef2_req = _ef2_mod.current_esmc_combine_request()
+    except Exception:
+        ef2_req = None
+    if ef2_req is None:
+        return None
+    cw, apply_sm = ef2_req
+    return {
+        "weights": cw,
+        "apply_softmax": bool(apply_sm),
+        "ln_weight": None,
+        "ln_bias": None,
+        "ln_eps": 1e-5,
+        "post_final_ln": False,
+    }
 
 
 def _get_module_pack_lock(mod: Any) -> threading.Lock:
@@ -996,6 +1160,7 @@ _ESMC_CONTRACT = CallContract(
         "attention_mask": ("attention_mask",),
         "layers_to_collect": ("layers_to_collect",),
         "output_hidden_states": ("output_hidden_states",),
+        "seqlen_offset": ("seqlen_offset",),
     },
     noop_params={
         "affine": None,
@@ -1090,6 +1255,7 @@ _HF_ESMC_MODEL_CONTRACT = CallContract(
         "sequence_id": ("sequence_id",),
         "output_hidden_states": ("output_hidden_states",),
         "return_dict": ("return_dict",),
+        "seqlen_offset": ("seqlen_offset",),
     },
     noop_params={
         "output_attentions": one_of(None, False),
@@ -1676,6 +1842,7 @@ class _EsmcStagedResidencyState:
     reloads: int = 0
     parks: int = 0
     peak_embed_bytes: int = 0
+    ver_tok: tuple[Any, ...] | None = None
 
 
 def _afm_precision_mode() -> str:
@@ -1876,13 +2043,27 @@ def _stage_esmc_module_for_residency(
         raise RuntimeError("w8_staged_refused_requires_grad")
     host_slab = _copy_tensor_to_host_slab(slab)
 
-    # Map id(param) -> bf16 slab offset when zero-copy BF16 layout is available (avoids double host RAM).
+    # Map id(param) -> slab offset when zero-copy layout is available (avoids double host RAM).
+    # Fall back to host-stage plan with allow_bf16_norms=True so BF16 norms don't force
+    # duplicating the giant BF16 linear projections on host.
     id_to_off: dict[int, int] = {}
-    if not w8_enabled and offs is not None and spec.kind == "hf_esmc_model":
+    if not w8_enabled and offs is not None and _is_zero_copy_esmc_spec(spec):
         plan = _collect_hf_esmc_view_plan(mod, spec, offs, expected_device=device)
         if plan is not None:
             for p_obj, abs_off, _sh, _dt in plan[0]:
                 id_to_off[id(p_obj)] = int(abs_off)
+        else:
+            stage_plan = _collect_hf_esmc_host_stage_plan(
+                mod,
+                spec,
+                offs,
+                expected_device=device,
+                allow_bf16_norms=True,
+                allow_req_grad=False,
+            )
+            if stage_plan is not None:
+                for p_obj, abs_off, _sh, _dt in stage_plan[1]:
+                    id_to_off[id(p_obj)] = int(abs_off)
 
     param_records: list[tuple[str, weakref.ReferenceType[Any], Any, tuple[int, ...], tuple[int, ...], bool, int | None, Any | None]] = []
     host_orig_by_id: dict[int, Any] = {}
@@ -1910,6 +2091,12 @@ def _stage_esmc_module_for_residency(
             host_orig,
         ))
 
+    post_ver_tok: tuple[Any, ...] | None = None
+    if not w8_enabled:
+        post_meta = _extract_native_layers(mod, spec, materialize=False)
+        if post_meta is not None and not post_meta[2]:
+            post_ver_tok = post_meta[1]
+
     state = _EsmcStagedResidencyState(
         slab_bytes=int(slab.numel()),
         device=device,
@@ -1919,6 +2106,7 @@ def _stage_esmc_module_for_residency(
         parked=False,
         w8_enabled=bool(w8_enabled),
         w8_format=str(w8_format if w8_enabled else "bf16"),
+        ver_tok=post_ver_tok,
     )
     with _STATE_LOCK:
         _STAGED_RESIDENCY[mod] = state
@@ -2007,8 +2195,9 @@ def _reload_esmc_staged_slab(mod: Any) -> Any:
             dev_slab = _alloc_aligned_host_u8(int(state.slab_bytes))
             dev_slab.copy_(state.host_slab)
 
+        entries: list[_EsmFold2SlabParamEntry] = []
         restored_by_id: dict[int, Any] = {}
-        for _name, pref, orig_dt, orig_shape, _orig_st, _orig_req, bf16_off, host_orig in state.param_records:
+        for _name, pref, orig_dt, orig_shape, _orig_st, orig_req, bf16_off, host_orig in state.param_records:
             p = pref()
             if p is None:
                 continue
@@ -2020,10 +2209,35 @@ def _reload_esmc_staged_slab(mod: Any) -> Any:
                 view_t = _slab_view(dev_slab, bf16_off, orig_shape, orig_dt)
                 p.data = view_t
                 restored_by_id[pid] = view_t
+                tok, _is_inf = _safe_tensor_token(p)
+                ver = tok[2]
+                entries.append(
+                    _EsmFold2SlabParamEntry(
+                        param_ref=weakref.ref(p),
+                        orig_dtype=orig_dt,
+                        orig_device=state.device,
+                        orig_shape=orig_shape,
+                        orig_stride=tuple(int(s) for s in view_t.stride()),
+                        orig_requires_grad=orig_req,
+                        view_ptr=int(p.data_ptr()),
+                        view_ver=0 if ver is None else int(ver),
+                    )
+                )
             elif host_orig is not None:
                 reloaded_t = host_orig.to(device=state.device, dtype=orig_dt).contiguous().clone()
                 p.data = reloaded_t
                 restored_by_id[pid] = reloaded_t
+
+    if entries:
+        backing_obj = _EsmFold2SlabBacking(
+            slab=dev_slab,
+            storage_ptr=int(dev_slab.untyped_storage().data_ptr()),
+            entries=entries,
+        )
+        mod._afm_esmfold2_slab_backing = backing_obj  # type: ignore[attr-defined]
+        mod._afm_esmc_slab_backing = backing_obj  # type: ignore[attr-defined]
+        _register_esmc_slab_state_dict_hook(mod)
+        _register_esmc_slab_cache_pre_load_hook(mod)
 
     state.device_slab = dev_slab
     state.parked = False
@@ -2046,22 +2260,19 @@ def _restore_esmc_staged_params(mod: Any) -> int:
     import torch
 
     with _STATE_LOCK:
-        state = _STAGED_RESIDENCY.pop(mod, None)
-    for hook_map in (_STAGED_PRE_LOAD_HOOKS, _STAGED_STATE_DICT_HOOKS):
-        h = hook_map.pop(mod, None)
-        if h is not None and callable(getattr(h, "remove", None)):
-            try:
-                h.remove()
-            except Exception:
-                pass
+        state = _STAGED_RESIDENCY.get(mod)
     if state is None:
+        for hook_map in (_STAGED_PRE_LOAD_HOOKS, _STAGED_STATE_DICT_HOOKS):
+            h = hook_map.pop(mod, None)
+            if h is not None and callable(getattr(h, "remove", None)):
+                try:
+                    h.remove()
+                except Exception:
+                    pass
         return 0
-    for attr_name in ("_afm_esmc_slab_backing", "_afm_esmfold2_slab_backing"):
-        try:
-            delattr(mod, attr_name)
-        except Exception:
-            pass
-    restored = 0
+    # Allocate every replacement tensor BEFORE mutating live params or clearing recovery state,
+    # so mid-restore OOM leaves backup state and hooks intact for retry.
+    pending_restores: list[tuple[Any, Any, bool]] = []
     restored_by_id: dict[int, Any] = {}
     with torch.inference_mode(False), torch.no_grad():
         for _name, pref, orig_dt, orig_shape, _orig_st, orig_req, bf16_off, host_orig in state.param_records:
@@ -2070,9 +2281,7 @@ def _restore_esmc_staged_params(mod: Any) -> int:
                 continue
             pid = id(p)
             if pid in restored_by_id:
-                p.data = restored_by_id[pid]
-                if p.requires_grad != orig_req:
-                    p.requires_grad_(orig_req)
+                pending_restores.append((p, restored_by_id[pid], orig_req))
                 continue
             src_cpu: Any | None = None
             if host_orig is not None:
@@ -2081,14 +2290,29 @@ def _restore_esmc_staged_params(mod: Any) -> int:
                 src_cpu = _slab_view(state.host_slab, bf16_off, orig_shape, orig_dt)
             if src_cpu is not None:
                 restored_t = src_cpu.to(device=state.device, dtype=orig_dt).contiguous().clone()
-                p.data = restored_t
                 restored_by_id[pid] = restored_t
-                if p.requires_grad != orig_req:
-                    p.requires_grad_(orig_req)
-                restored += 1
+                pending_restores.append((p, restored_t, orig_req))
+        for p, restored_t, orig_req in pending_restores:
+            p.data = restored_t
+            if p.requires_grad != orig_req:
+                p.requires_grad_(orig_req)
+    with _STATE_LOCK:
+        _STAGED_RESIDENCY.pop(mod, None)
+    for hook_map in (_STAGED_PRE_LOAD_HOOKS, _STAGED_STATE_DICT_HOOKS):
+        h = hook_map.pop(mod, None)
+        if h is not None and callable(getattr(h, "remove", None)):
+            try:
+                h.remove()
+            except Exception:
+                pass
+    for attr_name in ("_afm_esmc_slab_backing", "_afm_esmfold2_slab_backing"):
+        try:
+            delattr(mod, attr_name)
+        except Exception:
+            pass
     state.device_slab = None
     state.parked = False
-    return restored
+    return len(restored_by_id)
 
 
 def esmc_residency_stats(mod: Any | None = None) -> dict[str, Any]:
@@ -2177,13 +2401,13 @@ def _resolve_esmc_slab_layout_offsets(
                         "data_offset": data_off,
                         "block_stride_bytes": stride_b,
                         "attn_ln_w": offs_list[0],
-                        "attn_ln_b": offs_list[1],
+                        "attn_ln_b": offs_list[1] if attn_ln_has_bias else -1,
                         "w_qkv": offs_list[2],
-                        "q_ln_w": offs_list[3],
-                        "k_ln_w": offs_list[4],
+                        "q_ln_w": -1 if no_qk_ln else offs_list[3],
+                        "k_ln_w": -1 if no_qk_ln else offs_list[4],
                         "w_o": offs_list[5],
                         "ffn_ln_w": offs_list[6],
-                        "ffn_ln_b": offs_list[7],
+                        "ffn_ln_b": offs_list[7] if ffn_ln_has_bias else -1,
                         "w_12": offs_list[8],
                         "w_3": offs_list[9],
                     }
@@ -2239,18 +2463,15 @@ def _rematerialize_esmfold2_slab_backing(mod: Any) -> int:
     )
     if backing is None:
         return 0
-    for attr_name in ("_afm_esmc_slab_backing", "_afm_esmfold2_slab_backing"):
-        try:
-            delattr(mod, attr_name)
-        except Exception:
-            pass
     slab_storage_ptr = int(backing.storage_ptr)
-    restored = 0
+    # Two-phase commit: clone all slab-backed tensors before mutating params or dropping backing.
+    pending: list[tuple[Any, Any, Any, bool, bool]] = []
+    dead_entries: list[Any] = []
     with torch.inference_mode(False), torch.no_grad():
         for entry in backing.entries:
             p = entry.param_ref()
             if p is None:
-                entry.mutated = True
+                dead_entries.append(entry)
                 continue
             try:
                 cur_storage = int(p.untyped_storage().data_ptr())
@@ -2259,16 +2480,25 @@ def _rematerialize_esmfold2_slab_backing(mod: Any) -> int:
             if cur_storage == slab_storage_ptr:
                 _tok, is_inf = _safe_tensor_token(p)
                 cur_ver = _tok[2]
-                if is_inf or cur_ver is None or int(cur_ver) != entry.view_ver:
-                    entry.mutated = True
+                mutated = bool(is_inf or cur_ver is None or int(cur_ver) != entry.view_ver)
                 cur_req = bool(p.requires_grad)
-                p.data = p.detach().clone()
-                if p.requires_grad != cur_req:
-                    p.requires_grad_(cur_req)
-                if not entry.mutated:
-                    entry.rematerialized = True
-                restored += 1
-    return restored
+                pending.append((entry, p, p.detach().clone(), cur_req, mutated))
+        for entry in dead_entries:
+            entry.mutated = True
+        for entry, p, cloned, cur_req, mutated in pending:
+            if mutated:
+                entry.mutated = True
+            p.data = cloned
+            if p.requires_grad != cur_req:
+                p.requires_grad_(cur_req)
+            if not entry.mutated:
+                entry.rematerialized = True
+    for attr_name in ("_afm_esmc_slab_backing", "_afm_esmfold2_slab_backing"):
+        try:
+            delattr(mod, attr_name)
+        except Exception:
+            pass
+    return len(pending)
 
 
 def _register_esmc_slab_state_dict_hook(mod: Any) -> None:
@@ -2507,34 +2737,48 @@ def _bind_esmfold2_slab_views(
     return True
 
 
-def _collect_hf_esmc_view_plan(
-    mod: Any,
-    spec: EsmcStandaloneSpec,
-    offs: Mapping[str, int],
-    *,
-    expected_device: Any | None = None,
-) -> tuple[list[tuple[Any, int, tuple[int, ...], Any]], list[list[tuple[Any, int, tuple[int, ...], Any]]]] | None:
-    """Return ``(flat_views, per_layer_views)`` for eligible frozen BF16 ``hf_esmc_model``."""
-    import torch
+def _is_zero_copy_esmc_spec(spec: EsmcStandaloneSpec) -> bool:
+    """Return True iff *spec* is eligible for BF16/FP32 slab zero-copy view binding."""
+    from ariax_formers.torch.ops import EsmcFlag
+
+    disallowed = int(EsmcFlag.NO_QK_LN | EsmcFlag.PROJ_BIAS | EsmcFlag.ACT_GELU)
+    return (
+        spec.kind in ("hf_esmc_model", "esmc")
+        and not spec.has_lora
+        and int(spec.prefix_blocks) == 0
+        and not (int(spec.op_flags) & disallowed)
+    )
+
+
+def _get_zero_copy_esmc_blocks(mod: Any, spec: EsmcStandaloneSpec) -> Any | None:
     import torch.nn as nn
 
-    if spec.kind != "hf_esmc_model" or spec.has_lora:
+    if spec.kind == "hf_esmc_model":
+        layers = getattr(mod, "layers", None)
+    elif spec.kind == "esmc":
+        layers = getattr(mod, "blocks", None)
+        if not isinstance(layers, nn.ModuleList) or len(layers) == 0:
+            layers = getattr(mod, "layers", None)
+    else:
         return None
-    layers = getattr(mod, "layers", None)
     if not isinstance(layers, nn.ModuleList) or len(layers) != int(spec.n_native_layers):
         return None
-    d = int(spec.d_model)
-    ff = int(spec.ff_hidden)
-    qkv_slice_bytes = d * d * 2
-    ff_slice_bytes = ff * d * 2
-    flat_views: list[tuple[Any, int, tuple[int, ...], Any]] = []
-    per_layer_views: list[list[tuple[Any, int, tuple[int, ...], Any]]] = []
-    active_slab_ptr = _active_esmc_slab_storage_ptr(mod)
-    seen_storage: set[int] = set()
-    seen_ranges: list[tuple[int, int, int]] = []
-    cand_ids: set[int] = set()
+    return layers
 
-    for i, blk in enumerate(layers):
+
+def _extract_zero_copy_block_plans(
+    blk: Any,
+    spec: EsmcStandaloneSpec,
+    offs: Mapping[str, int],
+    d: int,
+    ff: int,
+) -> tuple[
+    tuple[tuple[Any, int, tuple[int, ...]], ...],
+    tuple[tuple[Any, str], ...],
+] | None:
+    import torch.nn as nn
+
+    if spec.kind == "hf_esmc_model":
         attn = getattr(blk, "self_attn", None)
         mlp = getattr(blk, "mlp", None)
         attn_ln = getattr(blk, "input_layernorm", None)
@@ -2543,9 +2787,9 @@ def _collect_hf_esmc_view_plan(
         k_norm = getattr(attn, "k_norm", None)
         if not all(isinstance(m, nn.Module) for m in (attn, mlp, attn_ln, ffn_ln, q_norm, k_norm)):
             return None
-        base = int(offs["data_offset"]) + i * int(offs["block_stride_bytes"])
-        layer_items: list[tuple[Any, int, tuple[int, ...], Any]] = []
-        lin_plan: tuple[tuple[Any, int, tuple[int, ...]], ...] = (
+        qkv_slice_bytes = d * d * 2
+        ff_slice_bytes = ff * d * 2
+        raw_lins: tuple[tuple[Any, int, tuple[int, ...]], ...] = (
             (getattr(attn, "q_proj", None), int(offs["w_qkv"]), (d, d)),
             (getattr(attn, "k_proj", None), int(offs["w_qkv"]) + qkv_slice_bytes, (d, d)),
             (getattr(attn, "v_proj", None), int(offs["w_qkv"]) + 2 * qkv_slice_bytes, (d, d)),
@@ -2554,13 +2798,13 @@ def _collect_hf_esmc_view_plan(
             (getattr(mlp, "up_proj", None), int(offs["w_12"]) + ff_slice_bytes, (ff, d)),
             (getattr(mlp, "down_proj", None), int(offs["w_3"]), (d, ff)),
         )
-        for lin_obj, rel_off, exp_shape in lin_plan:
+        lin_params: list[tuple[Any, int, tuple[int, ...]]] = []
+        for lin_obj, rel_off, exp_shape in raw_lins:
             if not isinstance(lin_obj, nn.Linear) or not isinstance(lin_obj.weight, nn.Parameter):
                 return None
             if lin_obj.bias is not None:
                 return None
-            p = lin_obj.weight
-            layer_items.append((p, base + rel_off, exp_shape, torch.bfloat16))
+            lin_params.append((lin_obj.weight, rel_off, exp_shape))
         norm_plan: tuple[tuple[Any, str], ...] = (
             (getattr(attn_ln, "weight", None), "attn_ln_w"),
             (getattr(attn_ln, "bias", None), "attn_ln_b"),
@@ -2569,13 +2813,133 @@ def _collect_hf_esmc_view_plan(
             (getattr(ffn_ln, "weight", None), "ffn_ln_w"),
             (getattr(ffn_ln, "bias", None), "ffn_ln_b"),
         )
+        return tuple(lin_params), norm_plan
+
+    if spec.kind == "esmc":
+        if getattr(blk, "geom_attn", None) is not None:
+            return None
+        attn = getattr(blk, "attn", None)
+        ffn = getattr(blk, "ffn", None)
+        if not isinstance(attn, nn.Module) or not isinstance(ffn, nn.Module):
+            return None
+        ln_qkv = getattr(attn, "layernorm_qkv", None)
+        out_proj = getattr(attn, "out_proj", None)
+        q_ln = getattr(attn, "q_ln", None)
+        k_ln = getattr(attn, "k_ln", None)
+        if not all(isinstance(m, nn.Module) for m in (ln_qkv, out_proj, q_ln, k_ln)):
+            return None
+        if getattr(q_ln, "bias", None) is not None or getattr(k_ln, "bias", None) is not None:
+            return None
+        if not isinstance(out_proj, nn.Linear) or not isinstance(out_proj.weight, nn.Parameter) or out_proj.bias is not None:
+            return None
+
+        if isinstance(ln_qkv, nn.Sequential) and len(ln_qkv) >= 2:
+            if not isinstance(ln_qkv[0], nn.Module) or not isinstance(ln_qkv[1], nn.Linear) or ln_qkv[1].bias is not None:
+                return None
+            attn_ln_w = getattr(ln_qkv[0], "weight", None)
+            attn_ln_b = getattr(ln_qkv[0], "bias", None)
+            w_qkv = ln_qkv[1].weight
+        else:
+            # EvolutionaryScale/transformers _PyTorchLayerNormLinear / te.LayerNormLinear
+            if getattr(ln_qkv, "bias", None) is not None:
+                return None
+            attn_ln_w = getattr(ln_qkv, "layer_norm_weight", None)
+            attn_ln_b = getattr(ln_qkv, "layer_norm_bias", None)
+            w_qkv = getattr(ln_qkv, "weight", None)
+
+        if isinstance(ffn, nn.Sequential) and len(ffn) >= 4:
+            if (
+                not isinstance(ffn[0], nn.Module)
+                or not isinstance(ffn[1], nn.Linear)
+                or ffn[1].bias is not None
+                or not isinstance(ffn[3], nn.Linear)
+                or ffn[3].bias is not None
+            ):
+                return None
+            ffn_ln_w = getattr(ffn[0], "weight", None)
+            ffn_ln_b = getattr(ffn[0], "bias", None)
+            w_12 = ffn[1].weight
+            w_3 = ffn[3].weight
+        else:
+            # EvolutionaryScale/transformers _PyTorchLayerNormMLP / te.LayerNormMLP
+            if getattr(ffn, "fc1_bias", None) is not None or getattr(ffn, "fc2_bias", None) is not None:
+                return None
+            ffn_ln_w = getattr(ffn, "layer_norm_weight", None)
+            ffn_ln_b = getattr(ffn, "layer_norm_bias", None)
+            w_12 = getattr(ffn, "fc1_weight", None)
+            w_3 = getattr(ffn, "fc2_weight", None)
+
+        if not all(isinstance(p, nn.Parameter) for p in (w_qkv, out_proj.weight, w_12, w_3)):
+            return None
+        lin_plan = (
+            (w_qkv, int(offs["w_qkv"]), (3 * d, d)),
+            (out_proj.weight, int(offs["w_o"]), (d, d)),
+            (w_12, int(offs["w_12"]), (2 * ff, d)),
+            (w_3, int(offs["w_3"]), (d, ff)),
+        )
+        norm_plan = (
+            (attn_ln_w, "attn_ln_w"),
+            (attn_ln_b, "attn_ln_b"),
+            (getattr(q_ln, "weight", None), "q_ln_w"),
+            (getattr(k_ln, "weight", None), "k_ln_w"),
+            (ffn_ln_w, "ffn_ln_w"),
+            (ffn_ln_b, "ffn_ln_b"),
+        )
+        return lin_plan, norm_plan
+
+    return None
+
+
+def _collect_hf_esmc_view_plan(
+    mod: Any,
+    spec: EsmcStandaloneSpec,
+    offs: Mapping[str, int],
+    *,
+    expected_device: Any | None = None,
+) -> tuple[list[tuple[Any, int, tuple[int, ...], Any]], list[list[tuple[Any, int, tuple[int, ...], Any]]]] | None:
+    """Return ``(flat_views, per_layer_views)`` for eligible frozen BF16 ``hf_esmc_model`` or ``esmc``."""
+    import torch
+    import torch.nn as nn
+
+    if not _is_zero_copy_esmc_spec(spec):
+        return None
+    layers = _get_zero_copy_esmc_blocks(mod, spec)
+    if layers is None:
+        return None
+    is_esmc_stack = spec.kind == "esmc"
+    d = int(spec.d_model)
+    ff = int(spec.ff_hidden)
+    flat_views: list[tuple[Any, int, tuple[int, ...], Any]] = []
+    per_layer_views: list[list[tuple[Any, int, tuple[int, ...], Any]]] = []
+    active_slab_ptr = _active_esmc_slab_storage_ptr(mod)
+    seen_storage: set[int] = set()
+    seen_ranges: list[tuple[int, int, int]] = []
+    cand_ids: set[int] = set()
+
+    for i, blk in enumerate(layers):
+        blk_plans = _extract_zero_copy_block_plans(blk, spec, offs, d, ff)
+        if blk_plans is None:
+            return None
+        lin_plan, norm_plan = blk_plans
+        base = int(offs["data_offset"]) + i * int(offs["block_stride_bytes"])
+        layer_items: list[tuple[Any, int, tuple[int, ...], Any]] = []
+        for p_lin, rel_off, exp_shape in lin_plan:
+            if not isinstance(p_lin, nn.Parameter):
+                return None
+            layer_items.append((p_lin, base + rel_off, exp_shape, torch.bfloat16))
         for p_obj, field_name in norm_plan:
-            if p_obj is None:
-                continue
             off_val = int(offs.get(field_name, -1))
-            if isinstance(p_obj, nn.Parameter) and p_obj.dtype == torch.float32 and off_val >= 0:
+            if p_obj is None:
+                if is_esmc_stack and off_val >= 0:
+                    return None
+                continue
+            if off_val < 0:
+                if is_esmc_stack:
+                    return None
+                continue
+            if isinstance(p_obj, nn.Parameter) and p_obj.dtype == torch.float32:
                 layer_items.append((p_obj, base + off_val, (d,), torch.float32))
-            elif off_val >= 0:
+            else:
                 return None
 
         for p, _abs_off, exp_shape, exp_dtype in layer_items:
@@ -2630,26 +2994,25 @@ def _collect_hf_esmc_host_stage_plan(
     list[tuple[Any, int, tuple[int, ...], Any]],
     list[list[tuple[Any, int, tuple[int, ...], Any]]],
 ] | None:
-    """Collect host-staging items plus eligible zero-copy bind items for ``hf_esmc_model``.
+    """Collect host-staging items plus eligible zero-copy bind items for ``hf_esmc_model`` or ``esmc``.
 
     When *allow_bf16_norms* is True, BF16 norm weights are staged into ``cpu_slab``
     cast to FP32 so ``pack_layer_fn`` sees the slab's FP32 layout, while remaining
-    untouched in-place on *mod* (preserving their BF16 dtype). All 7 giant BF16
+    untouched in-place on *mod* (preserving their BF16 dtype). All giant BF16
     linear projections (99.9%+ of VRAM) are dropped before slab allocation and
     rebound as zero-copy views into ``target_slab``.
     """
     import torch
     import torch.nn as nn
 
-    if spec.kind != "hf_esmc_model" or spec.has_lora:
+    if not _is_zero_copy_esmc_spec(spec):
         return None
-    layers = getattr(mod, "layers", None)
-    if not isinstance(layers, nn.ModuleList) or len(layers) != int(spec.n_native_layers):
+    layers = _get_zero_copy_esmc_blocks(mod, spec)
+    if layers is None:
         return None
+    is_esmc_stack = spec.kind == "esmc"
     d = int(spec.d_model)
     ff = int(spec.ff_hidden)
-    qkv_slice_bytes = d * d * 2
-    ff_slice_bytes = ff * d * 2
     stage_items: list[tuple[Any, int, tuple[int, ...], Any, Any]] = []
     bind_flat: list[tuple[Any, int, tuple[int, ...], Any]] = []
     bind_per_layer: list[list[tuple[Any, int, tuple[int, ...], Any]]] = []
@@ -2659,45 +3022,26 @@ def _collect_hf_esmc_host_stage_plan(
     cand_ids: set[int] = set()
 
     for i, blk in enumerate(layers):
-        attn = getattr(blk, "self_attn", None)
-        mlp = getattr(blk, "mlp", None)
-        attn_ln = getattr(blk, "input_layernorm", None)
-        ffn_ln = getattr(blk, "post_attention_layernorm", None)
-        q_norm = getattr(attn, "q_norm", None)
-        k_norm = getattr(attn, "k_norm", None)
-        if not all(isinstance(m, nn.Module) for m in (attn, mlp, attn_ln, ffn_ln, q_norm, k_norm)):
+        blk_plans = _extract_zero_copy_block_plans(blk, spec, offs, d, ff)
+        if blk_plans is None:
             return None
+        lin_plan, norm_plan = blk_plans
         base = int(offs["data_offset"]) + i * int(offs["block_stride_bytes"])
         layer_stage: list[tuple[Any, int, tuple[int, ...], Any, Any]] = []
         layer_bind: list[tuple[Any, int, tuple[int, ...], Any]] = []
-        lin_plan: tuple[tuple[Any, int, tuple[int, ...]], ...] = (
-            (getattr(attn, "q_proj", None), int(offs["w_qkv"]), (d, d)),
-            (getattr(attn, "k_proj", None), int(offs["w_qkv"]) + qkv_slice_bytes, (d, d)),
-            (getattr(attn, "v_proj", None), int(offs["w_qkv"]) + 2 * qkv_slice_bytes, (d, d)),
-            (getattr(attn, "o_proj", None), int(offs["w_o"]), (d, d)),
-            (getattr(mlp, "gate_proj", None), int(offs["w_12"]), (ff, d)),
-            (getattr(mlp, "up_proj", None), int(offs["w_12"]) + ff_slice_bytes, (ff, d)),
-            (getattr(mlp, "down_proj", None), int(offs["w_3"]), (d, ff)),
-        )
-        for lin_obj, rel_off, exp_shape in lin_plan:
-            if not isinstance(lin_obj, nn.Linear) or not isinstance(lin_obj.weight, nn.Parameter):
+        for p_lin, rel_off, exp_shape in lin_plan:
+            if not isinstance(p_lin, nn.Parameter):
                 return None
-            if lin_obj.bias is not None:
-                return None
-            layer_stage.append((lin_obj.weight, base + rel_off, exp_shape, torch.bfloat16, torch.bfloat16))
-        norm_plan: tuple[tuple[Any, str], ...] = (
-            (getattr(attn_ln, "weight", None), "attn_ln_w"),
-            (getattr(attn_ln, "bias", None), "attn_ln_b"),
-            (getattr(q_norm, "weight", None), "q_ln_w"),
-            (getattr(k_norm, "weight", None), "k_ln_w"),
-            (getattr(ffn_ln, "weight", None), "ffn_ln_w"),
-            (getattr(ffn_ln, "bias", None), "ffn_ln_b"),
-        )
+            layer_stage.append((p_lin, base + rel_off, exp_shape, torch.bfloat16, torch.bfloat16))
         for p_obj, field_name in norm_plan:
-            if p_obj is None:
-                continue
             off_val = int(offs.get(field_name, -1))
+            if p_obj is None:
+                if is_esmc_stack and off_val >= 0:
+                    return None
+                continue
             if off_val < 0:
+                if is_esmc_stack:
+                    return None
                 continue
             if isinstance(p_obj, nn.Parameter) and p_obj.dtype == torch.float32:
                 layer_stage.append((p_obj, base + off_val, (d,), torch.float32, torch.float32))
@@ -2749,19 +3093,64 @@ def _collect_hf_esmc_host_stage_plan(
     return stage_items, bind_flat, bind_per_layer
 
 
+def _has_native_cuda_ext() -> bool:
+    """Return True iff the currently loaded torch extension provides native CUDA kernels."""
+    from ariax_formers.torch.build import get_loaded_torch_ext
+
+    ext = get_loaded_torch_ext()
+    if ext is None:
+        return False
+    has_cuda_fn = getattr(ext, "afm_torch_has_cuda", None)
+    if not callable(has_cuda_fn):
+        return False
+    try:
+        return int(has_cuda_fn()) == 1
+    except Exception:
+        return False
+
+
+def _is_ref_slab(slab: Any) -> bool:
+    """Return True if *slab* carries the ``pack_ref_slab`` header magic (never native CUDA layout)."""
+    import torch
+
+    if not isinstance(slab, torch.Tensor) or slab.dtype != torch.uint8:
+        return False
+    if slab.device.type == "cuda":
+        try:
+            if (
+                callable(getattr(torch.cuda, "is_current_stream_capturing", None))
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                return False
+        except RuntimeError:
+            pass
+    try:
+        from ariax_formers.torch.ops import _REF_SLAB_MAGIC
+
+        magic = _REF_SLAB_MAGIC
+        if int(slab.numel()) < len(magic):
+            return False
+        head = bytes(slab.narrow(0, 0, len(magic)).detach().to(device="cpu").tolist())
+        return head == magic
+    except Exception:
+        return slab.device.type == "cuda"
+
+
 def _bind_hf_esmc_slab_views(
     mod: Any,
     spec: EsmcStandaloneSpec,
     slab: Any,
 ) -> bool:
-    """Rebind frozen BF16 ``hf_esmc_model`` linear/norm params as zero-copy views into *slab*."""
+    """Rebind frozen BF16 ``hf_esmc_model`` or ``esmc`` linear/norm params as zero-copy views into *slab*."""
     import torch
 
-    if spec.kind != "hf_esmc_model" or spec.has_lora:
+    if not _is_zero_copy_esmc_spec(spec):
         return False
     if not isinstance(slab, torch.Tensor) or slab.dtype != torch.uint8:
         return False
     if slab.is_inference() or int(slab.data_ptr()) % 256 != 0:
+        return False
+    if slab.device.type == "cuda" and (not _has_native_cuda_ext() or _is_ref_slab(slab)):
         return False
     offs = _resolve_esmc_slab_layout_offsets(
         int(spec.d_model),
@@ -3087,8 +3476,10 @@ def _get_or_pack_slab_with_reason(
         with _STATE_LOCK:
             existing_st = _STAGED_RESIDENCY.get(mod)
         reloaded_existing_slab = None
+        just_reloaded = False
         if existing_st is not None and existing_st.parked:
             reloaded_existing_slab = _reload_esmc_staged_slab(mod)
+            just_reloaded = reloaded_existing_slab is not None
         elif existing_st is not None:
             reloaded_existing_slab = existing_st.device_slab
 
@@ -3096,6 +3487,8 @@ def _get_or_pack_slab_with_reason(
         if ext_meta is None:
             return None, "slab_unavailable"
         _meta_layers, ver_tok, has_inf, any_req_grad = ext_meta
+        if just_reloaded and existing_st is not None and not has_inf:
+            existing_st.ver_tok = ver_tok
         eff_arch = 0 if device.type == "cpu" else detect_cuda_arch_id(device)
         if device.type == "cuda" and eff_arch is None:
             return None, "slab_unavailable"
@@ -3124,10 +3517,6 @@ def _get_or_pack_slab_with_reason(
             ):
                 return None, "w8_esmc_stack_unsupported"
 
-        if residency_mode == "staged" and existing_st is not None and reloaded_existing_slab is not None:
-            if existing_st.w8_enabled == want_w8 and (not want_w8 or existing_st.w8_format == w8_fmt):
-                return (reloaded_existing_slab, False), "ok"
-
         cache_key_prefix = (
             str(device),
             spec.kind,
@@ -3140,6 +3529,36 @@ def _get_or_pack_slab_with_reason(
             eff_arch,
         )
         cache_key = (*cache_key_prefix, ver_tok)
+
+        if (
+            existing_st is not None
+            and reloaded_existing_slab is not None
+            and existing_st.device == device
+            and existing_st.w8_enabled == want_w8
+            and (not want_w8 or existing_st.w8_format == w8_fmt)
+        ):
+            if residency_mode == "staged":
+                return (reloaded_existing_slab, False), "ok"
+            if (
+                not any_req_grad
+                and not has_inf
+                and not existing_st.w8_enabled
+                and (
+                    just_reloaded
+                    or (existing_st.ver_tok is not None and existing_st.ver_tok == ver_tok)
+                )
+            ):
+                with _STATE_LOCK:
+                    per_mod = _SLAB_CACHE.get(mod)
+                    if per_mod is None:
+                        per_mod = OrderedDict()
+                        _SLAB_CACHE[mod] = per_mod
+                    per_mod[cache_key] = reloaded_existing_slab
+                    per_mod.move_to_end(cache_key)
+                    while len(per_mod) > _MAX_ADAPTER_SLABS_PER_MODULE:
+                        per_mod.popitem(last=False)
+                return (reloaded_existing_slab, False), "ok"
+
         if not has_inf and residency_mode != "staged":
             with _STATE_LOCK:
                 per_mod = _SLAB_CACHE.get(mod)
@@ -3148,8 +3567,8 @@ def _get_or_pack_slab_with_reason(
                     per_mod.move_to_end(cache_key)
                     return (slab, any_req_grad), "ok"
 
-        # Zero-spike host-staged CUDA pack for frozen BF16 hf_esmc_model (reclaims +11.94 GiB peak!).
-        if device.type == "cuda" and spec.kind == "hf_esmc_model":
+        # Zero-spike host-staged CUDA pack for frozen BF16 hf_esmc_model / esmc (reclaims +11.94 GiB peak!).
+        if device.type == "cuda" and spec.kind in ("hf_esmc_model", "esmc"):
             import torch as _torch_hs
 
             hs_autograd = _autograd_active(_torch_hs)
@@ -3157,6 +3576,8 @@ def _get_or_pack_slab_with_reason(
             hs_skip_reason: str | None = None
             if spec.has_lora:
                 hs_skip_reason = "has_lora"
+            elif not _is_zero_copy_esmc_spec(spec):
+                hs_skip_reason = "zero_copy_ineligible_spec"
             elif any_req_grad and not hs_allow_rg:
                 hs_skip_reason = "requires_grad_with_autograd_active"
             elif has_inf:
@@ -3324,7 +3745,16 @@ def _get_or_pack_slab_with_reason(
                 return None, "native_build_unavailable"
             return None, "slab_unavailable"
         store_key: tuple[Any, ...] | None = cache_key if (not mat_inf and mat_tok == ver_tok) else None
-        if spec.kind == "hf_esmc_model" and not spec.has_lora and not mat_rg and not mat_inf:
+        # Only bind zero-copy views on CUDA native binary-layout slabs; CPU or CPU-only
+        # bridges use pack_ref_slab and must NEVER be rebound onto live parameters.
+        if (
+            device.type == "cuda"
+            and _has_native_cuda_ext()
+            and not _is_ref_slab(slab)
+            and _is_zero_copy_esmc_spec(spec)
+            and not mat_rg
+            and not mat_inf
+        ):
             in_capture = False
             try:
                 from ariax_formers.torch.weight_cache import is_in_graph_capture
@@ -3779,6 +4209,35 @@ def _call_prefix_block(
     return out
 
 
+def _esmc_rope_seqlen_offset_supported(device: Any) -> bool:
+    """Return True iff the active bridge supports ``AFM_ESMC_CAP_ROPE_SEQLEN_OFFSET``."""
+    if getattr(device, "type", None) != "cuda":
+        return True
+    from ariax_formers.torch.build import get_loaded_torch_ext, load_torch_ext
+
+    ext = get_loaded_torch_ext()
+    if ext is None:
+        cache_key = _native_build_cache_key(device)
+        with _STATE_LOCK:
+            unavailable = cache_key in _NATIVE_BUILD_UNAVAILABLE_KEYS
+        if not unavailable:
+            try:
+                ext = load_torch_ext(allow_build=False)
+            except Exception:
+                ext = None
+    if ext is None:
+        return False
+    cap_fn = getattr(ext, "afm_torch_esmc_capabilities_v2", None) or getattr(
+        ext, "afm_torch_esmc_capabilities", None
+    )
+    if not callable(cap_fn):
+        return False
+    try:
+        return bool(int(cap_fn()) & (1 << 1))
+    except Exception:
+        return False
+
+
 def _esmc_key_mask_u8_supported(device: Any) -> bool:
     """Return True iff the active bridge/ops layer supports ``AFM_ESMC_SEQID_KEY_MASK_U8``."""
     from ariax_formers.torch.ops import EsmcSeqIdKind
@@ -3896,6 +4355,13 @@ def _try_run_mps_esmc_stack(
     save_for_bwd: bool,
     combine_weights: Any | None = None,
     combine_apply_softmax: bool = False,
+    combine_ln_weight: Any | None = None,
+    combine_ln_bias: Any | None = None,
+    combine_ln_eps: float = 1e-5,
+    combine_post_final_ln: bool = False,
+    final_ln_g: Any | None = None,
+    final_ln_b: Any | None = None,
+    seqlen_offset: int = 0,
 ) -> tuple[Any, Any | None] | None:
     """Attempt native single-encoder MPS dispatch for ESM-C / ESM2 / ESM3 stacks.
 
@@ -3904,17 +4370,18 @@ def _try_run_mps_esmc_stack(
     passed as distinct arguments so a ``uint8`` ``sequence_id`` is never
     reinterpreted as ``key_mask_u8``.
 
-    Returns ``(x_tail, s_combine_or_none)`` on success, or ``None`` (clean fail-open
-    to upstream PyTorch) whenever routing is disabled, gradients/training are active,
-    intermediate hidden states are requested, or shapes/dtypes fall outside engine limits.
+    Supports frozen-weight input-gradient execution via
+    ``_mps_dispatch.esmc_stack_frozen_bwd_fwd`` when autograd is active,
+    ``not mod.training``, ``not collect_all``, no stream combine, and all
+    extracted layer/norm parameters are frozen. Returns ``(x_tail, s_combine_or_none)``
+    on success, or ``None`` (clean fail-open to upstream PyTorch).
     """
     import torch
 
+    grad_active = bool(_autograd_active(torch) or save_for_bwd)
     if (
         getattr(mod, "training", False)
-        or save_for_bwd
         or collect_all
-        or _autograd_active(torch)
         or x.device.type != "mps"
         or x.ndim != 3
         or x.dtype not in (torch.float32, torch.float16, torch.bfloat16)
@@ -3924,8 +4391,36 @@ def _try_run_mps_esmc_stack(
         return None
     if key_mask is not None and seq_id is not None:
         return None
+    if combine_ln_bias is not None and combine_ln_weight is None:
+        return None
+    if final_ln_b is not None and final_ln_g is None:
+        return None
+    c_dim = int(x.shape[-1])
+    if combine_ln_weight is not None and (
+        not isinstance(combine_ln_weight, torch.Tensor)
+        or combine_ln_weight.ndim != 1
+        or int(combine_ln_weight.shape[0]) != c_dim
+    ):
+        return None
+    if combine_ln_bias is not None and (
+        not isinstance(combine_ln_bias, torch.Tensor)
+        or combine_ln_bias.ndim != 1
+        or int(combine_ln_bias.shape[0]) != c_dim
+    ):
+        return None
+    use_combine_ln_opt = (combine_ln_weight is not None) or bool(combine_post_final_ln)
+    if grad_active:
+        if combine_weights is not None or use_combine_ln_opt:
+            return None
+        if final_ln_g is not None and bool(getattr(final_ln_g, "requires_grad", False)):
+            return None
+        if final_ln_b is not None and bool(getattr(final_ln_b, "requires_grad", False)):
+            return None
     try:
         from ariax_formers.metal import _mps_dispatch
+
+        if use_combine_ln_opt and not _mps_dispatch.esmc_stack_supports_combine_ln():
+            return None
 
         km_u8 = None
         sid_i32 = None
@@ -3953,9 +4448,9 @@ def _try_run_mps_esmc_stack(
                 else:
                     return None
 
-        want_w8_params = _esmc_w8_enabled(
+        want_w8_params = (not grad_active) and (not use_combine_ln_opt) and _esmc_w8_enabled(
             any_req_grad=False,
-            grad_active=(_autograd_active(torch) or save_for_bwd),
+            grad_active=grad_active,
         )
         ext_layers = _extract_native_layers(
             mod, spec, materialize=True, preserve_params=want_w8_params
@@ -3963,7 +4458,7 @@ def _try_run_mps_esmc_stack(
         if ext_layers is None:
             return None
         layers, _tok, _inf, any_req_grad = ext_layers
-        if not layers or (_autograd_active(torch) and any_req_grad):
+        if not layers or (grad_active and any_req_grad):
             return None
         rs = float(spec.residue_scaling_factor)
         inv_rs = (1.0 / rs) if rs > 0.0 else 1.0
@@ -3972,13 +4467,35 @@ def _try_run_mps_esmc_stack(
             ld.setdefault("ffn_res_scale", inv_rs)
         ffn_gelu = spec.kind in ("esm2_hf_model", "esm2_hf", "esm2_fair")
         norm_kind = _mps_dispatch.NORM_NONE if ffn_gelu else _mps_dispatch.NORM_FULL_DIM_LN
+        if grad_active and bool(x.requires_grad):
+            y_bwd = _mps_dispatch.esmc_stack_frozen_bwd_fwd(
+                x,
+                layers,
+                n_heads=int(spec.n_heads),
+                head_dim=int(spec.head_dim),
+                key_mask_u8=km_u8,
+                seq_id_i32=sid_i32,
+                final_ln_g=final_ln_g,
+                final_ln_b=final_ln_b,
+                norm_kind=norm_kind,
+                rope_interleaved=False,
+                causal=False,
+                ffn_gelu=ffn_gelu,
+                rope_base=float(spec.rope_base),
+                eps=float(spec.ln_eps),
+                seqlen_offset=int(seqlen_offset),
+                owner=mod,
+            )
+            if y_bwd is None:
+                return None
+            return y_bwd, None
         cw_eff: Any | None = None
         if combine_weights is not None:
             cw_f = combine_weights.to(device=x.device, dtype=torch.float32)
             cw_eff = torch.softmax(cw_f, dim=0) if combine_apply_softmax else cw_f
-        if _esmc_w8_enabled(
+        if (not grad_active) and (not use_combine_ln_opt) and _esmc_w8_enabled(
             any_req_grad=any_req_grad,
-            grad_active=(_autograd_active(torch) or save_for_bwd),
+            grad_active=grad_active,
         ):
             w8_fmt = _esmc_w8_format_name()
             if _mps_dispatch.w8_bridge_ready(x.device, w8_fmt):
@@ -3995,28 +4512,37 @@ def _try_run_mps_esmc_stack(
                     ffn_gelu=ffn_gelu,
                     rope_base=float(spec.rope_base),
                     eps=float(spec.ln_eps),
+                    seqlen_offset=int(seqlen_offset),
                     s_combine_weights=cw_eff,
                     fmt=w8_fmt,
                     owner=mod,
                 )
                 if w8_res is not None:
                     return w8_res
-        return _mps_dispatch.esmc_stack_fwd(
-            x,
-            layers,
-            n_heads=int(spec.n_heads),
-            head_dim=int(spec.head_dim),
-            key_mask_u8=km_u8,
-            seq_id_i32=sid_i32,
-            norm_kind=norm_kind,
-            rope_interleaved=False,
-            causal=False,
-            ffn_gelu=ffn_gelu,
-            rope_base=float(spec.rope_base),
-            eps=float(spec.ln_eps),
-            s_combine_weights=cw_eff,
-            owner=mod,
-        )
+        call_kw: dict[str, Any] = {
+            "n_heads": int(spec.n_heads),
+            "head_dim": int(spec.head_dim),
+            "key_mask_u8": km_u8,
+            "seq_id_i32": sid_i32,
+            "norm_kind": norm_kind,
+            "rope_interleaved": False,
+            "causal": False,
+            "ffn_gelu": ffn_gelu,
+            "rope_base": float(spec.rope_base),
+            "eps": float(spec.ln_eps),
+            "seqlen_offset": int(seqlen_offset),
+            "s_combine_weights": cw_eff,
+            "owner": mod,
+        }
+        if final_ln_g is not None:
+            call_kw["final_ln_g"] = final_ln_g
+            call_kw["final_ln_b"] = final_ln_b
+        if use_combine_ln_opt:
+            call_kw["combine_ln_g"] = combine_ln_weight
+            call_kw["combine_ln_b"] = combine_ln_bias
+            call_kw["combine_ln_eps"] = float(combine_ln_eps)
+            call_kw["combine_post_final_ln"] = bool(combine_post_final_ln)
+        return _mps_dispatch.esmc_stack_fwd(x, layers, **call_kw)
     except Exception:
         return None
 
@@ -4032,10 +4558,12 @@ def _run_esmc_stack_op(
     x_out_is_fp32: bool,
     combine_weights: Any | None = None,
     combine_out_is_fp32: bool = True,
+    seqlen_offset: int = 0,
 ) -> tuple[Any, Any]:
     import torch
     from ariax_formers.torch.ops import EsmcSeqIdKind
 
+    off = int(seqlen_offset)
     if sequence_id is not None and sequence_id.numel() > 0:
         if sequence_id.dtype == torch.uint8:
             km_kind = getattr(EsmcSeqIdKind, "KEY_MASK_U8", None)
@@ -4063,28 +4591,56 @@ def _run_esmc_stack_op(
         comb_fn = getattr(ext, "afm_torch_esmc_fwd_combine", None) if ext is not None else None
         if callable(comb_fn):
             cw = combine_weights.to(device=x.device, dtype=torch.float32).contiguous()
-            x_out, comb_out = comb_fn(
-                x,
-                sid_arg,
-                slab,
-                ws,
-                cw,
-                int(spec.n_native_layers),
-                int(spec.n_heads),
-                int(spec.ff_hidden),
-                0,
-                sid_kind,
-                float(spec.residue_scaling_factor),
-                float(spec.rope_base),
-                float(spec.ln_eps),
-                bool(spec.attn_ln_has_bias),
-                bool(spec.ffn_ln_has_bias),
-                bool(x_out_is_fp32),
-                bool(combine_out_is_fp32),
-                int(spec.op_flags),
-                0,
-            )
-            return x_out, comb_out
+            if off > 0:
+                try:
+                    x_out, comb_out = comb_fn(
+                        x,
+                        sid_arg,
+                        slab,
+                        ws,
+                        cw,
+                        int(spec.n_native_layers),
+                        int(spec.n_heads),
+                        int(spec.ff_hidden),
+                        0,
+                        sid_kind,
+                        float(spec.residue_scaling_factor),
+                        float(spec.rope_base),
+                        float(spec.ln_eps),
+                        bool(spec.attn_ln_has_bias),
+                        bool(spec.ffn_ln_has_bias),
+                        bool(x_out_is_fp32),
+                        bool(combine_out_is_fp32),
+                        int(spec.op_flags),
+                        0,
+                        seqlen_offset=off,
+                    )
+                    return x_out, comb_out
+                except TypeError:
+                    pass  # Older bridge signature without seqlen_offset: fall through to esmc_fwd.
+            else:
+                x_out, comb_out = comb_fn(
+                    x,
+                    sid_arg,
+                    slab,
+                    ws,
+                    cw,
+                    int(spec.n_native_layers),
+                    int(spec.n_heads),
+                    int(spec.ff_hidden),
+                    0,
+                    sid_kind,
+                    float(spec.residue_scaling_factor),
+                    float(spec.rope_base),
+                    float(spec.ln_eps),
+                    bool(spec.attn_ln_has_bias),
+                    bool(spec.ffn_ln_has_bias),
+                    bool(x_out_is_fp32),
+                    bool(combine_out_is_fp32),
+                    int(spec.op_flags),
+                    0,
+                )
+                return x_out, comb_out
         # Honest fallback when Track W16-I hasn't wired afm_torch_esmc_fwd_combine yet.
         x_out, all_h, _tape = torch.ops.ariax_formers.esmc_fwd(
             x,
@@ -4106,6 +4662,7 @@ def _run_esmc_stack_op(
             bool(x_out_is_fp32),
             int(spec.op_flags),
             0,
+            off,
         )
         cw = combine_weights.to(device=all_h.device, dtype=torch.float32).reshape(-1, 1, 1, 1)
         comb_out = (all_h.float() * cw).sum(dim=0)
@@ -4132,6 +4689,7 @@ def _run_esmc_stack_op(
         bool(x_out_is_fp32),
         int(spec.op_flags),
         0,
+        off,
     )
     return x_out, all_h
 
@@ -4206,6 +4764,223 @@ def _bind_target_for_contract(orig_attr: Any) -> tuple[Any, bool]:
     return orig_attr, True
 
 
+def _resolve_esmc_patch_target(mod: Any) -> Any | None:
+    """Resolve an ESMC stack target from the module itself, ``ESMCModel``, or ``ESMCForMaskedLM``."""
+    import torch.nn as nn
+
+    t1 = getattr(mod, "transformer", None)
+    t2 = getattr(getattr(mod, "esmc", None), "transformer", None)
+    for cand in (mod, t1, t2):
+        if cand is None or not isinstance(cand, nn.Module):
+            continue
+        if cand in _ORIGINAL_INST_FORWARDS or detect_esmc_module(cand) is not None:
+            return cand
+    return None
+
+
+_WRAPPER_ROPE_OFFSET_LOCAL = threading.local()
+_TARGET_SEQ_OFFSET_WRAPPERS: weakref.WeakKeyDictionary[Any, weakref.WeakSet[Any]] = (
+    weakref.WeakKeyDictionary()
+)
+_FALLBACK_ROTARY_LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_fallback_rotary_lock(mod: Any, *, create: bool = True) -> threading.RLock | None:
+    with _STATE_LOCK:
+        lock = _FALLBACK_ROTARY_LOCKS.get(mod)
+        if lock is None and create:
+            lock = threading.RLock()
+            _FALLBACK_ROTARY_LOCKS[mod] = lock
+        return lock
+
+
+def _orig_declares_seqlen_offset(orig_attr: Any) -> bool:
+    try:
+        params = inspect.signature(orig_attr).parameters
+    except (TypeError, ValueError):
+        return False
+    return "seqlen_offset" in params
+
+
+def _orig_accepts_seqlen_offset_kwarg(orig_attr: Any) -> bool:
+    try:
+        params = inspect.signature(orig_attr).parameters
+    except (TypeError, ValueError):
+        return False
+    return "seqlen_offset" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _signature_with_seqlen_offset(orig_attr: Any, *, drop_self: bool) -> inspect.Signature | None:
+    try:
+        sig = inspect.signature(orig_attr)
+    except (TypeError, ValueError):
+        return None
+    params = list(sig.parameters.values())
+    if (
+        drop_self
+        and params
+        and params[0].kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ):
+        params = params[1:]
+    if any(p.name == "seqlen_offset" for p in params):
+        return sig.replace(parameters=params)
+    kw_param = inspect.Parameter("seqlen_offset", inspect.Parameter.KEYWORD_ONLY, default=0)
+    if params and params[-1].kind == inspect.Parameter.VAR_KEYWORD:
+        params.insert(len(params) - 1, kw_param)
+    else:
+        params.append(kw_param)
+    return sig.replace(parameters=params)
+
+
+def _push_wrapper_seqlen_offset(target: Any, offset: int) -> None:
+    stack = getattr(_WRAPPER_ROPE_OFFSET_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _WRAPPER_ROPE_OFFSET_LOCAL.stack = stack
+    stack.append((id(target), offset))
+
+
+def _pop_wrapper_seqlen_offset() -> None:
+    stack = getattr(_WRAPPER_ROPE_OFFSET_LOCAL, "stack", None)
+    if stack:
+        stack.pop()
+
+
+def _active_wrapper_seqlen_offset(target: Any) -> int | None:
+    stack = getattr(_WRAPPER_ROPE_OFFSET_LOCAL, "stack", None)
+    if not stack:
+        return None
+    tid = id(target)
+    for k, off in reversed(stack):
+        if k == tid:
+            return off
+    return None
+
+
+@contextlib.contextmanager
+def _fallback_rotary_seqlen_offset(mod: Any, offset: int) -> Any:
+    if offset == 0:
+        yield
+        return
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        raise TypeError(f"seqlen_offset must be an int, got {offset!r}")
+    if offset < 0:
+        raise ValueError(f"seqlen_offset must be >= 0, got {offset!r}")
+    rotary_mods: list[tuple[Any, Any]] = []
+    if hasattr(mod, "modules"):
+        for sub in mod.modules():
+            if "rotary" in type(sub).__name__.lower():
+                fwd = getattr(sub, "forward", None)
+                if fwd is not None and _orig_accepts_seqlen_offset_kwarg(fwd):
+                    rotary_mods.append((sub, fwd))
+    if not rotary_mods:
+        raise TypeError(
+            f"{type(mod).__name__}.forward fallback does not support non-zero seqlen_offset={offset}"
+        )
+    saved: list[tuple[Any, bool, Any]] = []
+    try:
+        for sub, orig_fwd in rotary_mods:
+            had_dict = "forward" in getattr(sub, "__dict__", {})
+            prev_attr = sub.__dict__.get("forward") if had_dict else None
+
+            def _make_rot(fn: Any, off: int) -> Any:
+                def _rot_fwd(q: Any, k: Any, seqlen_offset: int = 0) -> Any:
+                    return fn(q, k, seqlen_offset=seqlen_offset + off)
+
+                return _rot_fwd
+
+            sub.forward = _make_rot(orig_fwd, offset)
+            saved.append((sub, had_dict, prev_attr))
+        yield
+    finally:
+        for sub, had_dict, prev_attr in reversed(saved):
+            if had_dict:
+                sub.__dict__["forward"] = prev_attr
+            else:
+                sub.__dict__.pop("forward", None)
+
+
+def _install_wrapper_seqlen_offset(wrapper: Any, target: Any) -> None:
+    """Expose keyword-only ``seqlen_offset: int = 0`` on outer ESMC wrappers (e.g. ``ESMCModel``)."""
+    import torch.nn as nn
+
+    if not isinstance(wrapper, nn.Module) or wrapper is target:
+        return
+    if is_instance_method_patched(wrapper, "forward"):
+        return
+    if _orig_declares_seqlen_offset(getattr(wrapper, "forward", None)):
+        return
+
+    try:
+        wrapper_dict = object.__getattribute__(wrapper, "__dict__")
+    except AttributeError:
+        wrapper_dict = None
+    has_inst_fwd = isinstance(wrapper_dict, dict) and "forward" in wrapper_dict
+    raw_inst_fwd = wrapper_dict["forward"] if has_inst_fwd else None
+    is_plain_inst_attr = (
+        has_inst_fwd
+        and not isinstance(raw_inst_fwd, (classmethod, staticmethod))
+        and not (isinstance(raw_inst_fwd, types.MethodType) and raw_inst_fwd.__self__ is wrapper)
+    )
+
+    def _make_wrapper_fwd(orig_attr: Any) -> Any:
+        _bind_fn, wants_self = _bind_target_for_contract(orig_attr)
+
+        def _invoke_orig(self: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+            if is_plain_inst_attr:
+                _ensure_esmc_staged_reloaded(self)
+                return orig_attr(*args, **kwargs)
+            return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+
+        def _wrapped_outer(self: Any, *args: Any, **kwargs: Any) -> Any:
+            raw_off = kwargs.pop("seqlen_offset", 0)
+            if raw_off is None:
+                return _invoke_orig(self, args, kwargs)
+            if isinstance(raw_off, bool) or not isinstance(raw_off, int):
+                raise TypeError(f"seqlen_offset must be an int, got {raw_off!r}")
+            if raw_off < 0:
+                raise ValueError(f"seqlen_offset must be >= 0, got {raw_off!r}")
+            if raw_off == 0:
+                return _invoke_orig(self, args, kwargs)
+            _push_wrapper_seqlen_offset(target, raw_off)
+            try:
+                return _invoke_orig(self, args, kwargs)
+            finally:
+                _pop_wrapper_seqlen_offset()
+
+        sig = _signature_with_seqlen_offset(
+            orig_attr, drop_self=(wants_self and not is_plain_inst_attr)
+        )
+        if sig is not None:
+            _wrapped_outer.__signature__ = sig  # type: ignore[attr-defined]
+        return _wrapped_outer
+
+    if patch_instance_method(wrapper, "forward", _make_wrapper_fwd, owner_plugin="esmc", strict=False):
+        with _STATE_LOCK:
+            wset = _TARGET_SEQ_OFFSET_WRAPPERS.get(target)
+            if wset is None:
+                wset = weakref.WeakSet()
+                _TARGET_SEQ_OFFSET_WRAPPERS[target] = wset
+            wset.add(wrapper)
+
+
+def _install_esmc_outer_wrappers(orig_mod: Any, target: Any) -> None:
+    if orig_mod is target:
+        return
+    if getattr(orig_mod, "transformer", None) is target:
+        _install_wrapper_seqlen_offset(orig_mod, target)
+    else:
+        esmc_inner = getattr(orig_mod, "esmc", None)
+        if esmc_inner is not None and getattr(esmc_inner, "transformer", None) is target:
+            _install_wrapper_seqlen_offset(esmc_inner, target)
+            _install_wrapper_seqlen_offset(orig_mod, target)
+
+
 def patch_module(
     mod: Any,
     *,
@@ -4215,7 +4990,21 @@ def patch_module(
     import torch
     import torch.nn as nn
 
+    orig_mod = mod
+    target = _resolve_esmc_patch_target(mod)
+    if target is None:
+        if strict:
+            raise ValueError(f"Module {type(mod).__name__} does not match ESMC/ESM3/ESM2 structural signature")
+        return PatchResult("esmc", active=False, reason="structural_signature_mismatch")
+    mod = target
     if mod in _ORIGINAL_INST_FORWARDS:
+        spec_existing = _PATCHED_SPECS.get(mod)
+        if spec_existing is None:
+            spec_existing = detect_esmc_module(mod)
+            if spec_existing is not None:
+                _PATCHED_SPECS[mod] = spec_existing
+        if spec_existing is not None and spec_existing.kind == "esmc":
+            _install_esmc_outer_wrappers(orig_mod, mod)
         return PatchResult("esmc", active=True, reason="already_patched", patched_symbols=(f"{type(mod).__name__}.forward",))
     spec = detect_esmc_module(mod)
     if spec is None:
@@ -4224,45 +5013,121 @@ def patch_module(
         return PatchResult("esmc", active=False, reason="structural_signature_mismatch")
 
     _ORIGINAL_INST_FORWARDS[mod] = _capture_orig_forward(mod)
+    _PATCHED_SPECS[mod] = spec
 
     if spec.kind in ("esmc", "esm3_partial"):
         contract = _ESM3_PARTIAL_CONTRACT if spec.kind == "esm3_partial" else _ESMC_CONTRACT
 
         def _make_esmc_wrapper(orig_attr: Any) -> Any:
             bind_fn, wants_self = _bind_target_for_contract(orig_attr)
+            orig_declares_seqlen = _orig_declares_seqlen_offset(bind_fn)
+            orig_accepts_seqlen = _orig_accepts_seqlen_offset_kwarg(bind_fn)
 
             def _wrapped_esmc(self: Any, *args: Any, **kwargs: Any) -> Any:
+                orig_kwargs = kwargs
+                explicit_off: Any = None
+                orig_kw_off: Any = kwargs.get("seqlen_offset") if spec.kind == "esmc" else None
+                if spec.kind == "esmc" and not orig_declares_seqlen and "seqlen_offset" in kwargs:
+                    orig_kwargs = dict(kwargs)
+                    explicit_off = orig_kwargs.pop("seqlen_offset")
+                wrapper_off = _active_wrapper_seqlen_offset(self) if spec.kind == "esmc" else None
+                if explicit_off is not None:
+                    fallback_off = explicit_off
+                elif orig_kw_off is not None and orig_kw_off != 0:
+                    fallback_off = orig_kw_off
+                elif wrapper_off is not None:
+                    fallback_off = wrapper_off
+                else:
+                    fallback_off = 0 if orig_kw_off is None else orig_kw_off
+
+                def _call_orig_esmc() -> Any:
+                    if orig_accepts_seqlen:
+                        if fallback_off != 0 and (
+                            explicit_off is not None
+                            or (
+                                wrapper_off is not None
+                                and (orig_kw_off is None or (orig_kw_off == 0 and not isinstance(orig_kw_off, bool)))
+                            )
+                        ):
+                            if isinstance(fallback_off, bool) or not isinstance(fallback_off, int):
+                                raise TypeError(f"seqlen_offset must be an int, got {fallback_off!r}")
+                            if fallback_off < 0:
+                                raise ValueError(f"seqlen_offset must be >= 0, got {fallback_off!r}")
+                            call_kwargs = dict(orig_kwargs)
+                            call_kwargs["seqlen_offset"] = fallback_off
+                            return _call_orig_unbound_or_attr(orig_attr, self, args, call_kwargs)
+                        return _call_orig_unbound_or_attr(orig_attr, self, args, orig_kwargs)
+                    fb_lock = _get_fallback_rotary_lock(self)
+                    with (fb_lock if fb_lock is not None else contextlib.nullcontext()):
+                        if fallback_off != 0:
+                            with _fallback_rotary_seqlen_offset(self, fallback_off):
+                                return _call_orig_unbound_or_attr(orig_attr, self, args, orig_kwargs)
+                        return _call_orig_unbound_or_attr(orig_attr, self, args, orig_kwargs)
+
                 if not native_trunk_enabled() or self.training:
-                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                    return _call_orig_esmc()
                 bound = bind_strict(
                     bind_fn,
                     self if wants_self else None,
                     args,
-                    kwargs,
+                    orig_kwargs,
                     contract=contract,
                 )
                 if bound is None:
                     record_decline("esmc", spec.kind, "contract_mismatch")
-                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                    return _call_orig_esmc()
                 ohs_val = bound.values.get("output_hidden_states")
                 out_attn_val = bool(bound.noop_values.get("output_attentions", False))
                 allow_tf_hooks = (not out_attn_val) and _tf_collector_hidden_states_only()
                 if _esmc_has_live_descendant_hooks(self, allow_inactive_tf_output_hooks=allow_tf_hooks):
                     record_decline("esmc", spec.kind, "descendant_hook")
-                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                    return _call_orig_esmc()
                 x = bound.values.get("x")
                 sequence_id = bound.values.get("sequence_id")
                 attention_mask = bound.values.get("attention_mask")
                 if not isinstance(x, torch.Tensor) or x.ndim != 3:
-                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                    return _call_orig_esmc()
                 if int(x.shape[-1]) != spec.d_model:
-                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                    return _call_orig_esmc()
                 if x.is_cuda and x.dtype not in (torch.bfloat16, torch.float32):
                     record_decline("esmc", spec.kind, f"unsupported_dtype:{x.dtype}")
-                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                    return _call_orig_esmc()
                 if x.is_cuda and spec.head_dim != 64:
                     record_decline("esmc", spec.kind, f"unsupported_head_dim:{spec.head_dim}")
-                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                    return _call_orig_esmc()
+
+                bound_off = bound.values.get("seqlen_offset")
+                if explicit_off is not None:
+                    seqlen_offset_raw = explicit_off
+                elif bound_off is not None and bound_off != 0:
+                    seqlen_offset_raw = bound_off
+                elif wrapper_off is not None:
+                    seqlen_offset_raw = wrapper_off
+                else:
+                    seqlen_offset_raw = bound_off
+                if (
+                    wrapper_off is not None
+                    and explicit_off is not None
+                    and explicit_off != wrapper_off
+                ):
+                    record_decline("esmc", spec.kind, "invalid_seqlen_offset")
+                    return _call_orig_esmc()
+                if seqlen_offset_raw is None:
+                    seqlen_offset = 0
+                elif (
+                    isinstance(seqlen_offset_raw, bool)
+                    or not isinstance(seqlen_offset_raw, int)
+                    or seqlen_offset_raw < 0
+                    or seqlen_offset_raw > (1 << 23)
+                    or (seqlen_offset_raw + int(x.shape[1])) > (1 << 23)
+                ):
+                    record_decline("esmc", spec.kind, "invalid_seqlen_offset")
+                    return _call_orig_esmc()
+                else:
+                    seqlen_offset = seqlen_offset_raw
+                if x.is_cuda and seqlen_offset > 0 and not _esmc_rope_seqlen_offset_supported(x.device):
+                    record_decline("esmc", spec.kind, "rope_seqlen_offset_unsupported")
+                    return _call_orig_esmc()
 
                 used_key_mask = (
                     spec.is_hf_esmc
@@ -4278,10 +5143,27 @@ def patch_module(
                     ok_mask, merged_sid = _merge_attention_mask_to_seq_id(x, sequence_id, attention_mask)
                 if not ok_mask:
                     record_decline("esmc", spec.kind, "unsupported_attention_mask")
-                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                    return _call_orig_esmc()
 
                 if x.device.type == "mps":
                     grad_active_mps = _autograd_active(torch)
+                    combine_req_m = (
+                        _resolve_esmc_combine_request(self)
+                        if (not grad_active_mps and spec.kind == "esmc")
+                        else None
+                    )
+                    used_stream_combine_m = combine_req_m is not None
+                    if used_stream_combine_m:
+                        if (
+                            spec.return_style == "tensor"
+                            or not isinstance(combine_req_m["weights"], torch.Tensor)
+                            or (
+                                combine_req_m["ln_bias"] is not None
+                                and combine_req_m["ln_weight"] is None
+                            )
+                        ):
+                            record_decline("esmc", spec.kind, "mps_unsupported")
+                            return _call_orig_esmc()
                     layers_to_collect_raw = bound.values.get("layers_to_collect")
                     layers_to_collect_mps: Any = (
                         {int(i) for i in layers_to_collect_raw}
@@ -4290,7 +5172,9 @@ def patch_module(
                     )
                     explicit_ohs_mps = "output_hidden_states" in bound.explicit_names
                     output_hidden_states_mps = bool(ohs_val) if ohs_val is not None else False
-                    if layers_to_collect_mps is not None:
+                    if used_stream_combine_m:
+                        collect_all_mps = False
+                    elif layers_to_collect_mps is not None:
                         collect_all_mps = any(0 <= i < spec.n_total_layers for i in layers_to_collect_mps)
                     elif output_hidden_states_mps:
                         collect_all_mps = True
@@ -4301,8 +5185,19 @@ def patch_module(
                         layers_to_collect_mps = ()
                     else:
                         collect_all_mps = spec.return_style in ("quad", "triple", "pair")
+                    if grad_active_mps and (used_stream_combine_m or collect_all_mps):
+                        return _call_orig_esmc()
+                    verify_op_m = f"{spec.kind}_combine" if used_stream_combine_m else spec.kind
+                    if is_verify_declined("esmc", verify_op_m, self):
+                        record_decline("esmc", spec.kind, "verify_mismatch_cached")
+                        return _call_orig_esmc()
+                    if spec.kind == "esm3_partial" and grad_active_mps and x.requires_grad:
+                        blocks_chk_mps = getattr(self, "blocks", None) or getattr(self, "layers", None)
+                        for pblk in blocks_chk_mps[: spec.prefix_blocks]:
+                            if any(bool(p.requires_grad) for p in pblk.parameters()):
+                                return _call_orig_esmc()
                     x_cur_mps = x
-                    if spec.kind == "esm3_partial" and not grad_active_mps and not collect_all_mps:
+                    if spec.kind == "esm3_partial" and not collect_all_mps:
                         blocks_mps = getattr(self, "blocks", None) or getattr(self, "layers", None)
                         blk_kw_mps = {
                             k: v
@@ -4318,65 +5213,184 @@ def patch_module(
                                 merged_sid=None if used_key_mask else merged_sid,
                             )
                             if not isinstance(x_cur_mps, torch.Tensor):
-                                return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                                return _call_orig_esmc()
+                    norm_mod_m = getattr(self, "norm", None)
+                    if (
+                        grad_active_mps
+                        and spec.has_final_norm
+                        and isinstance(norm_mod_m, nn.Module)
+                        and any(bool(p.requires_grad) for p in norm_mod_m.parameters())
+                    ):
+                        record_decline("esmc", spec.kind, "mps_trainable_final_norm")
+                        return _call_orig_esmc()
+                    has_final_norm_mod_m = (
+                        isinstance(norm_mod_m, nn.Module)
+                        and spec.has_final_norm
+                        and isinstance(getattr(norm_mod_m, "weight", None), torch.Tensor)
+                    )
+                    comb_post_final_ln_m = bool(
+                        used_stream_combine_m and combine_req_m["post_final_ln"]
+                    )
+                    if comb_post_final_ln_m and spec.has_final_norm and not has_final_norm_mod_m:
+                        record_decline("esmc", spec.kind, "mps_unsupported")
+                        return _call_orig_esmc()
+                    needs_unnormed_m = spec.return_style in ("quad", "triple")
+                    fuse_final_ln_m = bool(
+                        comb_post_final_ln_m
+                        and spec.has_final_norm
+                        and not needs_unnormed_m
+                        and _can_fuse_esmc_final_ln(norm_mod_m, spec)
+                    )
+                    defer_final_ln_comb_m = bool(
+                        comb_post_final_ln_m and spec.has_final_norm and not fuse_final_ln_m
+                    )
+                    w_last_m: Any | None = None
+                    mps_kw: dict[str, Any] = {
+                        "key_mask": merged_sid if used_key_mask else None,
+                        "seq_id": None if used_key_mask else merged_sid,
+                        "collect_all": collect_all_mps,
+                        "save_for_bwd": bool(grad_active_mps and x_cur_mps.requires_grad),
+                        "seqlen_offset": seqlen_offset,
+                    }
+                    if used_stream_combine_m:
+                        if defer_final_ln_comb_m:
+                            cw_f_m = _to_fp32_on_ref_device(combine_req_m["weights"], x_cur_mps)
+                            eff_cw_m = (
+                                torch.softmax(cw_f_m, dim=0)
+                                if combine_req_m["apply_softmax"]
+                                else cw_f_m.clone()
+                            )
+                            if eff_cw_m.ndim != 1 or int(eff_cw_m.shape[0]) != spec.n_native_layers + 1:
+                                record_decline("esmc", spec.kind, "mps_unsupported")
+                                return _call_orig_esmc()
+                            w_last_m = eff_cw_m[-1]
+                            eff_cw_metal_m = eff_cw_m.clone()
+                            eff_cw_metal_m[-1] = 0.0
+                            mps_kw["combine_weights"] = eff_cw_metal_m
+                            mps_kw["combine_apply_softmax"] = False
+                            if combine_req_m["ln_weight"] is not None:
+                                mps_kw["combine_ln_weight"] = combine_req_m["ln_weight"]
+                                mps_kw["combine_ln_bias"] = combine_req_m["ln_bias"]
+                                mps_kw["combine_ln_eps"] = combine_req_m["ln_eps"]
+                                mps_kw["combine_post_final_ln"] = False
+                        else:
+                            mps_kw["combine_weights"] = combine_req_m["weights"]
+                            mps_kw["combine_apply_softmax"] = combine_req_m["apply_softmax"]
+                            if combine_req_m["ln_weight"] is not None or fuse_final_ln_m:
+                                mps_kw["combine_ln_weight"] = combine_req_m["ln_weight"]
+                                mps_kw["combine_ln_bias"] = combine_req_m["ln_bias"]
+                                mps_kw["combine_ln_eps"] = combine_req_m["ln_eps"]
+                                mps_kw["combine_post_final_ln"] = fuse_final_ln_m
+                            if fuse_final_ln_m:
+                                mps_kw["final_ln_g"] = norm_mod_m.weight
+                                mps_kw["final_ln_b"] = getattr(norm_mod_m, "bias", None)
                     mps_res = _try_run_mps_esmc_stack(
                         self,
                         x_cur_mps,
                         spec,
-                        key_mask=merged_sid if used_key_mask else None,
-                        seq_id=None if used_key_mask else merged_sid,
-                        collect_all=collect_all_mps,
-                        save_for_bwd=grad_active_mps,
+                        **mps_kw,
                     )
                     if mps_res is None:
                         record_decline("esmc", spec.kind, "mps_unsupported")
-                        return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
-                    x_tail_m, _ = mps_res
-                    norm_mod_m = getattr(self, "norm", None)
+                        return _call_orig_esmc()
+                    x_tail_m, s_comb_m = mps_res
+                    if used_stream_combine_m and s_comb_m is None:
+                        record_decline("esmc", spec.kind, "mps_unsupported")
+                        return _call_orig_esmc()
                     out_dtype_m = x.dtype
-                    if isinstance(norm_mod_m, nn.Module) and spec.has_final_norm:
+                    if fuse_final_ln_m:
+                        x_normed_m = x_tail_m.to(dtype=out_dtype_m)
+                        x_unnormed_m = x_normed_m
+                    elif isinstance(norm_mod_m, nn.Module) and spec.has_final_norm:
                         norm_w_dt = getattr(getattr(norm_mod_m, "weight", None), "dtype", None)
                         x_for_nm = x_tail_m if (norm_w_dt is None or x_tail_m.dtype == norm_w_dt) else x_tail_m.to(dtype=norm_w_dt)
-                        x_normed_m = norm_mod_m(x_for_nm).to(dtype=out_dtype_m)
+                        x_normed_raw_m = norm_mod_m(x_for_nm)
+                        x_normed_m = x_normed_raw_m.to(dtype=out_dtype_m)
+                        x_unnormed_m = x_tail_m.to(dtype=out_dtype_m)
+                        if defer_final_ln_comb_m:
+                            s_comb_m = _apply_deferred_esmc_final_ln_combine(
+                                x_normed_raw_m, s_comb_m, w_last_m, combine_req_m, float(spec.ln_eps)
+                            )
                     else:
                         x_normed_m = x_tail_m.to(dtype=out_dtype_m)
-                    x_unnormed_m = x_tail_m.to(dtype=out_dtype_m)
-                    cand_m = _format_esmc_return(
-                        spec.return_style,
-                        x_normed_m,
-                        x_unnormed_m,
-                        None,
-                        out_dtype_m,
-                        layers_to_collect_mps,
-                        n_layers=spec.n_total_layers,
-                    )
+                        x_unnormed_m = x_tail_m.to(dtype=out_dtype_m)
+                    if used_stream_combine_m:
+                        if spec.return_style == "quad":
+                            cand_m = (x_normed_m, x_unnormed_m, (s_comb_m,), None)
+                        elif spec.return_style == "triple":
+                            cand_m = (x_normed_m, x_unnormed_m, [s_comb_m])
+                        elif spec.return_style == "pair":
+                            cand_m = (x_normed_m, [s_comb_m])
+                        else:
+                            cand_m = x_normed_m
+                    else:
+                        cand_m = _format_esmc_return(
+                            spec.return_style,
+                            x_normed_m,
+                            x_unnormed_m,
+                            None,
+                            out_dtype_m,
+                            layers_to_collect_mps,
+                            n_layers=spec.n_total_layers,
+                        )
+                    if used_stream_combine_m:
+                        def _verify_ref_m() -> Any:
+                            raw_r = _call_orig_esmc()
+                            if not isinstance(raw_r, tuple):
+                                return raw_r
+                            if spec.return_style == "quad" and len(raw_r) == 4:
+                                sc_r = _combine_stock_hidden_states(
+                                    raw_r[2], combine_req_m, default_ln_eps=float(spec.ln_eps)
+                                )
+                                return raw_r if sc_r is None else (raw_r[0], raw_r[1], (sc_r,), raw_r[3])
+                            if spec.return_style == "triple" and len(raw_r) == 3:
+                                sc_r = _combine_stock_hidden_states(
+                                    raw_r[2], combine_req_m, default_ln_eps=float(spec.ln_eps)
+                                )
+                                return raw_r if sc_r is None else (raw_r[0], raw_r[1], [sc_r])
+                            if spec.return_style == "pair" and len(raw_r) == 2:
+                                sc_r = _combine_stock_hidden_states(
+                                    raw_r[1], combine_req_m, default_ln_eps=float(spec.ln_eps)
+                                )
+                                return raw_r if sc_r is None else (raw_r[0], [sc_r])
+                            return raw_r
+                    else:
+                        def _verify_ref_m() -> Any:
+                            if grad_active_mps:
+                                with torch.no_grad():
+                                    return _call_orig_esmc()
+                            return _call_orig_esmc()
                     out_m = maybe_verify_output(
                         "esmc",
-                        spec.kind,
+                        verify_op_m,
                         self,
-                        lambda: _call_orig_unbound_or_attr(orig_attr, self, args, kwargs),
+                        _verify_ref_m,
                         cand_m,
                     )
-                    if not is_verify_declined("esmc", spec.kind, self):
-                        record_dispatch("esmc", spec.kind, "mps")
+                    if is_verify_declined("esmc", verify_op_m, self):
+                        if grad_active_mps:
+                            # Re-run stock forward in caller's original grad mode so autograd stays connected.
+                            return _call_orig_esmc()
+                        return out_m
+                    record_dispatch("esmc", spec.kind, "mps")
                     return out_m
 
                 packed, pack_reason = _get_or_pack_slab_with_reason(self, spec, x.device)
                 if packed is None:
                     record_decline("esmc", spec.kind, pack_reason)
-                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                    return _call_orig_esmc()
                 slab, tail_req_grad = packed
                 grad_active = _autograd_active(torch)
                 save_for_bwd = False
                 try:
                     if grad_active and tail_req_grad:
-                        return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                        return _call_orig_esmc()
                     if spec.kind == "esm3_partial":
                         blocks = getattr(self, "blocks", None) or getattr(self, "layers", None)
                         if grad_active and x.requires_grad:
                             for pblk in blocks[: spec.prefix_blocks]:
                                 if any(p.requires_grad for p in pblk.parameters()):
-                                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                                    return _call_orig_esmc()
 
                     layers_to_collect_raw = bound.values.get("layers_to_collect")
                     layers_to_collect: Any = (
@@ -4402,7 +5416,7 @@ def patch_module(
                         collect_all = spec.return_style in ("quad", "triple", "pair")
                     save_for_bwd = bool(grad_active and x.requires_grad)
                     if save_for_bwd and collect_all:
-                        return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                        return _call_orig_esmc()
 
                     # Run geometric prefix blocks (e.g. ESM3 blocks[0]) in unmodified stock PyTorch.
                     x_cur = x
@@ -4418,7 +5432,7 @@ def patch_module(
                         for pblk in blocks[: spec.prefix_blocks]:
                             x_cur = _call_prefix_block(pblk, x_cur, blk_kwargs, merged_sid=merged_sid)
                             if not isinstance(x_cur, torch.Tensor):
-                                return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                                return _call_orig_esmc()
                             if collect_all:
                                 prefix_hiddens.append(x_cur)
 
@@ -4431,7 +5445,7 @@ def patch_module(
                     x_out_fp32 = bool(x_cur.dtype == torch.float32 or norm_w_dtype == torch.float32)
                     if is_verify_declined("esmc", spec.kind, self):
                         record_decline("esmc", spec.kind, "verify_mismatch_cached")
-                        return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                        return _call_orig_esmc()
                     try:
                         x_tail, ah_tail = _run_esmc_stack_op(
                             x_cur,
@@ -4441,10 +5455,11 @@ def patch_module(
                             collect_all=collect_all,
                             save_for_bwd=save_for_bwd,
                             x_out_is_fp32=x_out_fp32,
+                            seqlen_offset=seqlen_offset,
                         )
                     except (RuntimeError, NotImplementedError, ValueError, TypeError):
                         record_decline("esmc", spec.kind, "native_op_error")
-                        return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                        return _call_orig_esmc()
                     out_dtype = x.dtype
                     if isinstance(norm_mod, nn.Module) and spec.has_final_norm:
                         x_for_norm = (
@@ -4470,7 +5485,7 @@ def patch_module(
                             ]
                             if not _populate_tf_hidden_states_collector(tf_hiddens):
                                 record_decline("esmc", spec.kind, "tf_collector_unsupported")
-                                return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                                return _call_orig_esmc()
                         if (
                             layers_to_collect is None
                             and spec.return_style == "pair"
@@ -4491,7 +5506,7 @@ def patch_module(
                         "esmc",
                         spec.kind,
                         self,
-                        lambda: _call_orig_unbound_or_attr(orig_attr, self, args, kwargs),
+                        _call_orig_esmc,
                         cand_out,
                     )
                     if not is_verify_declined("esmc", spec.kind, self):
@@ -4501,9 +5516,15 @@ def patch_module(
                     if not save_for_bwd and not grad_active and self in _STAGED_RESIDENCY:
                         _park_esmc_staged_slab(self)
 
+            if spec.kind == "esmc":
+                sig = _signature_with_seqlen_offset(orig_attr, drop_self=wants_self)
+                if sig is not None:
+                    _wrapped_esmc.__signature__ = sig  # type: ignore[attr-defined]
             return _wrapped_esmc
 
         patch_instance_method(mod, "forward", _make_esmc_wrapper, owner_plugin="esmc")
+        if spec.kind == "esmc":
+            _install_esmc_outer_wrappers(orig_mod, mod)
         return PatchResult(
             "esmc",
             active=True,
@@ -4514,11 +5535,68 @@ def patch_module(
     if spec.kind == "hf_esmc_model":
         def _make_hf_esmc_model_wrapper(orig_attr: Any) -> Any:
             bind_fn, wants_self = _bind_target_for_contract(orig_attr)
+            orig_declares_seqlen = _orig_declares_seqlen_offset(bind_fn)
+            try:
+                orig_sig: inspect.Signature | None = inspect.signature(bind_fn)
+            except (TypeError, ValueError):
+                orig_sig = None
+            orig_has_position_ids = orig_sig is not None and "position_ids" in orig_sig.parameters
 
             def _wrapped_hf_esmc_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+                orig_kwargs = kwargs
+                explicit_off: Any = None
+                if not orig_declares_seqlen and "seqlen_offset" in kwargs:
+                    orig_kwargs = dict(kwargs)
+                    explicit_off = orig_kwargs.pop("seqlen_offset")
+                fallback_off = 0 if explicit_off is None else explicit_off
+
                 def _fallback_hf_esmc() -> Any:
                     _ensure_esmc_staged_reloaded(self)
-                    return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                    if explicit_off is not None:
+                        if isinstance(explicit_off, bool) or not isinstance(explicit_off, int):
+                            raise TypeError(f"seqlen_offset must be an int, got {explicit_off!r}")
+                        if explicit_off < 0:
+                            raise ValueError(f"seqlen_offset must be >= 0, got {explicit_off!r}")
+                    if orig_declares_seqlen:
+                        return _call_orig_unbound_or_attr(orig_attr, self, args, orig_kwargs)
+                    if fallback_off != 0 and orig_has_position_ids and orig_sig is not None:
+                        try:
+                            ba = (
+                                orig_sig.bind_partial(self, *args, **orig_kwargs)
+                                if wants_self
+                                else orig_sig.bind_partial(*args, **orig_kwargs)
+                            )
+                        except TypeError:
+                            return _call_orig_unbound_or_attr(orig_attr, self, args, orig_kwargs)
+                        cur_pos = ba.arguments.get("position_ids")
+                        if isinstance(cur_pos, torch.Tensor):
+                            ba.arguments["position_ids"] = cur_pos + fallback_off
+                            call_args = ba.args[1:] if wants_self else ba.args
+                            return _call_orig_unbound_or_attr(orig_attr, self, call_args, dict(ba.kwargs))
+                        if cur_pos is None:
+                            seq_t = ba.arguments.get("input_ids")
+                            if not isinstance(seq_t, torch.Tensor):
+                                seq_t = ba.arguments.get("inputs_embeds")
+                            if isinstance(seq_t, torch.Tensor) and seq_t.ndim >= 2:
+                                bsz, seq_len = int(seq_t.shape[0]), int(seq_t.shape[1])
+                                ba.arguments["position_ids"] = (
+                                    torch.arange(
+                                        fallback_off,
+                                        fallback_off + seq_len,
+                                        device=seq_t.device,
+                                        dtype=torch.long,
+                                    )
+                                    .unsqueeze(0)
+                                    .expand(bsz, -1)
+                                )
+                                call_args = ba.args[1:] if wants_self else ba.args
+                                return _call_orig_unbound_or_attr(orig_attr, self, call_args, dict(ba.kwargs))
+                    fb_lock = _get_fallback_rotary_lock(self)
+                    with (fb_lock if fb_lock is not None else contextlib.nullcontext()):
+                        if fallback_off != 0:
+                            with _fallback_rotary_seqlen_offset(self, fallback_off):
+                                return _call_orig_unbound_or_attr(orig_attr, self, args, orig_kwargs)
+                        return _call_orig_unbound_or_attr(orig_attr, self, args, orig_kwargs)
 
                 if not native_trunk_enabled() or self.training:
                     return _fallback_hf_esmc()
@@ -4526,7 +5604,7 @@ def patch_module(
                     bind_fn,
                     self if wants_self else None,
                     args,
-                    kwargs,
+                    orig_kwargs,
                     contract=_HF_ESMC_MODEL_CONTRACT,
                 )
                 if bound is None:
@@ -4570,6 +5648,27 @@ def patch_module(
                 if position_ids is not None:
                     record_decline("esmc", "hf_esmc_model", "custom_position_ids")
                     return _fallback_hf_esmc()
+                seqlen_offset_raw = explicit_off if explicit_off is not None else bound.values.get("seqlen_offset")
+                if seqlen_offset_raw is None:
+                    seqlen_offset = 0
+                elif (
+                    isinstance(seqlen_offset_raw, bool)
+                    or not isinstance(seqlen_offset_raw, int)
+                    or seqlen_offset_raw < 0
+                    or seqlen_offset_raw > (1 << 23)
+                    or (seqlen_offset_raw + int(input_ids.shape[1])) > (1 << 23)
+                ):
+                    record_decline("esmc", "hf_esmc_model", "invalid_seqlen_offset")
+                    return _fallback_hf_esmc()
+                else:
+                    seqlen_offset = seqlen_offset_raw
+                if (
+                    self.embed_tokens.weight.device.type == "cuda"
+                    and seqlen_offset > 0
+                    and not _esmc_rope_seqlen_offset_supported(self.embed_tokens.weight.device)
+                ):
+                    record_decline("esmc", "hf_esmc_model", "rope_seqlen_offset_unsupported")
+                    return _fallback_hf_esmc()
                 grad_active = _autograd_active(torch)
                 if grad_active and any(p.requires_grad for p in self.embed_tokens.parameters()):
                     return _fallback_hf_esmc()
@@ -4591,32 +5690,83 @@ def patch_module(
                     ohs_m = bound.values.get("output_hidden_states")
                     if ohs_m is None and cfg is not None:
                         ohs_m = getattr(cfg, "output_hidden_states", False)
-                    combine_req_m: tuple[Any, bool] | None = None
-                    if not grad_active:
-                        attr_cw_m = getattr(self, "_afm_esm_s_combine", None)
-                        if isinstance(attr_cw_m, torch.Tensor):
-                            combine_req_m = (attr_cw_m, bool(getattr(self, "_afm_esm_s_combine_softmax", False)))
-                        else:
-                            try:
-                                from ariax_formers.plugins import esmfold2 as _ef2_mod
-
-                                combine_req_m = _ef2_mod.current_esmc_combine_request()
-                            except Exception:
-                                combine_req_m = None
+                    combine_req_m = _resolve_esmc_combine_request(self) if not grad_active else None
                     used_stream_combine_m = combine_req_m is not None
-                    if used_stream_combine_m and not isinstance(combine_req_m[0], torch.Tensor):
+                    if used_stream_combine_m and (
+                        not isinstance(combine_req_m["weights"], torch.Tensor)
+                        or (
+                            combine_req_m["ln_bias"] is not None
+                            and combine_req_m["ln_weight"] is None
+                        )
+                    ):
                         record_decline("esmc", "hf_esmc_model", "mps_unsupported")
                         return _fallback_hf_esmc()
+                    norm_mod_m = getattr(self, "norm", None)
+                    has_final_norm_mod_m = (
+                        isinstance(norm_mod_m, nn.Module)
+                        and spec.has_final_norm
+                        and isinstance(getattr(norm_mod_m, "weight", None), torch.Tensor)
+                    )
+                    comb_post_final_ln_m = bool(
+                        used_stream_combine_m and combine_req_m["post_final_ln"]
+                    )
+                    if comb_post_final_ln_m and spec.has_final_norm and not has_final_norm_mod_m:
+                        record_decline("esmc", "hf_esmc_model", "mps_unsupported")
+                        return _fallback_hf_esmc()
+                    fuse_final_ln_m = bool(
+                        comb_post_final_ln_m
+                        and spec.has_final_norm
+                        and _can_fuse_esmc_final_ln(norm_mod_m, spec)
+                    )
+                    defer_final_ln_comb_m = bool(
+                        comb_post_final_ln_m and spec.has_final_norm and not fuse_final_ln_m
+                    )
+                    w_last_m: Any | None = None
+                    mps_kw_m: dict[str, Any] = {
+                        "key_mask": merged_sid_m if used_key_mask_m else None,
+                        "seq_id": None if used_key_mask_m else merged_sid_m,
+                        "collect_all": (bool(ohs_m) and not used_stream_combine_m),
+                        "save_for_bwd": grad_active,
+                        "seqlen_offset": seqlen_offset,
+                    }
+                    if defer_final_ln_comb_m:
+                        cw_f_m = _to_fp32_on_ref_device(combine_req_m["weights"], x_m)
+                        eff_cw_m = (
+                            torch.softmax(cw_f_m, dim=0)
+                            if combine_req_m["apply_softmax"]
+                            else cw_f_m.clone()
+                        )
+                        if eff_cw_m.ndim != 1 or int(eff_cw_m.shape[0]) != spec.n_native_layers + 1:
+                            record_decline("esmc", "hf_esmc_model", "mps_unsupported")
+                            return _fallback_hf_esmc()
+                        w_last_m = eff_cw_m[-1]
+                        eff_cw_metal_m = eff_cw_m.clone()
+                        eff_cw_metal_m[-1] = 0.0
+                        mps_kw_m["combine_weights"] = eff_cw_metal_m
+                        mps_kw_m["combine_apply_softmax"] = False
+                        if combine_req_m["ln_weight"] is not None:
+                            mps_kw_m["combine_ln_weight"] = combine_req_m["ln_weight"]
+                            mps_kw_m["combine_ln_bias"] = combine_req_m["ln_bias"]
+                            mps_kw_m["combine_ln_eps"] = combine_req_m["ln_eps"]
+                            mps_kw_m["combine_post_final_ln"] = False
+                    else:
+                        mps_kw_m["combine_weights"] = combine_req_m["weights"] if combine_req_m is not None else None
+                        mps_kw_m["combine_apply_softmax"] = combine_req_m["apply_softmax"] if combine_req_m is not None else False
+                        if used_stream_combine_m and (
+                            combine_req_m["ln_weight"] is not None or fuse_final_ln_m
+                        ):
+                            mps_kw_m["combine_ln_weight"] = combine_req_m["ln_weight"]
+                            mps_kw_m["combine_ln_bias"] = combine_req_m["ln_bias"]
+                            mps_kw_m["combine_ln_eps"] = combine_req_m["ln_eps"]
+                            mps_kw_m["combine_post_final_ln"] = fuse_final_ln_m
+                        if fuse_final_ln_m:
+                            mps_kw_m["final_ln_g"] = norm_mod_m.weight
+                            mps_kw_m["final_ln_b"] = getattr(norm_mod_m, "bias", None)
                     mps_res = _try_run_mps_esmc_stack(
                         self,
                         x_m,
                         spec,
-                        key_mask=merged_sid_m if used_key_mask_m else None,
-                        seq_id=None if used_key_mask_m else merged_sid_m,
-                        collect_all=(bool(ohs_m) and not used_stream_combine_m),
-                        save_for_bwd=grad_active,
-                        combine_weights=combine_req_m[0] if combine_req_m is not None else None,
-                        combine_apply_softmax=combine_req_m[1] if combine_req_m is not None else False,
+                        **mps_kw_m,
                     )
                     if mps_res is None:
                         record_decline("esmc", "hf_esmc_model", "mps_unsupported")
@@ -4625,12 +5775,18 @@ def patch_module(
                     if used_stream_combine_m and s_comb_m is None:
                         record_decline("esmc", "hf_esmc_model", "mps_unsupported")
                         return _fallback_hf_esmc()
-                    norm_mod_m = getattr(self, "norm", None)
                     out_dtype_m = x_m.dtype
-                    if isinstance(norm_mod_m, nn.Module) and spec.has_final_norm:
+                    if fuse_final_ln_m:
+                        x_normed_m = x_tail_m.to(dtype=out_dtype_m)
+                    elif isinstance(norm_mod_m, nn.Module) and spec.has_final_norm:
                         norm_w_dt = getattr(getattr(norm_mod_m, "weight", None), "dtype", None)
                         x_for_nm = x_tail_m if (norm_w_dt is None or x_tail_m.dtype == norm_w_dt) else x_tail_m.to(dtype=norm_w_dt)
-                        x_normed_m = norm_mod_m(x_for_nm).to(dtype=out_dtype_m)
+                        x_normed_raw_m = norm_mod_m(x_for_nm)
+                        x_normed_m = x_normed_raw_m.to(dtype=out_dtype_m)
+                        if defer_final_ln_comb_m:
+                            s_comb_m = _apply_deferred_esmc_final_ln_combine(
+                                x_normed_raw_m, s_comb_m, w_last_m, combine_req_m, float(spec.ln_eps)
+                            )
                     else:
                         x_normed_m = x_tail_m.to(dtype=out_dtype_m)
                     all_h_tup_m: tuple[Any, ...] | None = (s_comb_m,) if used_stream_combine_m else None
@@ -4651,8 +5807,28 @@ def patch_module(
                             if out_cls_m is not None
                             else _FallbackBaseModelOutput(last_hidden_state=x_normed_m, hidden_states=all_h_tup_m)
                         )
-                    out_m = maybe_verify_output("esmc", "hf_esmc_model", self, _fallback_hf_esmc, cand_m)
-                    if not is_verify_declined("esmc", "hf_esmc_model", self):
+                    verify_op_m = "hf_esmc_model_combine" if used_stream_combine_m else "hf_esmc_model"
+                    if used_stream_combine_m:
+                        def _verify_ref_hf_m() -> Any:
+                            raw_r = _fallback_hf_esmc()
+                            if isinstance(raw_r, tuple) and len(raw_r) == 2:
+                                sc_r = _combine_stock_hidden_states(
+                                    raw_r[1], combine_req_m, default_ln_eps=float(spec.ln_eps)
+                                )
+                                return raw_r if sc_r is None else (raw_r[0], (sc_r,))
+                            lhs_r = getattr(raw_r, "last_hidden_state", None)
+                            hs_r = getattr(raw_r, "hidden_states", None)
+                            if lhs_r is not None and hs_r is not None:
+                                sc_r = _combine_stock_hidden_states(
+                                    hs_r, combine_req_m, default_ln_eps=float(spec.ln_eps)
+                                )
+                                if sc_r is not None:
+                                    return type(raw_r)(last_hidden_state=lhs_r, hidden_states=(sc_r,))
+                            return raw_r
+                    else:
+                        _verify_ref_hf_m = _fallback_hf_esmc
+                    out_m = maybe_verify_output("esmc", verify_op_m, self, _verify_ref_hf_m, cand_m)
+                    if not is_verify_declined("esmc", verify_op_m, self):
                         record_dispatch("esmc", "hf_esmc_model", "mps")
                     return out_m
 
@@ -4664,12 +5840,12 @@ def patch_module(
                 save_for_bwd = False
                 try:
                     if grad_active and tail_req_grad:
-                        return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                        return _fallback_hf_esmc()
 
                     x = self.embed_tokens(input_ids)
                     if x.is_cuda and (spec.head_dim != 64 or x.dtype not in (torch.bfloat16, torch.float32)):
                         record_decline("esmc", "hf_esmc_model", f"unsupported_dtype_or_head_dim:{x.dtype}")
-                        return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                        return _fallback_hf_esmc()
                     sequence_id = bound.values.get("sequence_id")
                     # Match HF EsmcModel: when sequence_id is provided, attention_mask is ignored.
                     attention_mask = None if sequence_id is not None else bound.values.get("attention_mask")
@@ -4681,7 +5857,7 @@ def patch_module(
                         ok_mask, merged_sid = _merge_attention_mask_to_seq_id(x, sequence_id, attention_mask)
                     if not ok_mask:
                         record_decline("esmc", "hf_esmc_model", "unsupported_attention_mask")
-                        return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                        return _fallback_hf_esmc()
 
                     ohs_raw = bound.values.get("output_hidden_states")
                     if ohs_raw is None and cfg is not None:
@@ -4689,7 +5865,7 @@ def patch_module(
                     output_hidden_states = bool(ohs_raw)
                     save_for_bwd = bool(grad_active and x.requires_grad)
                     if save_for_bwd and output_hidden_states:
-                        return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                        return _fallback_hf_esmc()
 
                     norm_mod = getattr(self, "norm", None)
                     norm_w_dtype = (
@@ -4698,9 +5874,6 @@ def patch_module(
                         else None
                     )
                     x_out_fp32 = bool(x.dtype == torch.float32 or norm_w_dtype == torch.float32)
-                    if is_verify_declined("esmc", "hf_esmc_model", self):
-                        record_decline("esmc", "hf_esmc_model", "verify_mismatch_cached")
-                        return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
                     combine_req: tuple[Any, bool] | None = None
                     if not save_for_bwd:
                         attr_cw = getattr(self, "_afm_esm_s_combine", None)
@@ -4713,6 +5886,10 @@ def patch_module(
                                 combine_req = _ef2_mod.current_esmc_combine_request()
                             except Exception:
                                 combine_req = None
+                    verify_op = "hf_esmc_model_combine" if combine_req is not None else "hf_esmc_model"
+                    if is_verify_declined("esmc", verify_op, self):
+                        record_decline("esmc", verify_op, "verify_mismatch_cached")
+                        return _fallback_hf_esmc()
                     used_stream_combine = False
                     try:
                         if combine_req is not None:
@@ -4728,6 +5905,7 @@ def patch_module(
                                 save_for_bwd=False,
                                 x_out_is_fp32=x_out_fp32,
                                 apply_softmax=cw_sm,
+                                seqlen_offset=seqlen_offset,
                             )
                             used_stream_combine = True
                         else:
@@ -4739,10 +5917,11 @@ def patch_module(
                                 collect_all=output_hidden_states,
                                 save_for_bwd=save_for_bwd,
                                 x_out_is_fp32=x_out_fp32,
+                                seqlen_offset=seqlen_offset,
                             )
                     except (RuntimeError, NotImplementedError, ValueError, TypeError):
                         record_decline("esmc", "hf_esmc_model", "native_op_error")
-                        return _call_orig_unbound_or_attr(orig_attr, self, args, kwargs)
+                        return _fallback_hf_esmc()
                     out_dtype = x.dtype
                     if isinstance(norm_mod, nn.Module) and spec.has_final_norm:
                         x_for_norm = (
@@ -4782,20 +5961,52 @@ def patch_module(
                             cand_out = out_cls(last_hidden_state=x_normed, hidden_states=all_h_tup)
                         else:
                             cand_out = _FallbackBaseModelOutput(last_hidden_state=x_normed, hidden_states=all_h_tup)
+                    verify_op = "hf_esmc_model_combine" if used_stream_combine else "hf_esmc_model"
+                    if used_stream_combine and combine_req is not None:
+                        _comb_req_dict = {
+                            "weights": combine_req[0],
+                            "apply_softmax": bool(combine_req[1]),
+                            "ln_weight": None,
+                            "ln_bias": None,
+                            "ln_eps": float(spec.ln_eps),
+                            "post_final_ln": False,
+                        }
+
+                        def _verify_ref_hf() -> Any:
+                            raw_r = _fallback_hf_esmc()
+                            if isinstance(raw_r, tuple) and len(raw_r) == 2:
+                                sc_r = _combine_stock_hidden_states(
+                                    raw_r[1], _comb_req_dict, default_ln_eps=float(spec.ln_eps)
+                                )
+                                return raw_r if sc_r is None else (raw_r[0], (sc_r,))
+                            lhs_r = getattr(raw_r, "last_hidden_state", None)
+                            hs_r = getattr(raw_r, "hidden_states", None)
+                            if lhs_r is not None and hs_r is not None:
+                                sc_r = _combine_stock_hidden_states(
+                                    hs_r, _comb_req_dict, default_ln_eps=float(spec.ln_eps)
+                                )
+                                if sc_r is not None:
+                                    return type(raw_r)(last_hidden_state=lhs_r, hidden_states=(sc_r,))
+                            return raw_r
+                    else:
+                        _verify_ref_hf = _fallback_hf_esmc
                     out = maybe_verify_output(
                         "esmc",
-                        "hf_esmc_model",
+                        verify_op,
                         self,
-                        lambda: _call_orig_unbound_or_attr(orig_attr, self, args, kwargs),
+                        _verify_ref_hf,
                         cand_out,
                     )
-                    if not is_verify_declined("esmc", "hf_esmc_model", self):
+                    if not is_verify_declined("esmc", verify_op, self):
                         record_dispatch("esmc", "hf_esmc_model", x.device.type)
                     return out
                 finally:
                     if not save_for_bwd and not grad_active and self in _STAGED_RESIDENCY:
                         _park_esmc_staged_slab(self)
 
+            sig = _signature_with_seqlen_offset(orig_attr, drop_self=wants_self)
+            if sig is not None:
+                _wrapped_hf_esmc_model.__signature__ = sig  # type: ignore[attr-defined]
             return _wrapped_hf_esmc_model
 
         patch_instance_method(mod, "forward", _make_hf_esmc_model_wrapper, owner_plugin="esmc")
@@ -5495,23 +6706,44 @@ def patch_module(
 
 
 def unpatch_module(mod: Any) -> PatchResult:
-    orig = _ORIGINAL_INST_FORWARDS.pop(mod, None)
-    restored = unpatch_instance_method(mod, "forward", "esmc")
-    if orig is None and not restored:
+    target = _resolve_esmc_patch_target(mod)
+    if target is None:
         return PatchResult("esmc", active=False, reason="not_patched")
-    if not restored and orig is not None:
-        _restore_orig_forward(mod, orig)
-    _restore_esmc_staged_params(mod)
-    _rematerialize_esmfold2_slab_backing(mod)
-    handle = _SLAB_PRE_LOAD_HOOKS.pop(mod, None)
-    if handle is not None and callable(getattr(handle, "remove", None)):
-        try:
-            handle.remove()
-        except Exception:
-            pass
-    with _STATE_LOCK:
-        _SLAB_CACHE.pop(mod, None)
-    return PatchResult("esmc", active=False, reason="unpatched")
+    mod = target
+    fb_lock = _get_fallback_rotary_lock(mod, create=False)
+    with (fb_lock if fb_lock is not None else contextlib.nullcontext()):
+        if mod not in _ORIGINAL_INST_FORWARDS and not is_instance_method_patched(mod, "forward"):
+            return PatchResult("esmc", active=False, reason="not_patched")
+        # Restore staged/slab-backed parameters BEFORE popping patch state, hooks, or cache so
+        # an OOM mid-restore preserves full recovery state for retry.
+        _restore_esmc_staged_params(mod)
+        _rematerialize_esmfold2_slab_backing(mod)
+        with _STATE_LOCK:
+            outer_wrappers = list(_TARGET_SEQ_OFFSET_WRAPPERS.pop(mod, ()))
+        for w_mod in outer_wrappers:
+            unpatch_instance_method(w_mod, "forward", "esmc")
+        orig = _ORIGINAL_INST_FORWARDS.pop(mod, None)
+        _PATCHED_SPECS.pop(mod, None)
+        restored = unpatch_instance_method(mod, "forward", "esmc")
+        if orig is None and not restored:
+            return PatchResult("esmc", active=False, reason="not_patched")
+        if not restored and orig is not None:
+            _restore_orig_forward(mod, orig)
+        for hook_map in (
+            _SLAB_PRE_LOAD_HOOKS,
+            _SLAB_STATE_DICT_HOOKS,
+            _STAGED_PRE_LOAD_HOOKS,
+            _STAGED_STATE_DICT_HOOKS,
+        ):
+            handle = hook_map.pop(mod, None)
+            if handle is not None and callable(getattr(handle, "remove", None)):
+                try:
+                    handle.remove()
+                except Exception:
+                    pass
+        with _STATE_LOCK:
+            _SLAB_CACHE.pop(mod, None)
+        return PatchResult("esmc", active=False, reason="unpatched")
 
 
 class EsmcPlugin(UpstreamPlugin):
@@ -5662,9 +6894,10 @@ class EsmcPlugin(UpstreamPlugin):
     def unpatch(self) -> PatchResult:
         with _STATE_LOCK:
             insts = list(_AUTO_PATCHED_INSTANCES)
-            _AUTO_PATCHED_INSTANCES.clear()
         for inst in insts:
             unpatch_module(inst)
+            with _STATE_LOCK:
+                _AUTO_PATCHED_INSTANCES.discard(inst)
         PATCH_MANAGER.unpatch_plugin(self.name)
         self._patched_symbols.clear()
         with _STATE_LOCK:

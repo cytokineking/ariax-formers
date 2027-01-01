@@ -145,6 +145,7 @@ def test_static_triggers_exact_parity_and_no_tc2_fbc_triggers() -> None:
     assert [h[3] for h in colabdesign.PLUGIN.extra_outer_hooks] == [
         "colabdesign_get_model",
         "colabdesign_get_model",
+        "colabdesign_get_model",
     ]
     assert bindcraft2.PLUGIN.extra_outer_hooks == ()
 

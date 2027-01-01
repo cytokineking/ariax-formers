@@ -94,6 +94,7 @@ def test_lazy_hook_allows_mps_fast_precision_with_exact_only_metal_backend(
         precision="fast",
         mps_experimental=mps_experimental,
     )
+    monkeypatch.setattr(afm_hook, "_has_tpu_runtime_hint", lambda: False)
     calls: list[str] = []
     plugin = _make_recording_plugin(calls, plugin_name)
     finder = afm_hook._AriaxAutoPatchFinder(
@@ -103,7 +104,7 @@ def test_lazy_hook_allows_mps_fast_precision_with_exact_only_metal_backend(
     finder._on_loaded(trigger)
     assert calls == [f"{plugin_name}:strict={strict}"]
     assert plugin_name in finder._applied
-    assert select_calls == [backend]
+    assert select_calls == (["metal"] if backend == "metal" else [])
 
 
 @pytest.mark.parametrize(

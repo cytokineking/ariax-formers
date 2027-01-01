@@ -261,6 +261,8 @@ class ArchitectureDescriptor:
     requires_grad_mode: str = "frozen"
     op_flags: int = 0
     fingerprint: str = ""
+    returns_tuple: bool = False
+    has_pair_norm_bias: bool = False
 
     def with_fingerprint(self) -> "ArchitectureDescriptor":
         payload = {
@@ -389,6 +391,21 @@ class _UnsupportedPairMaskError(RuntimeError):
 
 class _GraphCaptureUncachedSlabError(RuntimeError):
     """Raised internally when CUDA Graph capture encounters an uncached weight slab."""
+
+
+class _PairNormBiasRequiresPrecompError(RuntimeError):
+    """Raised internally when raw-Z diffusion has pair_norm.bias without precomp v2 hoisting."""
+
+
+def _is_empty_list_tensor_tuple(val: Any) -> bool:
+    """Return True iff *val* matches Biohub ``DiffusionTransformer`` ``(Tensor, [])`` output."""
+    return (
+        isinstance(val, tuple)
+        and len(val) == 2
+        and isinstance(val[0], torch.Tensor)
+        and isinstance(val[1], list)
+        and len(val[1]) == 0
+    )
 
 
 def _is_dynamo_compiling() -> bool:
@@ -1294,6 +1311,8 @@ def _build_diffusion_candidate_from_spec(mod: nn.Module, diff_spec: Any) -> _Can
         attn_mask_bias=float(diff_spec.attn_mask_bias),
         requires_grad_mode=_infer_requires_grad_mode(mod, enable_frozen_bwd=False),
         op_flags=int(diff_spec.op_flags),
+        returns_tuple=bool(diff_spec.returns_tuple),
+        has_pair_norm_bias=bool(getattr(diff_spec, "has_pair_norm_bias", False)),
     ).with_fingerprint()
     return _CandidateSpec(
         path="",
@@ -2320,6 +2339,9 @@ def _classify_module(mod: nn.Module) -> _CandidateSpec | None:
                 pre_reject_reason="miniformer_or_mini_trimul_unsupported",
                 is_stack=False,
             )
+        diff_spec = detect_unified_diffusion_transformer(mod)
+        if diff_spec is not None:
+            return _build_diffusion_candidate_from_spec(mod, diff_spec)
         return None
 
     # Exact BoltzGen MiniformerModule / MiniformerNoSeqModule stack acceleration (W5-BOLTZGEN-OPS).
@@ -2823,7 +2845,7 @@ _CALL_CONTRACTS: dict[str, CallContract] = {
     "esmfold2": CallContract(
         name="torch.convert.esmfold2",
         accepted_params={
-            "z": ("z", "z_in", "pair", "pair_feats"),
+            "z": ("z", "z_in", "pair", "pair_feats", "pair_states"),
             "pair_mask": ("pair_mask", "pair_attention_mask", "mask", "pm"),
             "recycles": ("no_recycles", "num_recycles"),
         },
@@ -2869,8 +2891,9 @@ _CALL_CONTRACTS: dict[str, CallContract] = {
             "a": ("a", "x"),
             "s_cond": ("s", "s_cond", "c", "cond"),
             "z_bias": ("z", "bias", "z_bias", "pair_bias", "z_bias_in", "attention_biases"),
-            "seq_mask": ("mask", "seq_mask"),
+            "seq_mask": ("mask", "seq_mask", "attention_mask"),
             "extra_attn_bias": ("extra_attn_bias", "structural_pair_attn_bias"),
+            "beta": ("beta",),
         },
         noop_params={
             **_COMMON_NOOP_PARAMS,
@@ -2878,6 +2901,9 @@ _CALL_CONTRACTS: dict[str, CallContract] = {
             "enable_efficient_fusion": any_value,
             "n_queries": one_of(None),
             "n_keys": one_of(None),
+            "num_diffusion_samples": lambda v: (
+                v is None or (isinstance(v, int) and not isinstance(v, bool) and v >= 1)
+            ),
         },
         default_only_params={
             k: v
@@ -3045,9 +3071,15 @@ def _semantic_call_sig(
 
 
 def _promote_pair_only_mask(pm_raw: torch.Tensor, z: torch.Tensor, *, target_dtype: torch.dtype) -> torch.Tensor:
-    if pm_raw.ndim == z.ndim - 2 and tuple(pm_raw.shape) == tuple(z.shape[:-2]):
+    if (
+        (pm_raw.ndim == z.ndim - 2 and tuple(pm_raw.shape) == tuple(z.shape[:-2]))
+        or (pm_raw.ndim == 1 and z.ndim == 4 and int(pm_raw.shape[0]) == int(z.shape[-2]))
+    ):
         rm_f = pm_raw.to(dtype=target_dtype) if pm_raw.dtype == torch.bool else pm_raw
         pm = rm_f.unsqueeze(-1) * rm_f.unsqueeze(-2)
+        if pm_raw.ndim == 1 and z.ndim == 4:
+            # Keep promoted shared 1D masks as 3D [1, L, L] so repeated promotion is idempotent even when B == L.
+            pm = pm.unsqueeze(0)
         _preserve_mask_tag(pm_raw, pm)
         return pm
     if pm_raw.dtype == torch.bool:
@@ -3257,6 +3289,20 @@ def _parse_call_inputs(
         bsz, seq_len, c_s = int(a.shape[0]), int(a.shape[1]), int(a.shape[2])
         if bsz < 1 or bsz > 64 or seq_len <= 0 or c_s <= 0:
             return None
+        beta_in = vals.get("beta")
+        if beta_in is not None and not _esmfold2_plugin._is_zero_ef2_beta(beta_in):
+            return None
+        nds_in: Any = None
+        if "num_diffusion_samples" in kwargs:
+            nds_in = kwargs["num_diffusion_samples"]
+        elif "num_diffusion_samples" in orig_sig.parameters:
+            try:
+                nds_in = orig_sig.bind(*args, **kwargs).arguments.get("num_diffusion_samples")
+            except TypeError:
+                return None
+        if nds_in is not None:
+            if isinstance(nds_in, bool) or not isinstance(nds_in, int) or nds_in < 1 or (bsz % nds_in) != 0:
+                return None
         if eb is not None:
             if (
                 not isinstance(eb, torch.Tensor)
@@ -3298,6 +3344,8 @@ def _parse_call_inputs(
         }
         if eb is not None:
             out_diff["extra_attn_bias"] = eb
+        if "beta" in vals and beta_in is not None:
+            out_diff["beta"] = beta_in
         if eff_fusion:
             out_diff["_enable_efficient_fusion"] = True
         return "diffusion", out_diff
@@ -3354,10 +3402,10 @@ def _supported_batch_and_masks_for_call(
     msa_mask: torch.Tensor | None = None,
 ) -> bool:
     if (
-        z.device.type == "mps"
+        z.device.type in ("cuda", "mps", "cpu")
         and kind in ("pairformer", "pair_only", "esmfold2")
         and z.ndim == 4
-        and int(z.shape[0]) > 1
+        and 1 < int(z.shape[0]) <= 64
     ):
         bsz = int(z.shape[0])
         seq_len = int(z.shape[-2])
@@ -3808,6 +3856,7 @@ def _check_or_refresh_frozen_plan(
 
 def _estimate_tape_bytes(arch: ArchitectureDescriptor, inputs: Mapping[str, Any]) -> int:
     z: torch.Tensor = inputs["z"]
+    bsz = int(z.shape[0]) if (z.ndim == 4 and int(z.shape[0]) > 1) else 1
     seq_len = int(z.shape[-2])
     n_blk = max(1, int(arch.n_blocks))
     c_z = max(1, int(arch.C_z))
@@ -3819,6 +3868,7 @@ def _estimate_tape_bytes(arch: ArchitectureDescriptor, inputs: Mapping[str, Any]
         and s_in.numel() > 0
     )
     c_s = int(arch.C_s) if has_single else 0
+    n_passes = max(1, int(inputs.get("_n_passes", 1)))
     return int(
         _compute_pf_t0_tape_bytes(
             num_blocks=n_blk,
@@ -3826,8 +3876,9 @@ def _estimate_tape_bytes(arch: ArchitectureDescriptor, inputs: Mapping[str, Any]
             c_z=c_z,
             c_s=c_s,
             has_single=has_single,
+            b_samples=bsz,
         )
-    )
+    ) * n_passes
 
 
 _AFM_PF_CUBLAS_WS_BYTES = 32 << 20
@@ -3876,12 +3927,13 @@ def _estimate_pf_scratch_bytes(
     pt_h = int(arch.pair_trans_hidden) if int(arch.pair_trans_hidden) > 0 else (c_z * tf)
     st_h = int(arch.single_trans_hidden) if int(arch.single_trans_hidden) > 0 else (c_s * tf)
 
+    bsz = max(1, int(z.shape[0])) if z.ndim == 4 else 1
     z_b = align256(l2 * c_z * 2)
     s_b = align256(b_samples * seq_len * c_s * 2) if has_single else 0
     z_out_elem = max(2, int(z.element_size()))
     s_out_elem = max(2, int(s_in.element_size())) if has_single and isinstance(s_in, torch.Tensor) else 2
-    out_bytes = align256(l2 * c_z * z_out_elem) + (
-        align256(b_samples * seq_len * c_s * s_out_elem) if has_single else 0
+    out_bytes = align256(bsz * l2 * c_z * z_out_elem) + (
+        align256(bsz * seq_len * c_s * s_out_elem) if has_single else 0
     )
 
     has_tm = (not is_diff) and c_z > 0 and (not skip_tm)
@@ -4078,6 +4130,7 @@ def _tape_fits_budget(
         and isinstance(s_in, torch.Tensor)
         and s_in.numel() > 0
     )
+    n_passes = max(1, int(inputs.get("_n_passes", 1)))
     eff_arch_id = int(_detect_arch_id_for_device(z.device) or 0)
     native_sizes: dict[str, int] | None = None
     if _torch_ops._maybe_cuda_ext(z) is not None:
@@ -4090,7 +4143,13 @@ def _tape_fits_budget(
                 min_t0_bytes=t0_bytes,
             )
         )
+        pass_budget_b = (
+            (resolved_budget_b // n_passes)
+            if (resolved_budget_b > 0 and n_passes > 1)
+            else resolved_budget_b
+        )
         eff_flags = op_flags if has_single else (op_flags & ~int(OpFlag.SINGLE_APB))
+        bsz = int(z.shape[0]) if (z.ndim == 4 and int(z.shape[0]) > 1) else 1
         try:
             native_sizes = _torch_ops.query_pairformer_sizes(
                 z,
@@ -4109,15 +4168,16 @@ def _tape_fits_budget(
                 attn_mask_bias=float(arch.attn_mask_bias),
                 norm_has_offset=bool(arch.norm_has_offset),
                 save_for_bwd=True,
+                b_samples=bsz,
                 arch_id=eff_arch_id,
                 trans_factor=int(arch.trans_factor),
-                vram_budget_bytes=int(resolved_budget_b),
+                vram_budget_bytes=int(pass_budget_b),
             )
         except (OSError, RuntimeError, TypeError, ValueError):
             native_sizes = None
 
     if native_sizes is not None:
-        tape_bytes = max(t0_bytes, int(native_sizes.get("bwd_tape_bytes", 0)))
+        tape_bytes = max(t0_bytes, int(native_sizes.get("bwd_tape_bytes", 0)) * n_passes)
         fwd_ws_override = int(native_sizes.get("fwd_scratch_bytes", 0)) or None
         cublas_ws_bytes = max(
             _AFM_PF_CUBLAS_WS_BYTES, int(native_sizes.get("cublas_ws_bytes", 0))
@@ -4578,7 +4638,12 @@ def _slice_verify_inputs(
         elif k == "seq_mask":
             out[k] = _preserve_mask_tag(v, v[..., st:en].detach().clone())
         elif k == "pair_mask":
-            out[k] = v[..., st:en, st:en].detach().clone()
+            if v.ndim == 1:
+                out[k] = v[st:en].detach().clone()
+            elif v.ndim == 2 and z.ndim == 4 and tuple(int(d) for d in v.shape) == (int(z.shape[0]), seq_len):
+                out[k] = v[:, st:en].detach().clone()
+            else:
+                out[k] = v[..., st:en, st:en].detach().clone()
         elif k == "m":
             out[k] = v[..., :min(int(v.shape[-3]), 16), st:en, :].detach().clone()
         elif k == "msa_mask":
@@ -5085,7 +5150,10 @@ def _run_native_dispatch(
         kind == "diffusion"
         and not bool(int(state.slab_op_flags) & int(OpFlag.SINGLE_PRECOMPUTED_BIAS))
         and device.type == "cuda"
-        and _boltz2_plugin._has_diff_precompute_op()
+        and (
+            _boltz2_plugin._has_diff_precompute_op()
+            or bool(getattr(arch, "has_pair_norm_bias", False))
+        )
     )
     slab_flags = (
         (int(state.slab_op_flags) | int(OpFlag.SINGLE_PRECOMPUTED_BIAS | OpFlag.SINGLE_PER_BLOCK_BIAS))
@@ -5202,19 +5270,33 @@ def _run_native_dispatch(
                     state.frozen_slab_entry = entry
                     state.frozen_params_head = params_head
     ws = _get_non_inference_workspace(device)
-    budget_b = (
-        resolve_pf_vram_budget_bytes(
-            state.vram_tape_budget_gb,
-            device,
+    if save_for_bwd and kind not in ("diffusion", "atom_transformer", "atom_swa_transformer"):
+        z_in_budget = inputs["z"]
+        b_samples_budget = (
+            int(z_in_budget.shape[0])
+            if (z_in_budget.ndim == 4 and int(z_in_budget.shape[0]) > 1)
+            else 1
+        )
+        n_passes_budget = (
+            max(1, int(inputs.get("_n_passes", 1)))
+            if kind in ("pair_only", "esmfold2")
+            else 1
+        )
+        min_t0_budget = _compute_pf_t0_tape_bytes(
             num_blocks=arch.n_blocks,
-            seq_len=int(inputs["z"].shape[-2]),
+            seq_len=int(z_in_budget.shape[-2]),
             c_z=arch.C_z,
             c_s=arch.C_s if kind == "pairformer" else 0,
             has_single=(kind == "pairformer" and bool(slab_flags & int(OpFlag.SINGLE_APB))),
+            b_samples=b_samples_budget,
+        ) * n_passes_budget
+        budget_b = resolve_pf_vram_budget_bytes(
+            state.vram_tape_budget_gb,
+            device,
+            min_t0_bytes=min_t0_budget,
         )
-        if (save_for_bwd and kind not in ("diffusion", "atom_transformer", "atom_swa_transformer"))
-        else 0
-    )
+    else:
+        budget_b = 0
     hits_before = sum(get_native_pf_hit_counts().values())
 
     if kind == "atom_transformer":
@@ -5405,6 +5487,7 @@ def _run_native_dispatch(
                 )
             return entry
 
+        has_pn_bias = (not precomp_bias) and bool(getattr(arch, "has_pair_norm_bias", False))
         want_hoist = (eb_raw is not None) or raw_diff_hoist
         if want_hoist:
             hoist_cache = _boltz2_plugin._get_pair_bias_hoist_cache()
@@ -5494,6 +5577,8 @@ def _run_native_dispatch(
                             fb["proj_info"] = proj_info
                     proj_slab_v2 = proj_info[0] if proj_info is not None else None
                     proj_flags_v2 = proj_info[1] if proj_info is not None else 5
+                    if has_pn_bias and (proj_slab_v2 is None or not (int(proj_flags_v2) & 2)):
+                        raise _PairNormBiasRequiresPrecompError("pair_norm_bias_requires_precomp")
                     src_layout = 0 if proj_slab_v2 is not None else None
 
                 def _compute_convert_hoist() -> Any:
@@ -5539,6 +5624,8 @@ def _run_native_dispatch(
                     source_layout=src_layout,
                 )
                 if hoisted is None:
+                    if has_pn_bias:
+                        raise _PairNormBiasRequiresPrecompError("pair_norm_bias_requires_precomp")
                     if eb_raw is not None:
                         raise RuntimeError("extra_attn_bias_precompute_failed")
                 elif precomp_bias:
@@ -5595,9 +5682,13 @@ def _run_native_dispatch(
                         z_in = hoisted[0] if isinstance(hoisted, tuple) else hoisted
                         call_flags |= int(OpFlag.SINGLE_PRECOMPUTED_BIAS | OpFlag.SINGLE_PER_BLOCK_BIAS)
                         dispatch_slab = stripped_entry.slab
+                    elif has_pn_bias:
+                        raise _PairNormBiasRequiresPrecompError("pair_norm_bias_requires_precomp")
                     elif eb_raw is not None:
                         raise RuntimeError("extra_attn_bias_precompute_failed")
 
+        if dispatch_slab is None and has_pn_bias:
+            raise _PairNormBiasRequiresPrecompError("pair_norm_bias_requires_precomp")
         if dispatch_slab is None:
             dispatch_slab = _ensure_raw_diff_entry().slab
         if z_in is None:
@@ -5642,8 +5733,9 @@ def _run_native_dispatch(
             a_out = a_out.to(dtype=exp_dts[0])
         elif isinstance(a_out, torch.Tensor) and a_out.dtype != a_t.dtype:
             a_out = a_out.to(dtype=a_t.dtype)
+        out_diff_val: Any = (a_out, []) if bool(getattr(arch, "returns_tuple", False)) else a_out
         hits_after = sum(get_native_pf_hit_counts().values())
-        return a_out, hits_after - hits_before
+        return out_diff_val, hits_after - hits_before
 
     z: torch.Tensor = inputs["z"]
     dt_key = _input_dtype_key(kind, inputs)
@@ -5729,6 +5821,7 @@ def _run_native_dispatch(
             empty_s = torch.empty((0,), dtype=empty_s_dtype, device=device)
             empty_sm = torch.empty((0,), dtype=z_in.dtype, device=device)
             pf_flags = call_flags & ~int(OpFlag.SINGLE_APB)
+            pass_budget_b = (budget_b // n_passes) if (budget_b > 0 and n_passes > 1) else budget_b
             for _ in range(n_passes):
                 _, z_out, _ = torch.ops.ariax_formers.pairformer_fwd(
                     empty_s, z_out, empty_sm, pm, entry.slab, ws,
@@ -5736,7 +5829,7 @@ def _run_native_dispatch(
                     arch.n_blocks, arch.C_mid,
                     arch.H_tri, arch.D_tri, 0, 0,
                     arch.pair_trans_hidden, 0,
-                    arch.eps, arch.attn_mask_bias, arch.norm_has_offset, True, budget_b,
+                    arch.eps, arch.attn_mask_bias, arch.norm_has_offset, True, pass_budget_b,
                 )
         else:
             for _ in range(n_passes):
@@ -5937,9 +6030,14 @@ def _verify_first_use(
                 ("z", r_out[1], n_out[1], pm_cmp),
             ]
         elif kind in ("diffusion", "atom_transformer", "atom_swa_transformer"):
-            if not (isinstance(r_out, torch.Tensor) and isinstance(n_out, torch.Tensor)):
+            if kind == "diffusion" and bool(getattr(state.desc.arch, "returns_tuple", False)):
+                if not (_is_empty_list_tensor_tuple(r_out) and _is_empty_list_tensor_tuple(n_out)):
+                    return False, {"reason": "output_structure_mismatch:unexpected_diffusion_return_type"}
+                pairs = [("a", r_out[0], n_out[0], sm_cmp)]
+            elif not (isinstance(r_out, torch.Tensor) and isinstance(n_out, torch.Tensor)):
                 return False, {"reason": "output_structure_mismatch:unexpected_diffusion_return_type"}
-            pairs = [("a", r_out, n_out, sm_cmp)]
+            else:
+                pairs = [("a", r_out, n_out, sm_cmp)]
         elif kind in ("pair_only", "esmfold2"):
             if (
                 isinstance(r_out, tuple)
@@ -5999,6 +6097,8 @@ def _verify_first_use(
                 ("z", f_out[1], s_out[1], n_out[1], pm_cmp),
             ]
         if kind in ("diffusion", "atom_transformer", "atom_swa_transformer"):
+            if kind == "diffusion" and bool(getattr(state.desc.arch, "returns_tuple", False)):
+                return [("a", f_out[0], s_out[0], n_out[0], sm_cmp)]
             return [("a", f_out, s_out, n_out, sm_cmp)]
         if kind in ("pair_only", "esmfold2"):
             rf = f_out[1] if (isinstance(f_out, tuple) and len(f_out) == 2 and f_out[0] is None) else f_out
@@ -6045,6 +6145,13 @@ def _verify_first_use(
                         rec_dts = (ref_out.dtype,)
                 elif kind in ("diffusion", "pair_only", "esmfold2"):
                     if (
+                        kind == "diffusion"
+                        and bool(getattr(state.desc.arch, "returns_tuple", False))
+                        and _is_empty_list_tensor_tuple(ref_out)
+                        and ref_out[0].is_floating_point()
+                    ):
+                        rec_dts = (ref_out[0].dtype,)
+                    elif (
                         isinstance(ref_out, tuple)
                         and len(ref_out) == 2
                         and ref_out[0] is None
@@ -6059,6 +6166,8 @@ def _verify_first_use(
                         state.expected_out_dtypes_by_key[dt_key] = rec_dts
                         state.expected_out_dtypes = rec_dts
                 nat_out, hit_delta = _run_native_dispatch(state, kind, v_in, save_for_bwd=False)
+        except _PairNormBiasRequiresPrecompError:
+            raise
         except Exception as exc:
             metrics["verify_status"] = "failed"
             return False, {"reason": f"verify_exception:{type(exc).__name__}:{exc}", **metrics}, 0
@@ -6177,7 +6286,14 @@ def _verify_first_use(
                                     and isinstance(ref_s, tuple) and len(ref_s) == 2 and ref_s[0] is None and isinstance(ref_s[1], torch.Tensor)
                                     and isinstance(nat_s, tuple) and len(nat_s) == 2 and nat_s[0] is None and isinstance(nat_s[1], torch.Tensor)
                                 )
-                                if not (ok_t_po or ok_none_tup_po):
+                                ok_empty_list_tup_diff = (
+                                    kind == "diffusion"
+                                    and bool(getattr(state.desc.arch, "returns_tuple", False))
+                                    and _is_empty_list_tensor_tuple(fp32_s)
+                                    and _is_empty_list_tensor_tuple(ref_s)
+                                    and _is_empty_list_tensor_tuple(nat_s)
+                                )
+                                if not (ok_t_po or ok_none_tup_po or ok_empty_list_tup_diff):
                                     hard_fail_reason = "output_structure_mismatch:unexpected_tensor_return_type"
                                     break
                             st_ok, st_reason = verify_output_structure(ref_s, nat_s)
@@ -7254,8 +7370,20 @@ def _try_non_cuda_device_dispatch(
             return False, None, f"xla_dispatch_error:{type(exc).__name__}"
 
     if dev_type == "mps":
-        if cur_mod.training or grad_on:
+        if cur_mod.training:
             return False, None, "mps_training_or_grad_disabled"
+        mps_frozen_bwd = False
+        if grad_on:
+            if (
+                kind not in ("esmfold2", "pair_only")
+                or not bool(getattr(state, "enable_frozen_bwd", False))
+                or not (isinstance(primary_t, torch.Tensor) and primary_t.requires_grad)
+            ):
+                return False, None, "mps_training_or_grad_disabled"
+            params_fn = getattr(cur_mod, "parameters", None)
+            if callable(params_fn) and any(p.requires_grad for p in params_fn()):
+                return False, None, "mps_training_or_grad_disabled"
+            mps_frozen_bwd = True
         if inputs.get("extra_attn_bias") is not None or inputs.get("extra_single_attn_bias") is not None:
             return False, None, "mps_extra_attn_bias_unsupported"
         try:
@@ -7277,13 +7405,103 @@ def _try_non_cuda_device_dispatch(
             require_experimental_flag=require_exp,
         ):
             return False, None, "mps_native_unavailable"
-        est_bytes = int(primary_t.numel()) * max(int(primary_t.element_size()), 2) * 8
+        elem_b = max(int(primary_t.element_size()), 2)
+        if mps_frozen_bwd:
+            n_blk = max(1, int(state.desc.arch.n_blocks))
+            n_passes_est = max(1, int(inputs.get("_n_passes", 1))) if kind == "esmfold2" else 1
+            est_bytes = max(
+                int(primary_t.numel()) * elem_b * 8,
+                int(primary_t.numel()) * elem_b * (n_blk * n_passes_est + 6),
+            )
+        else:
+            est_bytes = int(primary_t.numel()) * elem_b * 8
         try:
             mem = _mps_dispatch.check_memory_fit(est_bytes)
             if isinstance(mem, Mapping) and not bool(mem.get("fits", True)):
                 return False, None, "mps_memory_limit_exceeded"
         except Exception:
             return False, None, "mps_memory_check_failed"
+        if kind == "diffusion":
+            diff_runner = getattr(_mps_dispatch, "dispatch_plugin_diff_transformer", None)
+            if not callable(diff_runner) or not callable(state.extractor):
+                return False, None, "mps_op_unsupported"
+            arch_d = state.desc.arch
+            a_m = inputs["a"]
+            s_cond_m = inputs["s_cond"]
+            z_bias_m = inputs["z_bias"]
+            sm_raw_m = inputs.get("seq_mask")
+            if a_m.dtype not in (torch.float32, torch.float16, torch.bfloat16) or s_cond_m.dtype != a_m.dtype or z_bias_m.dtype != a_m.dtype:
+                return False, None, "mps_mixed_or_unsupported_dtype"
+            eff_c_s_cond_m = int(arch_d.C_s_cond) or int(arch_d.C_s)
+            if int(s_cond_m.shape[-1]) != eff_c_s_cond_m:
+                return False, None, "unsupported_diffusion_s_cond_width"
+            bsz_m = int(a_m.shape[0])
+            seq_len_m = int(a_m.shape[1])
+            n_blk_m = int(arch_d.n_blocks)
+            h_s_m = int(arch_d.H_s)
+            d_s_m = int(arch_d.D_s)
+            c_z_m = int(arch_d.C_z)
+            precomp_m = bool(int(state.slab_op_flags) & int(OpFlag.SINGLE_PRECOMPUTED_BIAS))
+            z_raw_m: Any = None
+            hbias_m: Any = None
+            if not precomp_m:
+                ok_z3_m = z_bias_m.ndim == 3 and tuple(int(d) for d in z_bias_m.shape) == (seq_len_m, seq_len_m, c_z_m)
+                ok_z4_m = z_bias_m.ndim == 4 and tuple(int(d) for d in z_bias_m.shape) == (1, seq_len_m, seq_len_m, c_z_m)
+                if not (ok_z3_m or ok_z4_m):
+                    return False, None, "unsupported_diffusion_z_shape"
+                z_raw_m = z_bias_m
+            elif z_bias_m.ndim == 3 and tuple(int(d) for d in z_bias_m.shape) == (h_s_m, seq_len_m, seq_len_m):
+                hbias_m = z_bias_m.unsqueeze(0).expand(n_blk_m, -1, -1, -1).contiguous()
+            elif z_bias_m.ndim == 3 and tuple(int(d) for d in z_bias_m.shape) == (seq_len_m, seq_len_m, n_blk_m * h_s_m):
+                hbias_m = repack_boltz2_packed_bias(z_bias_m, n_blk_m, h_s_m)
+            elif z_bias_m.ndim == 4 and tuple(int(d) for d in z_bias_m.shape) == (1, seq_len_m, seq_len_m, n_blk_m * h_s_m):
+                hbias_m = repack_boltz2_packed_bias(z_bias_m, n_blk_m, h_s_m)
+            elif z_bias_m.ndim == 4 and tuple(int(d) for d in z_bias_m.shape) == (n_blk_m, h_s_m, seq_len_m, seq_len_m):
+                hbias_m = z_bias_m.contiguous()
+            elif z_bias_m.ndim == 4 and tuple(int(d) for d in z_bias_m.shape) == (1, h_s_m, seq_len_m, seq_len_m):
+                hbias_m = z_bias_m.expand(n_blk_m, -1, -1, -1).contiguous()
+            elif (
+                z_bias_m.ndim == 5
+                and int(z_bias_m.shape[0]) in (1, bsz_m)
+                and int(z_bias_m.shape[1]) == n_blk_m
+                and (
+                    tuple(int(d) for d in z_bias_m.shape[2:]) == (h_s_m, seq_len_m, seq_len_m)
+                    or tuple(int(d) for d in z_bias_m.shape[2:]) == (seq_len_m, seq_len_m, h_s_m)
+                )
+            ):
+                hbias_m = z_bias_m.contiguous()
+            else:
+                return False, None, "unsupported_diffusion_bias_shape"
+            s_m = s_cond_m.unsqueeze(0) if s_cond_m.ndim == 2 else s_cond_m
+            sm_m = (
+                sm_raw_m.to(dtype=torch.float32)
+                if (isinstance(sm_raw_m, torch.Tensor) and sm_raw_m.dtype != torch.float32)
+                else sm_raw_m
+            )
+            try:
+                weights_m = state.extractor(cur_mod)
+                mps_out = diff_runner(
+                    cur_mod,
+                    a_m,
+                    s_m,
+                    weights=weights_m,
+                    n_blocks=n_blk_m,
+                    n_heads=h_s_m,
+                    head_dim=d_s_m,
+                    z=z_raw_m,
+                    hoisted_bias=hbias_m,
+                    seq_mask=sm_m,
+                    is_double_gated=(arch_d.trans_kind == "double_gated"),
+                    has_qk_norm=bool(int(state.slab_op_flags) & int(OpFlag.DIFF_QK_NORM)),
+                    has_post_lnorm=bool(int(state.slab_op_flags) & int(OpFlag.DIFF_POST_LNORM)),
+                    eps=float(arch_d.eps),
+                )
+            except Exception as exc:
+                return False, None, f"mps_dispatch_error:{type(exc).__name__}"
+            if mps_out is None:
+                return False, None, "mps_op_unsupported"
+            out_m = (mps_out, []) if bool(getattr(arch_d, "returns_tuple", False)) else mps_out
+            return True, out_m, "ok"
         runner = getattr(_mps_dispatch, "dispatch_converted_module", None)
         if callable(runner):
             try:
@@ -7296,12 +7514,7 @@ def _try_non_cuda_device_dispatch(
                 if kind in ("pair_only", "esmfold2"):
                     pm_in = mps_inputs.get("pair_mask")
                     z_in = mps_inputs.get("z")
-                    if (
-                        isinstance(pm_in, torch.Tensor)
-                        and isinstance(z_in, torch.Tensor)
-                        and pm_in.ndim == z_in.ndim - 2
-                        and tuple(pm_in.shape) == tuple(z_in.shape[:-2])
-                    ):
+                    if isinstance(pm_in, torch.Tensor) and isinstance(z_in, torch.Tensor):
                         mps_inputs["pair_mask"] = _promote_pair_only_mask(
                             pm_in, z_in, target_dtype=z_in.dtype
                         )
@@ -7314,7 +7527,14 @@ def _try_non_cuda_device_dispatch(
                     pass_inputs["return_none_s_tuple"] = False
                     for _ in range(n_passes):
                         pass_inputs["z"] = z_cur
-                        step_res = runner(state.desc, kind, cur_mod, pass_inputs)
+                        step_res = (
+                            runner(
+                                state.desc, kind, cur_mod, pass_inputs,
+                                state=state, allow_frozen_input_grad=True,
+                            )
+                            if mps_frozen_bwd
+                            else runner(state.desc, kind, cur_mod, pass_inputs)
+                        )
                         if step_res is None:
                             return False, None, "mps_op_unsupported"
                         z_cur = (
@@ -7327,7 +7547,14 @@ def _try_non_cuda_device_dispatch(
                             else step_res
                         )
                     return True, ((None, z_cur) if ret_none_s else z_cur), "ok"
-                res = runner(state.desc, kind, cur_mod, mps_inputs)
+                res = (
+                    runner(
+                        state.desc, kind, cur_mod, mps_inputs,
+                        state=state, allow_frozen_input_grad=True,
+                    )
+                    if mps_frozen_bwd
+                    else runner(state.desc, kind, cur_mod, mps_inputs)
+                )
                 if res is not None:
                     return True, res, "ok"
             except Exception as exc:
@@ -7383,12 +7610,20 @@ def _verify_non_cuda_output(
     ver_tuple: Any,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
+    ver_mode: str = "non_cuda_fwd",
 ) -> tuple[bool, Any, str, dict[str, Any]]:
     struct_ok, struct_reason = verify_output_structure(ref_out, nat_out)
     if not struct_ok:
         return False, ref_out, f"output_structure_mismatch:{struct_reason}", {}
     if isinstance(ref_out, torch.Tensor):
         pairs = [("out", ref_out, nat_out)]
+    elif (
+        kind == "diffusion"
+        and bool(getattr(state.desc.arch, "returns_tuple", False))
+        and _is_empty_list_tensor_tuple(ref_out)
+        and _is_empty_list_tensor_tuple(nat_out)
+    ):
+        pairs = [("a", ref_out[0], nat_out[0])]
     elif isinstance(ref_out, tuple) and isinstance(nat_out, tuple) and len(ref_out) == len(nat_out):
         pairs = [
             (f"out{i}", rt, nt)
@@ -7414,7 +7649,7 @@ def _verify_non_cuda_output(
         str(primary_t.device),
         kind,
         _semantic_call_sig(kind, inputs, args, kwargs),
-        "non_cuda_fwd",
+        ver_mode,
     )
     with state.lock:
         state.verified_keys.add(ver_key)
@@ -7680,6 +7915,12 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                     if not eb_ok:
                         return _fallback("extra_attn_bias_shape_mismatch")
                 mask_flags, mask_class = _resolve_call_mask_flags_and_class(kind, inputs)
+                if (
+                    not precomp_bias
+                    and bool(getattr(state.desc.arch, "has_pair_norm_bias", False))
+                    and not (a_t.device.type == "cuda" and _boltz2_plugin._has_diff_precompute_op())
+                ):
+                    return _fallback("pair_norm_bias_requires_precomp")
                 primary_t = a_t
                 save_for_bwd = False
             else:
@@ -7732,13 +7973,6 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                         if t.dtype not in (torch.float32, torch.bfloat16, torch.float16):
                             return _fallback(f"unsupported_dtype:{t.dtype}")
 
-                is_mps_pair_prom = (
-                    z.device.type == "mps"
-                    and kind in ("pair_only", "esmfold2")
-                    and isinstance(pm_opt, torch.Tensor)
-                    and pm_opt.ndim == z.ndim - 2
-                    and tuple(pm_opt.shape) == tuple(z.shape[:-2])
-                )
                 pm_chk = (
                     _promote_pair_only_mask(pm_opt, z, target_dtype=z.dtype)
                     if (kind in ("pair_only", "esmfold2") and isinstance(pm_opt, torch.Tensor))
@@ -7754,8 +7988,12 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                     or (mm_opt is not None and mm_opt.requires_grad)
                 ):
                     return _fallback("mask_requires_grad")
-                nc_inputs = {**inputs, "pair_mask": pm_chk} if is_mps_pair_prom else inputs
-                mask_flags, mask_class = _resolve_call_mask_flags_and_class(kind, nc_inputs)
+                mask_inputs = (
+                    {**inputs, "pair_mask": pm_chk}
+                    if (kind in ("pair_only", "esmfold2") and pm_chk is not pm_opt)
+                    else inputs
+                )
+                mask_flags, mask_class = _resolve_call_mask_flags_and_class(kind, mask_inputs)
                 if not _boltz2_plugin._is_pair_mask_supported_for_native(mask_class):
                     return _fallback("non_separable_2d_mask" if mask_class == "non_separable" else "unclassifiable_pair_mask")
                 eb_opt = inputs.get("extra_attn_bias")
@@ -7764,30 +8002,38 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                 if z.is_cuda:
                     if eb_opt is not None and _pairformer_extra_attn_bias_kwarg() is None:
                         return _fallback("extra_single_attn_bias_unsupported")
+                    if eb_opt is not None and z.ndim == 4 and int(z.shape[0]) > 1:
+                        return _fallback("extra_single_attn_bias_batched_unsupported")
                     if kind == "msa_module" and state.desc.arch.C_opm != 32:
                         return _fallback("msa_unsupported_c_opm")
                     if kind == "msa_module" and state.desc.arch.C_z > 512:
                         return _fallback("msa_unsupported_c_z")
                 elif z.device.type in ("xla", "mps"):
-                    dispatch_inputs = nc_inputs if z.device.type == "mps" else inputs
+                    dispatch_inputs = mask_inputs if z.device.type == "mps" else inputs
                     handled_nc, out_nc, reason_nc = _try_non_cuda_device_dispatch(
                         state, kind, cur_mod, dispatch_inputs, primary_t=z, grad_on=grad_on
                     )
                     if handled_nc:
                         if state.verify:
+                            nc_bwd = bool(grad_on and z.requires_grad)
+                            nc_mode = "non_cuda_bwd" if nc_bwd else "non_cuda_fwd"
                             ver_key_nc = (
                                 state.desc.arch.fingerprint,
                                 ver_tuple,
                                 str(z.device),
                                 kind,
                                 _semantic_call_sig(kind, dispatch_inputs, args, kwargs),
-                                "non_cuda_fwd",
+                                nc_mode,
                             )
                             with state.lock:
                                 already_ver_nc = ver_key_nc in state.verified_keys
                             if not already_ver_nc:
                                 try:
-                                    ref_nc = orig_caller(cur_mod, *args, **_sanitize_optional_kernel_kwargs(kwargs))
+                                    if nc_bwd:
+                                        with torch.no_grad():
+                                            ref_nc = orig_caller(cur_mod, *args, **_sanitize_optional_kernel_kwargs(kwargs))
+                                    else:
+                                        ref_nc = orig_caller(cur_mod, *args, **_sanitize_optional_kernel_kwargs(kwargs))
                                 except (ModuleNotFoundError, ImportError) as imp_exc:
                                     with state.lock:
                                         state.verify_status = "skipped_missing_orig_dep"
@@ -7801,10 +8047,13 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                                     ok_nc, out_nc, fail_nc, metrics_nc = _verify_non_cuda_output(
                                         state, kind, dispatch_inputs, ref_nc, out_nc,
                                         primary_t=z, ver_tuple=ver_tuple, args=args, kwargs=kwargs,
+                                        ver_mode=nc_mode,
                                     )
                                     if not ok_nc:
                                         _revert_state(state, fail_nc, metrics_nc)
                                         _record_fallback(state, fail_nc)
+                                        if nc_bwd:
+                                            return orig_caller(cur_mod, *args, **_sanitize_optional_kernel_kwargs(kwargs))
                                         return out_nc
                         _record_native_hit(state, z, 1)
                         return out_nc
@@ -7869,9 +8118,12 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                 if not already_verified:
                     if _is_capturing_on_tensor(primary_t):
                         return _fallback("cuda_graph_capture_unverified")
-                    ok, metrics, hit_delta = _verify_first_use(
-                        state, kind, inputs, verify_bwd=save_for_bwd
-                    )
+                    try:
+                        ok, metrics, hit_delta = _verify_first_use(
+                            state, kind, inputs, verify_bwd=save_for_bwd
+                        )
+                    except _PairNormBiasRequiresPrecompError:
+                        return _fallback("pair_norm_bias_requires_precomp")
                     report = state.report_ref() if state.report_ref is not None else None
                     if hit_delta > 0:
                         with state.lock:
@@ -7900,6 +8152,8 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
             _MASK_FLAG_HINT.value = (id(state), id(inputs), int(mask_flags))
             try:
                 out, hit_delta = _run_native_dispatch(state, kind, inputs, save_for_bwd=save_for_bwd)
+            except _PairNormBiasRequiresPrecompError:
+                return _fallback("pair_norm_bias_requires_precomp")
             except _UnsupportedPairMaskError:
                 return _fallback("non_separable_2d_mask")
             except UnsupportedCudaArchError:

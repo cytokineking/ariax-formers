@@ -2868,16 +2868,17 @@ __global__ void __launch_bounds__(256) esmc_copy_f32_to_bf16_scaled_kernel(
 }
 
 // Precompute [L, 64] FP32 RoPE table ONCE per esmc_fwd/esmc_bwd call:
-//   cos_sin[t * 64 + lane]      = cos(t * inv_freq[lane])
-//   cos_sin[t * 64 + 32 + lane] = sin(t * inv_freq[lane])
+//   cos_sin[t * 64 + lane]      = cos((t + rope_seqlen_offset) * inv_freq[lane])
+//   cos_sin[t * 64 + 32 + lane] = sin((t + rope_seqlen_offset) * inv_freq[lane])
 __global__ void __launch_bounds__(256) esmc_build_rope_table_kernel(
-    float* __restrict__ cos_sin_out, uint32_t L, float inv_log_rope_scale) {
+    float* __restrict__ cos_sin_out, uint32_t L, float inv_log_rope_scale,
+    uint32_t rope_seqlen_offset = 0u) {
   const uint32_t wid = threadIdx.x >> 5;
   const uint32_t lane = threadIdx.x & 31u;
   const uint32_t t = blockIdx.x * 8u + wid;
   if (t >= L) return;
   const float inv_freq = expf(-static_cast<float>(2u * lane) * inv_log_rope_scale);
-  const float theta = static_cast<float>(t) * inv_freq;
+  const float theta = static_cast<float>(t + rope_seqlen_offset) * inv_freq;
   float sin_v = 0.0f, cos_v = 1.0f;
   sincosf(theta, &sin_v, &cos_v);
   float* row = cos_sin_out + static_cast<uint64_t>(t) * 64ULL;
@@ -5792,7 +5793,7 @@ int32_t esmc_fwd_combine_cuda(
 
   // Precompute [L, 64] FP32 (cos, sin) table ONCE per forward call.
   esmc_build_rope_table_kernel<<<rope_grid, 256, 0, stream>>>(
-      rope_cos_sin, L, inv_log_rope_scale);
+      rope_cos_sin, L, inv_log_rope_scale, afm_esmc_get_rope_seqlen_offset(&cfg));
   if (cudaGetLastError() != cudaSuccess) return AFM_ESMC_ERR_CUDA;
 
   // Layer 0 entry.
@@ -6101,7 +6102,7 @@ int32_t esmc_bwd_cuda(
 
   // Precompute [L, 64] FP32 (cos, sin) table ONCE per backward call.
   esmc_build_rope_table_kernel<<<rope_grid, 256, 0, stream>>>(
-      rope_cos_sin, L, inv_log_rope_scale);
+      rope_cos_sin, L, inv_log_rope_scale, afm_esmc_get_rope_seqlen_offset(&cfg));
   if (cudaGetLastError() != cudaSuccess) return AFM_ESMC_ERR_CUDA;
 
   const unsigned copy_grid4 = grid_256((Md + 3ULL) >> 2);

@@ -214,7 +214,7 @@ ariax-formers serve --stop                     # graceful shutdown
 | `AFM_DISABLE` | `0 \| 1` | `0` | Bypasses automatic activation, plugins, and `convert()`. Integrations calling direct ops (`pairformer_fwd()`, `pack_pairformer_slab()`) should branch explicitly to their stock reference (`af2.create_runtime(reference=True)` for AF2). |
 | `AFM_VERBOSE` | `0 \| 1` | `0` | Prints an activation confirmation banner and an exit summary of native dispatches and declines. |
 | `AFM_NO_BANNER` / `AFM_QUIET` | `0 \| 1` | `0` | Suppresses startup banners and cold-compile notices (`AFM_QUIET=1` also hides informational messages). |
-| `AFM_BANNER` | `0 \| 1` | TTY-only | Forces (`=1`) or disables (`=0`) the startup banner on non-TTY streams. |
+| `AFM_BANNER` | `0 \| 1` | `1` (once/process) | Enables (`=1`, default on TTY and log streams without ANSI color) or disables (`=0`) the once-per-process startup banner. |
 | `AFM_SLAB_CACHE_DIR` | path | unset | Directory for explicit `SlabDiskCache` integrations and `ariax-formers cache` commands. |
 
 In CI, pass explicit targets with `--strict` (e.g., `ariax-accel --targets boltz2 --strict -- python run.py`) to exit non-zero (`2`) if a target never activates. Strict mode catches missing targets and invalid precision flags, while unsupported shapes or masks still fail open cleanly.

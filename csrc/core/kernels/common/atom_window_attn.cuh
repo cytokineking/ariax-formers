@@ -285,7 +285,8 @@ struct PfAtomSwaParams {
   uint8_t rope_layout = 0u;               // 0=half_D_rot_half, 1=full_D_rot_half, 2=interleaved.
   uint8_t zero_invalid_queries = 0u;      // 0: key-only mask parity (default); 1: legacy zero query rows.
   uint8_t mod_w_contiguous = 0u;          // 1: blocks[0].mod_w packs [n_blocks*6*C_atom, C_cond] -> 1 GEMM!
-  uint8_t _pad_swa_w12[5] = {};
+  uint8_t zero_invalid_attn_only = 0u;    // 1: zero attn_out & o_proj delta on invalid rows; keep residual + FFN.
+  uint8_t _pad_swa_w12[4] = {};
 };
 
 inline constexpr uint64_t pf_atom_swa_scratch_bytes(const PfAtomSwaParams& p) noexcept {

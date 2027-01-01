@@ -148,30 +148,6 @@ def prepare_host_slabs(
     if common._tree_has_tracer(model_params) or slab_cache.current_trace_slabs() is not None:
         return False, None, None, None
 
-    bname = backends.backend_name(eff_backend)
-    if bname == "metal":
-        if not backends.backend_supports_precision(eff_backend, precision)[0]:
-            return False, None, None, None
-        evo_blocks = common._extract_num_evo_blocks(eff_cfg) if eff_cfg is not None else None
-        extra_blocks = common._extract_num_extra_blocks(eff_cfg) if eff_cfg is not None else None
-        tmpl_blocks = common._extract_num_tmpl_blocks(eff_cfg) if eff_cfg is not None else None
-        has_evo = common._has_scope_prefix(model_params, common._EVO_SCOPE)
-        has_extra = common._has_scope_prefix(model_params, common._EXTRA_SCOPE)
-        has_tmpl = common._has_scope_prefix(model_params, common._TMPL_SCOPE)
-        if not (has_evo or has_extra or has_tmpl):
-            return False, None, None, None
-        evo = eff_backend.pack_evo_slab(model_params, num_blocks=evo_blocks) if has_evo else None
-        extra = eff_backend.pack_extra_slab(model_params, num_blocks=extra_blocks) if has_extra else None
-        tmpl = eff_backend.pack_tmpl_slab(model_params, num_blocks=tmpl_blocks) if has_tmpl else None
-        slabs = slab_cache.PackedModelSlabs(
-            evo=evo,
-            extra=extra,
-            tmpl=tmpl,
-            arch_id=int(getattr(eff_backend, "arch_id", lambda: 0)()),
-            model_family="multimer",
-        )
-        return True, slabs, None, None
-
     if not (
         common._backend_coarse(eff_backend)
         and backends.backend_supports_precision(eff_backend, precision)[0]
@@ -189,7 +165,9 @@ def prepare_host_slabs(
         plugin_name=plugin_name,
         weakref_owner=weakref_owner,
     )
-    if slabs is None:
+    if slabs is None or (
+        slabs.evo is None and slabs.tmpl is None and slabs.extra is None and slabs.sm is None
+    ):
         return False, None, None, None
 
     pair_steps = None

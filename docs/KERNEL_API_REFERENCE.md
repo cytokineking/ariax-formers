@@ -14,7 +14,7 @@
 
 | Kernel Family | Python Module / Entry Point | Framework | F / F+B | Backends | Typical Models |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Structural `convert()`** | `ariax_formers.torch.{convert,inspect_model,conversion_stats,unconvert}` | PyTorch | `F` (`.eval()` + `no_grad`) · `F+B` (frozen-weight Pairformer/Trunk) | CUDA, scoped inference-only MPS & Torch/XLA (`Pairformer`/`pair_only`/`MSA`), CPU fallback | Boltz-2, Protenix, OpenFold3, ESMFold2, BoltzGen, custom trunks |
+| **Structural `convert()`** | `ariax_formers.torch.{convert,inspect_model,conversion_stats,unconvert}` | PyTorch | `F` (`.eval()` + `no_grad`) · `F+B` (frozen-weight Pairformer/Trunk on CUDA; `ESMFold2` `C_z=256` pair-only on MPS) | CUDA, MPS (`Pairformer`/`pair_only`/`esmfold2`), scoped inference-only Torch/XLA (`Pairformer`/`pair_only`/`MSA`), CPU fallback | Boltz-2, Protenix, OpenFold3, ESMFold2, BoltzGen, custom trunks |
 | **Pairformer (`C_z=64..512`, mult. of 64)** | `ariax_formers.torch.ops.{pack_pairformer_slab,pairformer_fwd,pairformer_bwd}` · `ariax_formers.jax.pairformer_ops.pairformer_fwd_jax` | PyTorch, JAX | `F+B` (PyTorch CUDA req. `save_for_bwd=True`; JAX VJP auto-saves) | CUDA, TPU (JAX; Tier-1 PyTorch `convert()` via `torch_xla_bridge`), CPU ref | AF3, Boltz-2, Protenix, OpenFold3, ESMFold2, Chai-1 |
 | **Pair-Only Stack** | `ariax_formers.torch.ops.pair_only_fwd` · `ariax_formers.jax.pairformer_ops.pair_only_fwd_jax` | PyTorch, JAX | PyTorch `F+B` (`save_for_bwd=True`); JAX FFI `F` (ref `F+B`) | CUDA, TPU (JAX; Tier-1 PyTorch `convert()` via `torch_xla_bridge`), CPU ref | Template/pair trunks, custom 2D stacks |
 | **MSAModule** | `ariax_formers.torch.ops.msa_module_fwd` · `ariax_formers.jax.pairformer_ops.msa_module_fwd_jax` | PyTorch, JAX | `F` (PyTorch `F+B` via `pf_grad_apply_v1` `kind=2`) | CUDA, TPU (JAX; Tier-1 PyTorch `convert()` via `torch_xla_bridge`), CPU ref | AF3, Boltz-2, Protenix, OpenFold3 |
@@ -23,7 +23,7 @@
 | **Kabsch & EDM Diffusion Helpers** | `ariax_formers.torch.ops.{bias_projection_pack_v2,diff_precompute_biases_v2,diff_precompute_biases,kabsch_align_fwd,diff_edm_pre_v2,diff_edm_post_v2,diff_edm_step_update}` | PyTorch | `F` | CUDA, CPU ref | AF3, Boltz-2, Protenix, OpenFold3, custom EDM samplers |
 | **Segmented All-Atom `F+B`** | `ariax_formers.torch.ops.{pf_grad_query_v1,pf_grad_save_v1,pf_grad_bwd_v1,pf_grad_apply_v1}` | PyTorch | `F+B` (frozen weights, kinds `1..5`) | CUDA only | Pairformer, MSA, Diffusion, AtomWindow, Atom SWA hallucination |
 | **Opt-In W8A16 Capacity Mode** | `ariax_formers.torch.ops.{w8_query_v1,w8_pack_v1,w8_fwd_v1}` | PyTorch | `F` only (firewall-enforced) | CUDA, Apple Silicon MPS | ESMC, Diffusion, generic linear / SwiGLU (`AFM_PRECISION=fast` + `AFM_W8`) |
-| **PLMs (`ESMC`, `ESM2`)** | `ariax_formers.torch.ops.{pack_esmc_slab,esmc_fwd,esmc_bwd,esm2_forward}` | PyTorch | `F+B` (`save_for_bwd=True` req. on CUDA) | CUDA, CPU ref *(native MPS via `metal._mps_dispatch`)* | ESMC (300M/600M/6B), ESM2 (8M..15B), HF ESMFold |
+| **PLMs (`ESMC`, `ESM2`)** | `ariax_formers.torch.ops.{pack_esmc_slab,esmc_fwd,esmc_bwd,esm2_forward}` | PyTorch | `F+B` (`save_for_bwd=True` req. on CUDA; frozen-weight ESMC `F+B` on MPS) | CUDA, CPU ref *(native MPS via `metal._mps_dispatch` / `_mps_autograd`)* | ESMC (300M/600M/6B), ESM2 (8M..15B), HF ESMFold |
 | **BoltzGen (`Miniformer`, `MiniTriMul`, `CondTrans`)** | `ariax_formers.torch.ops.{boltzgen_miniformer_fwd,boltzgen_mini_trimul_fwd,boltzgen_cond_trans_fwd,boltzgen_cond_trans_fwd_f32}` | PyTorch | `F` | CUDA, CPU ref | BoltzGen diffusion & structure-conditioning modules |
 | **ProteinMPNN / SolubleMPNN / LigandMPNN** | `ariax_formers.torch.ops.{mpnn_encode_fwd,mpnn_decode_sample_fwd,mpnn_sample_fwd}` · `ariax_formers.jax.mpnn_ops.mpnn_sample_fwd` | PyTorch, JAX | `F` | CUDA (PyTorch & JAX XLA FFI), CPU ref *(native MPS via `metal._mps_dispatch`)* | ProteinMPNN, SolubleMPNN, LigandMPNN, ColabDesign |
 | **Standalone Flash-IPA** | `ariax_formers.torch.ipa_ops.{is_native_ipa_available,invariant_point_attention,ipa_fwd}` | PyTorch | `F+B` (exact IEEE-FP32; native CUDA & MPS) | CUDA, CPU ref *(native MPS via `metal._mps_dispatch` / `_mps_autograd`)* | FrameDiff, FrameFlow, FoldFlow, OpenFold, RFdiffusion-style SE(3) |
@@ -67,7 +67,7 @@ def conversion_stats(model: nn.Module) -> dict[str, Any]
 def unconvert(model: nn.Module) -> int
 ```
 
-- **Execution requirements:** Converted modules accelerate only in `.eval()` mode. When parameters have `requires_grad=True`, wrap inference in `torch.no_grad()` or `torch.inference_mode()`. On CUDA, frozen-weight `F+B` differentiation is supported on Pairformer/FoldingTrunk modules; converted MSA and Diffusion modules fall back to stock PyTorch when gradients are requested. On Apple Silicon MPS, structural `convert()` remains **inference-only** (training and grad-enabled calls fail open cleanly); separate native zero-atomic MPS backward ops for eligible attention, transition, triangular, IPA, and sparse-edge operations live in `ariax_formers.metal._mps_autograd` (see [Section 4.4](#44-apple-silicon-pytorch-mps-jax-metal-and-cloud-tpu-pointers)).
+- **Execution requirements:** Converted modules accelerate only in `.eval()` mode. When parameters have `requires_grad=True`, wrap inference in `torch.no_grad()` or `torch.inference_mode()`. On CUDA, frozen-weight `F+B` differentiation is supported on Pairformer/FoldingTrunk modules; converted MSA and Diffusion modules fall back to stock PyTorch when gradients are requested. On Apple Silicon MPS, structural `convert()` is inference-only for general models, with frozen-weight differentiable `ESMFold2` `C_z=256` pair-only `F+B` enabled via checkpointed native Metal backward kernels; separate native zero-atomic MPS backward ops for eligible attention, transition, triangular, IPA, and sparse-edge operations live in `ariax_formers.metal._mps_autograd` (see [Section 4.4](#44-apple-silicon-pytorch-mps-jax-metal-and-cloud-tpu-pointers)).
 - **`ConvertReport`** fields: `converted`, `rejected`, `reverted`, `skipped`, `descriptors` (`list[ConvertedModuleDescriptor]`), `verification_failures`, `mode`, `verify`, `allow_fp8`, `vram_tape_budget_gb`, `compile_glue`, `native_dispatch_hits`, `cuda_dispatch_hits`, `mps_dispatch_hits`, `cpu_dispatch_hits`, `fallback_hits`, `module_stats`, `errors`. Properties: `total_converted`, `total_rejected`. Methods: `stats() -> dict[str, Any]` (returns `native_hits`, `cuda_kernel_hits`, `mps_kernel_hits`, `cpu_kernel_hits`, `fallback_hits`, `modules`), `summary() -> str`, `to_dict() -> dict[str, Any]`.
 - **`ConvertedModuleDescriptor`** fields: `path`, `module_type`, `arch` (`ArchitectureDescriptor`), `eligible`, `status`, `reason`, `detector`, `meta_fx_verified`, `meta_fx_ms`, `resolve_source`; method `to_dict() -> dict[str, Any]`.
 - **`conversion_stats(model)`** returns `{"native_hits": int, "cuda_kernel_hits": int, "mps_kernel_hits": int, "cpu_kernel_hits": int, "fallback_hits": int, "modules": {path: ...}}` (per-module dicts include the same hit counters plus `last_fallback_reason`, `verify_status`, `verify_mode`, `fp32_metrics`, `direct_metrics`, and `resolve_source`).
@@ -366,10 +366,10 @@ def unpack_ref_slab(weight_slab: torch.Tensor, *, device: torch.device | None = 
 
 ```python
 def pairformer_fwd(
-    s: torch.Tensor,                      # [L, C_s] or [1, L, C_s] BF16 (or FP32 with SINGLE_SEQ_FP32)
-    z: torch.Tensor,                      # [L, L, C_z] or [1, L, L, C_z] BF16 (C_z multiple of 64 in 64..512)
-    seq_mask: torch.Tensor,               # [L] or [1, L] uint8/bool/float (validity > 0.5)
-    pair_mask: torch.Tensor,              # [L, L] or [1, L, L] uint8/bool/float (validity > 0.5)
+    s: torch.Tensor,                      # [L, C_s] or [B, L, C_s] (1 <= B <= 64) BF16 (or FP32 with SINGLE_SEQ_FP32)
+    z: torch.Tensor,                      # [L, L, C_z] or [B, L, L, C_z] (1 <= B <= 64) BF16 (C_z multiple of 64 in 64..512)
+    seq_mask: torch.Tensor,               # [L] or [B, L] uint8/bool/float (validity > 0.5)
+    pair_mask: torch.Tensor,              # [L, L] or [B, L, L] uint8/bool/float (validity > 0.5)
     weight_slab: torch.Tensor,            # uint8 slab from pack_pairformer_slab
     cublas_ws: torch.Tensor,              # uint8 workspace from allocate_cublas_workspace
     model_kind: int,
@@ -387,12 +387,12 @@ def pairformer_fwd(
     norm_has_offset: bool,
     save_for_bwd: bool,                   # MUST be True on CUDA to produce a backward tape
     vram_budget_bytes: int = 0,           # 0 = minimal T0 boundary tape; use resolve_pf_vram_budget_bytes() for auto budgeting
-    extra_single_attn_bias: Optional[torch.Tensor] = None,  # contiguous [L, L] BF16/FP32, active single track only; rejected by native backward
+    extra_single_attn_bias: Optional[torch.Tensor] = None,  # contiguous [L, L] BF16/FP32, active single track with B == 1 only; rejected by native backward
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]  # (s_out, z_out, tape); F+B via autograd when save_for_bwd=True
 
 def pair_only_fwd(
-    z: torch.Tensor,                      # [L, L, C_z] or [1, L, L, C_z] BF16
-    pair_mask: torch.Tensor,              # [L, L] or [1, L, L]
+    z: torch.Tensor,                      # [L, L, C_z] or [B, L, L, C_z] (1 <= B <= 64) BF16
+    pair_mask: torch.Tensor,              # [L, L] or [B, L, L]
     weight_slab: torch.Tensor,
     cublas_ws: torch.Tensor,
     model_kind: int,
@@ -557,6 +557,7 @@ def atom_swa_transformer_fwd(
     has_gate: bool = False,
     mod_silu: bool = False,
     zero_invalid_q: bool = False,
+    zero_invalid_attn_only: bool = False, # mutually exclusive with zero_invalid_q; preserves padded residuals & FFN while zeroing invalid attention outputs
     rope_interleaved: bool = False,
 ) -> torch.Tensor                         # [B, N_atoms, C_atom] BF16; F only (PyTorch F+B via pf_grad_apply_v1 kind=5)
 ```
@@ -939,7 +940,7 @@ assert a_out.shape == (B, L, C_s)
   - `EsmcSeqIdKind(IntEnum)`: `NONE=0`, `I32=1`, `I64=2`, `KEY_MASK_U8=3`.
   - `EsmcFp8Mode(IntEnum)`: `OFF=0`, `WEIGHT_E4M3=1`, `MXFP8_BLK32=2`.
   - `EsmcTapeTier(IntEnum)`: `T0_COMPACT=0`, `T1_RESIDENT=1`.
-- **Native CUDA requirements:** `d_model // n_heads == 64` and `ff_hidden % 16 == 0`. Native backward requires `save_for_bwd=True` (saved tape); `all_hidden` has shape `[n_layers + 1, B, L, d_model]` when `collect_all_hidden=True` (otherwise an empty `(0,)` tensor) and is explicitly non-differentiable. In `esm2_forward`, a `uint8` `sequence_id` acts as a key-validity mask (`KEY_MASK_U8`), whereas signed `int32`/`int64` `sequence_id` partitions attention by equal nonnegative segment IDs.
+- **Native CUDA requirements:** `d_model // n_heads == 64` and `ff_hidden % 16 == 0`. Native backward requires `save_for_bwd=True` (saved tape); `all_hidden` has shape `[n_layers + 1, B, L, d_model]` when `collect_all_hidden=True` (otherwise an empty `(0,)` tensor) and is explicitly non-differentiable. Optional `seqlen_offset` (`0 <= seqlen_offset <= 8_388_608`, i.e. `1 << 23` for exact FP32 position arithmetic) offsets RoPE positions as `t + seqlen_offset` on both CUDA and Metal (`0` by default). In `esm2_forward`, a `uint8` `sequence_id` acts as a key-validity mask (`KEY_MASK_U8`), whereas signed `int32`/`int64` `sequence_id` partitions attention by equal nonnegative segment IDs.
 
 ```python
 def pack_esmc_slab(
@@ -980,6 +981,7 @@ def esmc_fwd(
     x_out_is_fp32: bool,
     op_flags: int = 0,
     vram_budget_bytes: int = 0,
+    seqlen_offset: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]  # (x_out [B,L,D], all_hidden [n_layers+1,B,L,D] if collect_all_hidden else (0,) non-diff, tape); F+B via autograd
 
 def esmc_bwd(
@@ -1002,6 +1004,7 @@ def esmc_bwd(
     x_in_is_fp32: bool,
     op_flags: int = 0,
     vram_budget_bytes: int = 0,
+    seqlen_offset: int = 0,
 ) -> torch.Tensor                         # dx_in
 
 # Convenience wrapper for ESM2 (re-exported on ariax_formers.torch; sets ESM2_OP_FLAGS automatically)
@@ -1022,6 +1025,7 @@ def esm2_forward(
     x_out_is_fp32: bool = False,
     op_flags: int = 0,
     vram_budget_bytes: int | None = None,
+    seqlen_offset: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]  # (x_out, all_hidden, tape); F+B via autograd
 ```
 
@@ -1600,12 +1604,14 @@ def slab_trace_scope(
 ) -> Iterator[Any]
 
 def runtime_fingerprint(runtime: Af2Runtime | None = None) -> dict[str, Any]  # includes stable "sha256" for XLA cache keys
-def release_external_tape_pool(*, slot: int | None = None, cc: tuple[int, int] | None = None, device_ordinal: int | None = None) -> None
+def release_external_tape_pool(*, slot: int | None = None, cc: tuple[int, int] | None = None, device_ordinal: int | None = None, clear_jax_caches: bool = True) -> None
 def metal_requested() -> bool
 def tpu_requested(environ: Mapping[str, str] | None = None) -> bool
 def get_metal_af2_backend() -> MetalAf2Backend
 def get_tpu_af2_backend() -> TpuAf2Backend
 ```
+
+> **External tape pool & CUDA allocator notes:** Calling `release_external_tape_pool()` increments the native VMM epoch so stale captured graphs/executables fail closed and clears JAX's in-memory compilation cache by default (`clear_jax_caches=True`; pass `False` only at teardown or when managing caches manually), while callers holding compiled executable handles externally (e.g., via `jax.jit(...).lower(...).compile()`) must discard and rebuild them. On multi-trajectory CUDA campaigns, pair `XLA_PYTHON_CLIENT_PREALLOCATE=false` with `XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async` before importing `jax` to prevent `GPU_0_bfc` fragmentation.
 
 - **`Af2Runtime`** attributes & methods: `backend`, `backend_name`, `precision`, `bindings`, `policy`, `prepare_weights(*, params, model_family, model_config=None, require_grad=True, state_lengths=())`, `trace_context(*, state_lengths=())`, `fingerprint() -> dict[str, Any]`.
 - **Direct backend op namespaces on `ariax_formers.af2`:** `af2.metal_ops` and `af2.tpu_ops`.
@@ -1834,7 +1840,7 @@ S_tokens, probs, sampling_probs, log_probs = out["S"], out["probs"], out["sampli
 
 ### 4.4 Apple Silicon PyTorch MPS, JAX Metal, and Cloud TPU Pointers
 
-- **Apple Silicon PyTorch MPS (`ariax_formers.metal`):** Native Metal/MPS dispatch is **enabled by default** on Apple Silicon (`macOS arm64`) under `AFM_BACKEND=auto` across the 49 operators registered in `TORCH_LIBRARY(ariax_formers_mps)` (including `MPNN`, `TriMul`, `TriAttn`, `ESMC`, `IPA`, `sparse_edge`, `structure_module_fwd`, and opt-in `W8A16` formats `e4m3_g32`, `e4m3_g32_bf16`, `int8_g128` checked via `_mps_dispatch.w8_capabilities()` / `w8_bridge_ready(device, fmt)`). Opt out via `AFM_MPS=0`, `AFM_BACKEND=cpu`, `AFM_DISABLE=1`, or legacy `AFM_MPS_EXPERIMENTAL=0`. Structural `convert()` remains **inference-only** on MPS (`.eval()` + `no_grad`), while dedicated zero-atomic native MPS backward passes for attention, transition, triangular, IPA, and sparse-edge operations (`triattn_bwd`, `single_apb_bwd`, `pair_swiglu_bwd`, `trimul_bwd`, `ipa_bwd_v2`, `edge_attn_bwd`, `edge_reduce_bwd`) are provided in `ariax_formers.metal._mps_autograd`. Inspect availability and unified-memory headroom with:
+- **Apple Silicon PyTorch MPS (`ariax_formers.metal`):** Native Metal/MPS dispatch is **enabled by default** on Apple Silicon (`macOS arm64`) under `AFM_BACKEND=auto` across the 49 operators registered in `TORCH_LIBRARY(ariax_formers_mps)` (including `MPNN`, `TriMul`, `TriAttn`, `ESMC`, `IPA`, `sparse_edge`, `structure_module_fwd`, and opt-in `W8A16` formats `e4m3_g32`, `e4m3_g32_bf16`, `int8_g128` checked via `_mps_dispatch.w8_capabilities()` / `w8_bridge_ready(device, fmt)`). Opt out via `AFM_MPS=0`, `AFM_BACKEND=cpu`, `AFM_DISABLE=1`, or legacy `AFM_MPS_EXPERIMENTAL=0`. Structural `convert()` on MPS is inference-only for general models (`.eval()` + `no_grad`), with frozen-weight differentiable `ESMFold2` `C_z=256` pair-only `F+B` (checkpointed native Metal backward kernels) and chunk-checkpointed frozen-weight `ESMC` `F+B` enabled (`ariax_formers.torch.MPS_AUTOGRAD_SUPPORTED = True`); dedicated zero-atomic native MPS backward passes for attention, transition, triangular, IPA, and sparse-edge operations (`triattn_bwd`, `single_apb_bwd`, `pair_swiglu_bwd`, `trimul_bwd`, `ipa_bwd_v2`, `edge_attn_bwd`, `edge_reduce_bwd`) are provided in `ariax_formers.metal._mps_autograd`. Inspect availability and unified-memory headroom with:
   - `ariax_formers.metal.mps_enabled(*, default=True) -> bool` *(backwards-compatible alias: `ariax_formers.metal.mps_experimental_enabled(*, default=True) -> bool`)*
   - `ariax_formers.metal.is_mps_native_available(*, auto_build=False, require_experimental_flag=True) -> bool`
   - `ariax_formers.metal.check_memory_fit(requested_bytes, headroom_bytes=0) -> dict[str, int | bool]`
