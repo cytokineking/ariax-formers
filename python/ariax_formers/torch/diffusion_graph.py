@@ -639,6 +639,12 @@ def _capture_mask_oracle(
         _MASK_ORACLE_TLS.oracle = prev_oracle
 
 
+def is_recording_capture_masks() -> bool:
+    """Return whether this thread is recording masks for warmup or refresh."""
+    oracle = getattr(_MASK_ORACLE_TLS, "oracle", None)
+    return oracle is not None and oracle.mode == "record"
+
+
 def record_capture_mask_classification(
     mod_id: int,
     shape: Sequence[int],
@@ -3451,6 +3457,7 @@ __all__ = [
     "diffusion_graph_enabled",
     "hoist_scope_context",
     "is_in_diffusion_capture",
+    "is_recording_capture_masks",
     "lookup_capture_mask_classification",
     "make_pair_epoch",
     "record_capture_mask_classification",
