@@ -29,8 +29,10 @@ from ariax_formers.core.env import (
 )
 from ariax_formers.core.patch_manager import (
     PATCH_MANAGER,
+    current_patch_source,
     is_instance_method_patched,
     patch_instance_method,
+    patch_source_scope,
     unpatch_instance_method,
 )
 from ariax_formers.plugins import (
@@ -39,6 +41,7 @@ from ariax_formers.plugins import (
     check_plugin_backend_eligibility,
     register_plugin,
 )
+from ariax_formers.plugins._patch_helpers import should_skip_lazy_autopatch
 
 _TARGET_CLASSES: tuple[tuple[str, str], ...] = (
     ("opendde.model.modules.pairformer", "PairformerStack"),
@@ -440,10 +443,17 @@ class OpenDDEPlugin(UpstreamPlugin):
                 if cur_owner is not None:
                     continue
 
-                def _make_wrapper(orig_fn: Any, _cls_name: str = cls_name) -> Any:
+                def _make_wrapper(
+                    orig_fn: Any,
+                    _cls_name: str = cls_name,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
                     @functools.wraps(orig_fn)
                     def _cls_forward(inst: Any, *args: Any, **kwargs: Any) -> Any:
                         if not native_trunk_enabled() or _explicit_api_opted_out(inst):
+                            return orig_fn(inst, *args, **kwargs)
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
                             return orig_fn(inst, *args, **kwargs)
                         if getattr(inst, "training", False):
                             return orig_fn(inst, *args, **kwargs)
@@ -461,12 +471,13 @@ class OpenDDEPlugin(UpstreamPlugin):
                                     from ariax_formers.plugins import boltz2 as _b2
 
                                     if _b2.detect_diffusion_transformer_module(inst, attn_mask_bias=-1e9) is not None:
-                                        res = _b2.patch_diffusion_transformer_module(
-                                            inst,
-                                            plugin_name=self.name,
-                                            orig_registry=_ORIGINAL_INST_FORWARDS,
-                                            attn_mask_bias=-1e9,
-                                        )
+                                        with patch_source_scope(cls_src):
+                                            res = _b2.patch_diffusion_transformer_module(
+                                                inst,
+                                                plugin_name=self.name,
+                                                orig_registry=_ORIGINAL_INST_FORWARDS,
+                                                attn_mask_bias=-1e9,
+                                            )
                                         if res.active:
                                             with _STATE_LOCK:
                                                 _DIFF_PATCHED_INSTANCES.add(inst)
@@ -480,13 +491,14 @@ class OpenDDEPlugin(UpstreamPlugin):
                                     if _b2.detect_atom_transformer_module(
                                         inst, default_kv_mode="chained", attn_mask_bias=-1e9
                                     ) is not None:
-                                        res = _b2.patch_atom_transformer_module(
-                                            inst,
-                                            plugin_name=self.name,
-                                            orig_registry=_ORIGINAL_INST_FORWARDS,
-                                            default_kv_mode="chained",
-                                            attn_mask_bias=-1e9,
-                                        )
+                                        with patch_source_scope(cls_src):
+                                            res = _b2.patch_atom_transformer_module(
+                                                inst,
+                                                plugin_name=self.name,
+                                                orig_registry=_ORIGINAL_INST_FORWARDS,
+                                                default_kv_mode="chained",
+                                                attn_mask_bias=-1e9,
+                                            )
                                         if res.active:
                                             with _STATE_LOCK:
                                                 _DIFF_PATCHED_INSTANCES.add(inst)
@@ -496,7 +508,8 @@ class OpenDDEPlugin(UpstreamPlugin):
                             try:
                                 from ariax_formers.torch.convert import convert
 
-                                rep = convert(inst, verify=False, verbose=False)
+                                with patch_source_scope(cls_src):
+                                    rep = convert(inst, verify=False, verbose=False)
                                 if getattr(rep, "total_converted", 0) > 0:
                                     with _STATE_LOCK:
                                         _CONVERTED_INSTANCES.add(inst)
@@ -514,9 +527,10 @@ class OpenDDEPlugin(UpstreamPlugin):
                                     if resolved_fwd is not None
                                     else functools.partial(orig_fn, inst)
                                 )
-                                wrapped_fwd = _install_opendde_graph_forward(
-                                    inst, target_fwd, plugin_name=self.name
-                                )
+                                with patch_source_scope(cls_src):
+                                    wrapped_fwd = _install_opendde_graph_forward(
+                                        inst, target_fwd, plugin_name=self.name
+                                    )
                                 with _enter_opendde_hoist_scope(inst, orig_fn, args, kwargs):
                                     if callable(wrapped_fwd):
                                         return wrapped_fwd(*args, **kwargs)
@@ -578,6 +592,7 @@ class OpenDDEPlugin(UpstreamPlugin):
         if patched:
             self._patched_symbols.extend(s for s in patched if s not in self._patched_symbols)
             self._active = True
+            self._mark_patch_source(current_patch_source())
             return PatchResult(
                 self.name,
                 active=True,
@@ -641,6 +656,7 @@ class OpenDDEPlugin(UpstreamPlugin):
                     break
         self._patched_symbols.clear()
         self._active = False
+        self._clear_patch_source()
         return PatchResult(self.name, active=False, reason="unpatched")
 
 
@@ -649,7 +665,9 @@ PLUGIN = register_plugin(OpenDDEPlugin())
 
 def patch_opendde(*, strict: bool = False) -> PatchResult:
     """Install reversible zero-patch Layer-2 hooks for **OpenDDE**."""
-    return PLUGIN.patch(strict=strict)
+    from ariax_formers.plugins import patch_target
+
+    return patch_target("opendde", strict=strict)
 
 
 def unpatch_opendde() -> PatchResult:

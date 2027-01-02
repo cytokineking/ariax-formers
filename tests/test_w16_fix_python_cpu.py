@@ -231,6 +231,7 @@ def test_p0_04_and_p1_09_staged_esmc_reload_and_tied_state_dict(monkeypatch: pyt
             self.embed_tokens = nn.Embedding(8, 16)
             self.lm_head = nn.Linear(16, 8, bias=False)
             self.lm_head.weight = self.embed_tokens.weight  # tied alias!
+            self.layers = nn.ModuleList()
             self.norm = nn.LayerNorm(16)
 
     mod = _TiedModel().eval()
@@ -238,7 +239,7 @@ def test_p0_04_and_p1_09_staged_esmc_reload_and_tied_state_dict(monkeypatch: pyt
         p.requires_grad_(False)
     orig_emb = mod.embed_tokens.weight.detach().clone()
     orig_norm_w = mod.norm.weight.detach().clone()
-    spec = _fake_esmc_spec()
+    spec = _fake_esmc_spec(n_layers=len(mod.layers))
     slab = torch.randint(0, 255, (1024,), dtype=torch.uint8)
 
     esmc_plugin._stage_esmc_module_for_residency(
@@ -271,17 +272,16 @@ def test_p0_04_and_p1_09_staged_esmc_reload_and_tied_state_dict(monkeypatch: pyt
     seen_numels: list[int] = []
     orig_extract = esmc_plugin._extract_native_layers
     try:
-        def _spy_extract(m, sp, *, materialize=True):
+        def _spy_extract(m, sp, **kwargs):
             seen_numels.append(int(m.embed_tokens.weight.numel()))
-            return ([], (0,), False, False)
+            return orig_extract(m, sp, **kwargs)
 
-        esmc_plugin._extract_native_layers = _spy_extract  # type: ignore[assignment]
+        monkeypatch.setattr(esmc_plugin, "_extract_native_layers", _spy_extract)
         with torch.no_grad():
             packed, reason = esmc_plugin._get_or_pack_slab_with_reason(mod, spec, torch.device("cpu"))
         assert seen_numels and seen_numels[0] == orig_emb.numel()
         assert packed is not None and reason == "ok"
     finally:
-        esmc_plugin._extract_native_layers = orig_extract  # type: ignore[assignment]
         esmc_plugin._restore_esmc_staged_params(mod)
 
 

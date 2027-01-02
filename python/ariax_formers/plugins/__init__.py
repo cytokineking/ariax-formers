@@ -14,7 +14,58 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import importlib
+import os
+import sys
 from typing import Any, Callable
+
+_HOOK_FILE = os.path.realpath(
+    os.path.join(os.path.dirname(os.path.dirname(__file__)), "_hook", "sitecustomize.py")
+)
+
+
+def _loaded_hook_modules() -> tuple[Any, ...]:
+    out: list[Any] = []
+    pkg_sc = sys.modules.get("ariax_formers._hook.sitecustomize")
+    if pkg_sc is not None:
+        out.append(pkg_sc)
+    top_sc = sys.modules.get("sitecustomize")
+    if top_sc is not None and top_sc is not pkg_sc:
+        mod_file = getattr(top_sc, "_THIS_FILE", None)
+        if isinstance(mod_file, str) and os.path.realpath(mod_file) == _HOOK_FILE:
+            out.append(top_sc)
+    return tuple(out)
+
+
+def should_skip_candidate_module(mod_name: str, *, target_cls: Any = None) -> bool:
+    """Return True when *mod_name* / *target_cls* opts out of patching.
+
+    ``__ariax_formers_explicit_api__`` blocks both automatic and explicit patching;
+    ``__ariax_formers_explicit_api_targets__`` blocks automatic patching only so
+    explicit ``get_plugin(...).patch()`` remains permitted.
+    """
+    from ariax_formers.core import env as afm_env
+
+    if afm_env.package_uses_explicit_api(mod_name):
+        return True
+    cls_mod = ""
+    if target_cls is not None:
+        if bool(getattr(target_cls, "__ariax_formers_explicit_api__", False)):
+            return True
+        cls_mod = str(getattr(target_cls, "__module__", "") or "")
+        if cls_mod and afm_env.package_uses_explicit_api(cls_mod):
+            return True
+    for sc in _loaded_hook_modules():
+        is_auto_fn = getattr(sc, "is_auto_patch_active", None)
+        if not callable(is_auto_fn) or not is_auto_fn():
+            continue
+        pkg_fn = getattr(sc, "_package_uses_explicit_api", None)
+        if not callable(pkg_fn):
+            continue
+        if pkg_fn(mod_name):
+            return True
+        if cls_mod and pkg_fn(cls_mod):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -37,10 +88,28 @@ class UpstreamPlugin:
     def __init__(self) -> None:
         self._active: bool = False
         self._patched_symbols: list[str] = []
+        self._patch_source: str | None = None
 
     @property
     def active(self) -> bool:
         return self._active
+
+    @property
+    def patch_source(self) -> str | None:
+        return self._patch_source
+
+    def _mark_patch_source(self, source: str | None = None) -> str:
+        from ariax_formers.core.patch_manager import current_patch_source, higher_patch_source
+
+        eff = source if source is not None else current_patch_source()
+        if self._patch_source is None:
+            self._patch_source = eff
+        else:
+            self._patch_source = higher_patch_source(self._patch_source, eff)
+        return self._patch_source
+
+    def _clear_patch_source(self) -> None:
+        self._patch_source = None
 
     def patch(self, *, strict: bool = False) -> PatchResult:
         raise NotImplementedError
@@ -90,9 +159,20 @@ def patch_target(name: str, *, strict: bool = False, **kwargs: Any) -> PatchResu
     inelig = check_plugin_backend_eligibility(name, strict=strict)
     if inelig is not None:
         return inelig
-    if kwargs:
-        return plugin.patch(strict=strict, **kwargs)
-    return plugin.patch(strict=strict)
+    res = plugin.patch(strict=strict, **kwargs) if kwargs else plugin.patch(strict=strict)
+    if getattr(res, "active", False):
+        from ariax_formers.core.patch_manager import PATCH_MANAGER, current_patch_source
+
+        eff_src = current_patch_source()
+        active_plugin = _REGISTRY.get(name, plugin)
+        if hasattr(active_plugin, "_mark_patch_source"):
+            active_plugin._mark_patch_source(eff_src)
+        PATCH_MANAGER.upgrade_plugin_source(name, eff_src)
+        for sc in _loaded_hook_modules():
+            credit_fn = getattr(sc, "credit_strict_target", None)
+            if callable(credit_fn):
+                credit_fn(name)
+    return res
 
 
 def unpatch_target(name: str) -> PatchResult:
@@ -127,6 +207,7 @@ def status_report() -> dict[str, dict[str, object]]:
     return {
         name: {
             "active": plugin.active,
+            "source": plugin.patch_source,
             "layer": 2,
             "default_auto": True,
             "trigger_modules": list(plugin.trigger_modules),
@@ -246,6 +327,13 @@ class _LazyMpnnPlugin(UpstreamPlugin):
             return current.active
         return False
 
+    @property
+    def patch_source(self) -> str | None:
+        current = _REGISTRY.get(self.name)
+        if current is not None and current is not self:
+            return current.patch_source
+        return None
+
     def patch(self, *, strict: bool = False, **kwargs: Any) -> PatchResult:
         inelig = check_plugin_backend_eligibility(self.name, strict=strict)
         if inelig is not None:
@@ -306,6 +394,13 @@ class _LazyIpaModelsPlugin(UpstreamPlugin):
             return current.active
         return False
 
+    @property
+    def patch_source(self) -> str | None:
+        current = _REGISTRY.get(self.name)
+        if current is not None and current is not self:
+            return current.patch_source
+        return None
+
     def patch(self, *, strict: bool = False, **kwargs: Any) -> PatchResult:
         inelig = check_plugin_backend_eligibility(self.name, strict=strict)
         if inelig is not None:
@@ -353,6 +448,13 @@ class _LazySparseModelsPlugin(UpstreamPlugin):
         if current is not None and current is not self:
             return current.active
         return False
+
+    @property
+    def patch_source(self) -> str | None:
+        current = _REGISTRY.get(self.name)
+        if current is not None and current is not self:
+            return current.patch_source
+        return None
 
     def patch(self, *, strict: bool = False, **kwargs: Any) -> PatchResult:
         inelig = check_plugin_backend_eligibility(self.name, strict=strict)
@@ -408,6 +510,13 @@ def _make_lazy_ecosystem_plugin(
             if current is not None and current is not self:
                 return current.active
             return False
+
+        @property
+        def patch_source(self) -> str | None:
+            current = _REGISTRY.get(self.name)
+            if current is not None and current is not self:
+                return current.patch_source
+            return None
 
         def patch(self, *, strict: bool = False, **kwargs: Any) -> PatchResult:
             inelig = check_plugin_backend_eligibility(self.name, strict=strict)
@@ -535,6 +644,7 @@ __all__ = [
     "patch_sparse_models",
     "patch_target",
     "register_plugin",
+    "should_skip_candidate_module",
     "status_report",
     "trigger_map",
     "unpatch_all",

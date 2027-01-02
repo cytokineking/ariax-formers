@@ -45,18 +45,32 @@ from ariax_formers.core.contract import (
     record_decline,
     record_dispatch,
 )
-from ariax_formers.core.env import get_env_bool, native_trunk_enabled
+from ariax_formers.core.env import (
+    get_env_bool,
+    native_trunk_enabled,
+)
 from ariax_formers.core.patch_manager import (
     PATCH_MANAGER,
+    current_patch_source,
+    higher_patch_source,
     is_instance_method_patched,
     patch_instance_method,
+    patch_source_scope,
     unpatch_instance_method,
 )
 from ariax_formers.plugins import (
     PatchResult,
     UpstreamPlugin,
-    check_plugin_backend_eligibility,
     register_plugin,
+)
+from ariax_formers.plugins._patch_helpers import (
+    begin_plugin_config_upgrade,
+    can_fallback_restore_forward,
+    finalize_plugin_provenance,
+    guarded_plugin_patch,
+    is_autopatch_receiver_opted_out,
+    resolve_candidate_class,
+    should_skip_lazy_autopatch,
 )
 from ariax_formers.plugins.boltz2 import (
     _autograd_active,
@@ -4998,14 +5012,17 @@ def patch_module(
         return PatchResult("esmc", active=False, reason="structural_signature_mismatch")
     mod = target
     if mod in _ORIGINAL_INST_FORWARDS:
-        spec_existing = _PATCHED_SPECS.get(mod)
-        if spec_existing is None:
-            spec_existing = detect_esmc_module(mod)
-            if spec_existing is not None:
-                _PATCHED_SPECS[mod] = spec_existing
-        if spec_existing is not None and spec_existing.kind == "esmc":
-            _install_esmc_outer_wrappers(orig_mod, mod)
-        return PatchResult("esmc", active=True, reason="already_patched", patched_symbols=(f"{type(mod).__name__}.forward",))
+        if is_instance_method_patched(mod, "forward", owner_plugin="esmc"):
+            spec_existing = _PATCHED_SPECS.get(mod)
+            if spec_existing is None:
+                spec_existing = detect_esmc_module(mod)
+                if spec_existing is not None:
+                    _PATCHED_SPECS[mod] = spec_existing
+            if spec_existing is not None and spec_existing.kind == "esmc":
+                _install_esmc_outer_wrappers(orig_mod, mod)
+            return PatchResult("esmc", active=True, reason="already_patched", patched_symbols=(f"{type(mod).__name__}.forward",))
+        _ORIGINAL_INST_FORWARDS.pop(mod, None)
+        _PATCHED_SPECS.pop(mod, None)
     spec = detect_esmc_module(mod)
     if spec is None:
         if strict:
@@ -6727,7 +6744,12 @@ def unpatch_module(mod: Any) -> PatchResult:
         restored = unpatch_instance_method(mod, "forward", "esmc")
         if orig is None and not restored:
             return PatchResult("esmc", active=False, reason="not_patched")
-        if not restored and orig is not None:
+        if (
+            not restored
+            and orig is not None
+            and not is_instance_method_patched(mod, "forward")
+            and can_fallback_restore_forward(mod, "esmc")
+        ):
             _restore_orig_forward(mod, orig)
         for hook_map in (
             _SLAB_PRE_LOAD_HOOKS,
@@ -6762,81 +6784,88 @@ class EsmcPlugin(UpstreamPlugin):
     def __init__(self) -> None:
         super().__init__()
 
+    @guarded_plugin_patch
     def patch(self, *, strict: bool = False) -> PatchResult:
-        if not native_trunk_enabled():
-            return PatchResult(self.name, active=False, reason="disabled_by_env")
-        inelig = check_plugin_backend_eligibility(self.name, strict=strict)
-        if inelig is not None:
-            return inelig
+        eff_source = current_patch_source()
+        already_active = self._active
+        prev_source, upgrading_source, _ = begin_plugin_config_upgrade(
+            self, eff_source=eff_source, already_active=already_active
+        )
         # Incrementally inspect all trigger modules on every patch() call so importing
         # esm.models.esmc first and transformers.models.esm.modeling_esm later patches BOTH.
         newly_patched: list[str] = []
         existing_syms = set(self._patched_symbols)
         seen_classes: set[int] = set()
-        found_any = bool(self._active)
+        found_any = False
+        saw_explicit_api = False
 
-        for mod_name, cls_name in (
-            ("esm.models.esmc.layers", "EsmcTransformerStack"),
-            ("esm.layers.transformer_stack", "TransformerStack"),
-            ("transformers.models.esmc.modeling_esmc", "TransformerStack"),
-            ("transformers.models.esmc.modeling_esmc", "EsmcModel"),
-            ("transformers.models.esm.modeling_esm", "EsmEncoder"),
-            ("transformers.models.esm.modeling_esm", "EsmModel"),
-            ("esm.model.esm2", "ESM2"),
-        ):
-            try:
-                mod = importlib.import_module(mod_name)
-            except (ImportError, ModuleNotFoundError):
-                continue
-            cls = getattr(mod, cls_name, None)
-            if not isinstance(cls, type) or not hasattr(cls, "forward"):
-                continue
-            found_any = True
-            if id(cls) in seen_classes:
-                continue
-            seen_classes.add(id(cls))
-            sym = f"{mod_name}.{cls_name}.forward"
-            cur_owner = PATCH_MANAGER.get_owner(cls, "forward")
-            if cur_owner == self.name and sym in existing_syms:
-                continue
-            if cur_owner is not None and cur_owner != self.name:
-                # Avoid double-patching collision if another plugin already owns TransformerStack.
-                continue
+        # A later import can reveal new classes after an explicit install.
+        install_source = higher_patch_source(prev_source, eff_source)
+        with patch_source_scope(install_source), PATCH_MANAGER.transaction(self.name):
+            for mod_name, cls_name in (
+                ("esm.models.esmc.layers", "EsmcTransformerStack"),
+                ("esm.layers.transformer_stack", "TransformerStack"),
+                ("transformers.models.esmc.modeling_esmc", "TransformerStack"),
+                ("transformers.models.esmc.modeling_esmc", "EsmcModel"),
+                ("transformers.models.esm.modeling_esm", "EsmEncoder"),
+                ("transformers.models.esm.modeling_esm", "EsmModel"),
+                ("esm.model.esm2", "ESM2"),
+            ):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
+                    continue
+                found_any = True
+                if id(cls) in seen_classes:
+                    continue
+                seen_classes.add(id(cls))
+                sym = f"{mod_name}.{cls_name}.forward"
+                cur_owner = PATCH_MANAGER.get_owner(cls, "forward")
+                if cur_owner == self.name and sym in existing_syms:
+                    continue
+                if cur_owner is not None and cur_owner != self.name:
+                    # Avoid double-patching collision if another plugin already owns TransformerStack.
+                    continue
 
-            def _make_wrapper(orig_fn: Any) -> Any:
-                @functools.wraps(orig_fn)
-                def _cls_forward(inst: Any, *args: Any, **kwargs: Any) -> Any:
-                    if (
-                        inst not in _ORIGINAL_INST_FORWARDS
-                        and not is_instance_method_patched(inst, "forward")
-                        and detect_esmc_module(inst) is not None
-                    ):
-                        res = patch_module(inst)
-                        if res.active:
-                            with _STATE_LOCK:
-                                _AUTO_PATCHED_INSTANCES.add(inst)
-                            return inst.forward(*args, **kwargs)
-                    return orig_fn(inst, *args, **kwargs)
+                def _make_wrapper(
+                    orig_fn: Any,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
+                    @functools.wraps(orig_fn)
+                    def _cls_forward(inst: Any, *args: Any, **kwargs: Any) -> Any:
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
+                            return orig_fn(inst, *args, **kwargs)
+                        if (
+                            not is_instance_method_patched(inst, "forward")
+                            and detect_esmc_module(inst) is not None
+                        ):
+                            with patch_source_scope(cls_src):
+                                res = patch_module(inst)
+                            if res.active:
+                                with _STATE_LOCK:
+                                    _AUTO_PATCHED_INSTANCES.add(inst)
+                                return inst.forward(*args, **kwargs)
+                        return orig_fn(inst, *args, **kwargs)
 
-                return _cls_forward
+                    return _cls_forward
 
-            PATCH_MANAGER.patch_attr_with(
-                cls,
-                "forward",
-                _make_wrapper,
-                owner_plugin=self.name,
-                allow_same_owner=True,
-            )
-            if sym not in existing_syms:
-                self._patched_symbols.append(sym)
-                existing_syms.add(sym)
-            newly_patched.append(sym)
+                PATCH_MANAGER.patch_attr_with(
+                    cls,
+                    "forward",
+                    _make_wrapper,
+                    owner_plugin=self.name,
+                    allow_same_owner=True,
+                )
+                if sym not in existing_syms:
+                    self._patched_symbols.append(sym)
+                    existing_syms.add(sym)
+                newly_patched.append(sym)
 
-        # Also hook esm.models.esm3.ESM3 wrapper by lazily patching inst.transformer.
-        try:
-            esm3_mod = importlib.import_module("esm.models.esm3")
-            esm3_cls = getattr(esm3_mod, "ESM3", None)
-            if isinstance(esm3_cls, type) and hasattr(esm3_cls, "forward") and id(esm3_cls) not in seen_classes:
+            # Also hook esm.models.esm3.ESM3 wrapper by lazily patching inst.transformer.
+            esm3_cls, opted_out = resolve_candidate_class("esm.models.esm3", "ESM3")
+            saw_explicit_api = saw_explicit_api or opted_out
+            if esm3_cls is not None and id(esm3_cls) not in seen_classes:
                 found_any = True
                 seen_classes.add(id(esm3_cls))
                 sym = "esm.models.esm3.ESM3.forward"
@@ -6844,12 +6873,25 @@ class EsmcPlugin(UpstreamPlugin):
                 if not (cur_owner == self.name and sym in existing_syms) and (
                     cur_owner is None or cur_owner == self.name
                 ):
-                    def _make_esm3_wrapper(orig_esm3: Any) -> Any:
+                    def _make_esm3_wrapper(
+                        orig_esm3: Any,
+                        _cls_ref: weakref.ReferenceType[type] = weakref.ref(esm3_cls),
+                    ) -> Any:
                         @functools.wraps(orig_esm3)
                         def _esm3_forward(inst: Any, *args: Any, **kwargs: Any) -> Any:
                             tr = getattr(inst, "transformer", None)
-                            if tr is not None and tr not in _ORIGINAL_INST_FORWARDS and detect_esmc_module(tr) is not None:
-                                res = patch_module(tr)
+                            skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                            if skip or (
+                                tr is not None and is_autopatch_receiver_opted_out(tr, cls_src)
+                            ):
+                                return orig_esm3(inst, *args, **kwargs)
+                            if (
+                                tr is not None
+                                and not is_instance_method_patched(tr, "forward")
+                                and detect_esmc_module(tr) is not None
+                            ):
+                                with patch_source_scope(cls_src):
+                                    res = patch_module(tr)
                                 if res.active:
                                     with _STATE_LOCK:
                                         _AUTO_PATCHED_INSTANCES.add(tr)
@@ -6868,22 +6910,28 @@ class EsmcPlugin(UpstreamPlugin):
                         self._patched_symbols.append(sym)
                         existing_syms.add(sym)
                     newly_patched.append(sym)
-        except (ImportError, ModuleNotFoundError):
-            pass
 
-        if not found_any:
+        if not found_any and not already_active:
+            if saw_explicit_api:
+                return PatchResult(self.name, active=False, reason="explicit_api")
             reason = "esmc_or_esm2_not_installed"
             if strict:
                 raise RuntimeError(f"ESMC plugin unavailable: {reason}")
             return PatchResult(self.name, active=False, reason=reason)
-        if self._active and not newly_patched:
+        self._active = True
+        finalize_plugin_provenance(
+            self,
+            eff_source=eff_source,
+            prev_source=prev_source,
+            upgrading_source=upgrading_source,
+        )
+        if already_active and not newly_patched and not upgrading_source:
             return PatchResult(
                 self.name,
                 active=True,
                 reason="already_patched",
                 patched_symbols=tuple(self._patched_symbols),
             )
-        self._active = True
         return PatchResult(
             self.name,
             active=True,
@@ -6903,6 +6951,7 @@ class EsmcPlugin(UpstreamPlugin):
         with _STATE_LOCK:
             _SLAB_CACHE.clear()
         self._active = False
+        self._clear_patch_source()
         return PatchResult(self.name, active=False, reason="unpatched")
 
 

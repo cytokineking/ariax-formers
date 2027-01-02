@@ -830,3 +830,19 @@ def test_hopper_wide_default_off_stderr_prints_and_comment_scrub(
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
         for m in re.finditer(r"^\s*print\((.*?)\)\s*$", txt, flags=re.M | re.S):
             assert "file=sys.stderr" in m.group(1), (rel, m.group(0))
+
+
+def test_resolve_cuda_include_dirs_skips_usr_include(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from ariax_formers.torch import build as torch_build
+
+    custom_inc = tmp_path / "cuda" / "include"
+    custom_inc.mkdir(parents=True)
+    monkeypatch.setattr(torch_build, "_candidate_cuda_roots", lambda: [Path("/usr"), tmp_path / "cuda"])
+    monkeypatch.setattr(torch_build.os.path, "isdir", lambda p: str(p) in ("/usr/include", str(custom_inc)))
+    monkeypatch.setattr(torch_build.os.path, "realpath", lambda p: "/usr/include" if str(p) == "/usr/include" else str(p))
+
+    incs = torch_build._resolve_cuda_include_dirs(include_torch_cpp_ext=False)
+    assert "/usr/include" not in incs
+    assert str(custom_inc) in incs

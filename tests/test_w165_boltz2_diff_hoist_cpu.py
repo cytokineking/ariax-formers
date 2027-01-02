@@ -1672,6 +1672,115 @@ def test_w165b_mask_oracle_warmup_capture_hoist_continuity_and_invalidation(
         b2_plugin.unpatch_module(ad.dt)
 
 
+def test_w165b_mask_oracle_non_binary_inference_collision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed all-valid and non-binary inference masks with identical (mod_id, shape, dtype)
+    must poison the oracle entry so capture declines instead of reusing all_valid."""
+    capturing_state = {"active": False}
+    dt_fwd_calls: list[dict[str, Any]] = []
+    hoist_cache = dg.PairBiasHoistCache(max_entries=8, max_bytes=16 * 1024 * 1024)
+
+    class _CollisionDT(nn.Module):
+        def forward(
+            self,
+            a: torch.Tensor,
+            s: torch.Tensor,
+            z: torch.Tensor,
+            mask: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            return a if mask is None else a * mask.unsqueeze(-1)
+
+    dt = _CollisionDT().eval()
+    monkeypatch.setattr(b2_plugin, "_is_stream_capturing_device", lambda _d: capturing_state["active"])
+    monkeypatch.setattr(b2_plugin, "_is_tensor_stream_capturing", lambda _t: capturing_state["active"])
+    monkeypatch.setattr(b2_plugin, "_get_pair_bias_hoist_cache", lambda: hoist_cache)
+    monkeypatch.setattr(b2_plugin, "_resolve_cuda_arch_for_device", lambda _d: 120)
+    monkeypatch.setattr(b2_plugin, "_get_workspace", lambda _d: torch.empty(0, dtype=torch.uint8))
+    monkeypatch.setattr(b2_plugin, "_has_diff_precompute_op", lambda: False)
+    monkeypatch.setattr(b2_plugin, "_is_capturing_uncached", lambda *a, **kw: (False, ""))
+    monkeypatch.setattr(dg, "_is_cuda_stream_capturing", lambda: capturing_state["active"])
+    monkeypatch.setattr(
+        b2_plugin,
+        "_repack_boltz2_packed_bias",
+        lambda z_t, n_blocks, h_s: z_t.permute(0, 3, 1, 2).contiguous().reshape(n_blocks, h_s, z_t.shape[1], z_t.shape[2]),
+    )
+    monkeypatch.setattr(
+        b2_plugin,
+        "detect_diffusion_transformer_module",
+        lambda m, attn_mask_bias=-1e9: b2_plugin.DiffusionTransformerSpec(
+            n_blocks=1,
+            c_s=32,
+            c_s_cond=32,
+            c_z=4,
+            h_s=4,
+            d_s=8,
+            single_trans_hidden=64,
+            trans_factor=2,
+            eps_norm=1e-5,
+            attn_mask_bias=attn_mask_bias,
+            precomputed_bias=True,
+            has_q_bias=False,
+            has_go_bias=False,
+            is_double_gated=False,
+            has_qk_norm=False,
+            has_post_lnorm=False,
+        )
+        if isinstance(m, _CollisionDT)
+        else None,
+    )
+    monkeypatch.setattr(
+        TorchWeightSlabCache,
+        "get_or_build",
+        lambda self, *a, **kw: types.SimpleNamespace(slab=torch.zeros(16, dtype=torch.uint8)),
+    )
+    monkeypatch.setattr(
+        torch.ops.ariax_formers,
+        "diff_transformer_fwd",
+        lambda a_in, s_in, z_in, mask_in, *rest: (
+            dt_fwd_calls.append({"capturing": capturing_state["active"], "op_flags": int(rest[3])}),
+            (a_in * mask_in.unsqueeze(-1), torch.empty(0, dtype=torch.uint8)),
+        )[1],
+    )
+
+    orig_dt_reg: Any = __import__("weakref").WeakKeyDictionary()
+    assert b2_plugin.patch_diffusion_transformer_module(
+        dt, plugin_name="boltz2", orig_registry=orig_dt_reg
+    ).active
+    b2_plugin.reset_boltz2_receiver_diagnostics()
+    try:
+        a = torch.ones(2, 6, 32)
+        s = torch.zeros(2, 6, 32)
+        z = torch.full((1, 6, 6, 4), 2.0)
+        with torch.inference_mode():
+            m_valid = torch.ones(2, 6, dtype=torch.float32)
+            m_frac = torch.full((2, 6), 0.5, dtype=torch.float32)
+            oracle = dg._CaptureMaskOracle(mode="record")
+            with dg._capture_mask_oracle(oracle, mode="record"):
+                _ = dt(a, s, z, mask=m_valid)
+                _ = dt(a, s, z, mask=m_frac)
+            assert len(dt_fwd_calls) == 1
+            assert oracle.lookup(id(dt), tuple(m_valid.shape), m_valid.dtype) is None
+
+            capturing_state["active"] = True
+            try:
+                with dg._capture_mask_oracle(oracle, mode="lookup"):
+                    _ = dt(a, s, z, mask=m_valid)
+                    _ = dt(a, s, z, mask=m_frac)
+            finally:
+                capturing_state["active"] = False
+        cap_calls = [c for c in dt_fwd_calls if c["capturing"]]
+        assert len(cap_calls) == 0
+        assert (
+            b2_plugin.get_boltz2_receiver_diagnostics()["counts"].get(
+                "boltz2:diff_transformer_fwd:unclassified_mask_during_capture", 0
+            )
+            == 2
+        )
+    finally:
+        b2_plugin.unpatch_module(dt)
+
+
 def test_w165b_rollout_fast_path_skips_walks_and_revalidates_new_rollout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

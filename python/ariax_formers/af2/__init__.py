@@ -80,14 +80,69 @@ _EXPORTS: dict[str, tuple[str, ...]] = {
     ),
 }
 _MODULES: dict[str, str] = {name: module for module, names in _EXPORTS.items() for name in names}
+_HOOK_FILE = os.path.realpath(
+    os.path.join(os.path.dirname(os.path.dirname(__file__)), "_hook", "sitecustomize.py")
+)
+_YIELD_ATTR_PREFIXES = ("try_run_native_", "pack_model_", "pack_monomer_")
+_TRANSPARENT_CALLER_MODULES = frozenset(
+    {"contextlib", "importlib._bootstrap", "importlib._bootstrap_external"}
+)
+
+
+def _loaded_hook_modules() -> tuple[Any, ...]:
+    out: list[Any] = []
+    pkg_sc = sys.modules.get("ariax_formers._hook.sitecustomize")
+    if pkg_sc is not None:
+        out.append(pkg_sc)
+    top_sc = sys.modules.get("sitecustomize")
+    if top_sc is not None and top_sc is not pkg_sc:
+        mod_file = getattr(top_sc, "_THIS_FILE", None)
+        if isinstance(mod_file, str) and os.path.realpath(mod_file) == _HOOK_FILE:
+            out.append(top_sc)
+    return tuple(out)
+
+
+def _caller_is_internal(depth: int = 3) -> bool:
+    try:
+        frame = sys._getframe(depth)
+    except (AttributeError, ValueError):
+        return False
+    while frame is not None:
+        mod_name = str(frame.f_globals.get("__name__") or "")
+        if mod_name in _TRANSPARENT_CALLER_MODULES:
+            frame = frame.f_back
+            continue
+        return mod_name == "ariax_formers" or mod_name.startswith("ariax_formers.")
+    return False
+
+
+def _yield_af2_autopatch(reason: str) -> None:
+    """Suppress ``auto_pth`` AF2-family hooks on external Tier-1 AF2 entry points."""
+    hook_mods = _loaded_hook_modules()
+    if not hook_mods or _caller_is_internal():
+        return
+    for hook_mod in hook_mods:
+        is_auto_fn = getattr(hook_mod, "is_auto_patch_active", None)
+        if callable(is_auto_fn) and is_auto_fn():
+            return
+    for hook_mod in hook_mods:
+        suppress_fn = getattr(hook_mod, "suppress_autopatch", None)
+        if callable(suppress_fn):
+            suppress_fn(("af2",), unpatch=True, reason=reason)
 
 
 def __getattr__(name: str) -> Any:
     if name not in _MODULES:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    yields_autopatch = name == "ensure_trunk_registered" or name.startswith(_YIELD_ATTR_PREFIXES)
+    if yields_autopatch:
+        _yield_af2_autopatch(f"af2.{name}")
     module = importlib.import_module(f"ariax_formers.{_MODULES[name]}")
     value = getattr(module, name)
-    globals()[name] = value
+    # Caching a yielding export here would bypass the check after an internal
+    # lookup or a later deactivate(). The backing module keeps callable identity.
+    if not yields_autopatch:
+        globals()[name] = value
     return value
 
 
@@ -129,6 +184,7 @@ def prepare_host_slabs(
     ``(False, None, None, None)`` when inactive, ineligible, traced, or inside
     an existing slab trace scope.
     """
+    _yield_af2_autopatch("af2.prepare_host_slabs")
     if not isinstance(model_params, Mapping) or not model_params:
         return False, None, None, None
     from ariax_formers.plugins import _af2_common as common, _slab_cache as slab_cache
@@ -202,6 +258,7 @@ def prepare_pair_step_host_slabs(
     plugin_name: str = "af2",
 ) -> Any:
     """Pack and host-cache per-block Stage-1 pair-step weight slabs."""
+    _yield_af2_autopatch("af2.prepare_pair_step_host_slabs")
     from ariax_formers.plugins import _af2_common
 
     return _af2_common.get_or_pack_pair_step_slabs(
@@ -224,6 +281,7 @@ def slab_trace_scope(
     scope_key: object | None = None,
 ) -> Iterator[Any]:
     """Bind prepacked slabs, pair-step slabs, and extra-MSA emptiness proof inside a JAX trace."""
+    _yield_af2_autopatch("af2.slab_trace_scope")
     if slabs is None:
         yield None
         return
@@ -445,6 +503,7 @@ def create_runtime(
     options: Mapping[str, Any] | None = None,
 ) -> Af2Runtime:
     """Select backend and precision once before tracing; optional *options* configure TPU policy."""
+    _yield_af2_autopatch("af2.create_runtime")
     if bindings is not None and not isinstance(bindings, Af2ModelBindings):
         raise TypeError("bindings must be an Af2ModelBindings instance")
     if reference or not cuda_env.fast_kernels_enabled():

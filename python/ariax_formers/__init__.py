@@ -16,7 +16,7 @@ import os
 import sys
 from typing import Any, Iterator
 
-__version__ = "1.1.2"
+__version__ = "1.1.3"
 
 _AUTOTUNER_EXPORTS = frozenset(
     {
@@ -166,6 +166,39 @@ def _run_activation(
         name for name, st in plugins.status_report().items() if st.get("active", False)
     }
 
+    _PLUGIN_CONFIG_ATTRS = (
+        "_enable_frozen_bwd",
+        "_precision_mode",
+        "_allow_inference_cache",
+        "_enable_cudagraph",
+    )
+    prev_plugin_state: dict[str, tuple[str | None, dict[str, Any]]] = {}
+    for name in prev_active:
+        try:
+            p = plugins.get_plugin(name)
+        except Exception:
+            continue
+        cfg_snap = {a: getattr(p, a) for a in _PLUGIN_CONFIG_ATTRS if hasattr(p, a)}
+        prev_plugin_state[name] = (getattr(p, "_patch_source", None), cfg_snap)
+    pm_mod = sys.modules.get("ariax_formers.core.patch_manager")
+    pm = getattr(pm_mod, "PATCH_MANAGER", None) if pm_mod is not None else None
+    prev_pm_sources = (
+        pm.snapshot_record_sources(prev_active)
+        if (pm is not None and prev_active and hasattr(pm, "snapshot_record_sources"))
+        else []
+    )
+    pre_finders: list[tuple[int, Any, Any, bool, Any]] = [
+        (
+            idx,
+            f,
+            getattr(f, "_source", None),
+            bool(getattr(f, "_removed", False)),
+            getattr(f, "_atexit_cb", None),
+        )
+        for idx, f in enumerate(sys.meta_path)
+        if type(f).__name__ == "_AriaxAutoPatchFinder"
+    ]
+
     installed_finder: Any = None
     hook_mod: Any = None
     newly_installed: list[str] = []
@@ -213,6 +246,40 @@ def _run_activation(
         if installed_finder is not None and hook_mod is not None:
             try:
                 hook_mod.remove_lazy_hooks(installed_finder)
+            except Exception:
+                pass
+        for idx, f, prev_source, prev_removed, prev_atexit_cb in pre_finders:
+            try:
+                if prev_source is not None:
+                    f._source = prev_source
+                f._removed = prev_removed
+                if f not in sys.meta_path:
+                    sys.meta_path.insert(min(idx, len(sys.meta_path)), f)
+                if (
+                    not prev_removed
+                    and prev_atexit_cb is not None
+                    and getattr(f, "_atexit_cb", None) is None
+                    and getattr(f, "_strict", False)
+                    and getattr(f, "_explicit_targets", None)
+                ):
+                    reg = getattr(f, "_register_strict_atexit", None)
+                    if callable(reg):
+                        reg()
+            except Exception:
+                pass
+        for name, (prev_src, cfg_snap) in prev_plugin_state.items():
+            try:
+                p = plugins.get_plugin(name)
+                if getattr(p, "active", False):
+                    if hasattr(p, "_patch_source"):
+                        p._patch_source = prev_src
+                    for attr, val in cfg_snap.items():
+                        setattr(p, attr, val)
+            except Exception:
+                pass
+        if prev_pm_sources and pm is not None and hasattr(pm, "restore_record_sources"):
+            try:
+                pm.restore_record_sources(prev_pm_sources)
             except Exception:
                 pass
         _restore_env_snapshot(prev_env)
@@ -268,6 +335,7 @@ def _run_activation(
             targets=eff_targets,
             strict=bool(strict),
             default_auto=(eff_targets is None),
+            source="explicit",
         )
 
         ordered_names = list(plugins.list_plugins())
@@ -386,6 +454,40 @@ def accelerated(
         rollback()
 
 
+def disable_autopatch(*targets: str, unpatch: bool = True) -> dict[str, Any]:
+    """Suppress the zero-touch ``.pth`` autoloader globally or for selected targets.
+
+    Never disables ``ariax-accel`` (``launcher_accel``) or explicit ``activate()`` hooks.
+    When *unpatch* is True and ``ariax_formers.plugins`` is already loaded, active
+    targeted plugins whose recorded provenance is ``'auto_pth'`` are cleanly unpatched.
+    Performs zero eager ``jax``, ``torch``, or ``numpy`` imports.
+    """
+    hook_file = os.path.realpath(
+        os.path.join(os.path.dirname(__file__), "_hook", "sitecustomize.py")
+    )
+    hook_mod = importlib.import_module("ariax_formers._hook.sitecustomize")
+    result = hook_mod.suppress_autopatch(
+        targets or None,
+        unpatch=unpatch,
+        reason="disable_autopatch",
+    )
+    top_sc = sys.modules.get("sitecustomize")
+    if top_sc is not None and top_sc is not hook_mod:
+        mod_this_file = getattr(top_sc, "_THIS_FILE", None)
+        suppress_fn = getattr(top_sc, "suppress_autopatch", None)
+        if (
+            isinstance(mod_this_file, str)
+            and os.path.realpath(mod_this_file) == hook_file
+            and callable(suppress_fn)
+        ):
+            suppress_fn(
+                targets or None,
+                unpatch=unpatch,
+                reason="disable_autopatch",
+            )
+    return result
+
+
 def deactivate() -> dict[str, Any]:
     """Unpatch active plugins and detach any installed lazy ``sys.meta_path`` import hooks.
 
@@ -403,6 +505,9 @@ def deactivate() -> dict[str, Any]:
             mod_this_file = getattr(hook_mod, "_THIS_FILE", None)
             if not isinstance(mod_this_file, str) or os.path.realpath(mod_this_file) != hook_file:
                 continue
+        reset_fn = getattr(hook_mod, "reset_autopatch_suppression", None)
+        if callable(reset_fn):
+            reset_fn()
         finder_cls = getattr(hook_mod, "_AriaxAutoPatchFinder", None)
         remove_fn = getattr(hook_mod, "remove_lazy_hooks", None)
         if not callable(remove_fn) or finder_cls is None:
@@ -531,6 +636,7 @@ __all__ = [
     "activate",
     "af2",
     "deactivate",
+    "disable_autopatch",
     "get_status",
     "list_plugins",
     "patch_all",

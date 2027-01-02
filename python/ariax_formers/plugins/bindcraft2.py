@@ -6,8 +6,9 @@ from __future__ import annotations
 import importlib
 import sys
 
-from ariax_formers.core import backends as afm_backends, env as afm_env
-from ariax_formers.plugins import PatchResult, register_plugin
+from ariax_formers.core import backends as afm_backends
+from ariax_formers.core.patch_manager import PATCH_MANAGER
+from ariax_formers.plugins import PatchResult, register_plugin, should_skip_candidate_module
 from ariax_formers.plugins._af2_common import Af2PatchPlugin
 
 
@@ -41,22 +42,30 @@ class BindCraft2Plugin(Af2PatchPlugin):
     )
 
     def patch(self, *, strict: bool = False, allow_import: bool = False) -> PatchResult:
-        if afm_env.package_uses_explicit_api(self.root_package):
-            return PatchResult(self.name, active=False, reason="explicit_api")
-        if allow_import and sys.modules.get(self.root_package) is None:
-            try:
-                importlib.import_module(self.root_package)
-            except ImportError:
-                pass
-            if afm_env.package_uses_explicit_api(self.root_package):
+        with PATCH_MANAGER.install_guard(self.name) as entered:
+            if not entered:
+                return PatchResult(
+                    self.name,
+                    active=bool(self._active),
+                    reason="already_patched" if self._active else "installing",
+                    patched_symbols=tuple(self._patched_symbols),
+                )
+            if should_skip_candidate_module(self.root_package):
                 return PatchResult(self.name, active=False, reason="explicit_api")
-        if not allow_import and not _is_bindcraft_loaded():
-            return PatchResult(self.name, active=False, reason="bindcraft_not_loaded")
-        bname = afm_backends.configured_backend()
-        yield_host, yield_reason = afm_backends.host_native_accel_detected(self.name, bname)
-        if yield_host:
-            return PatchResult(self.name, active=False, reason=f"yielded_to_host:{yield_reason}")
-        return super().patch(strict=strict, allow_bindcraft=allow_import)
+            if allow_import and sys.modules.get(self.root_package) is None:
+                try:
+                    importlib.import_module(self.root_package)
+                except ImportError:
+                    pass
+                if should_skip_candidate_module(self.root_package):
+                    return PatchResult(self.name, active=False, reason="explicit_api")
+            if not allow_import and not _is_bindcraft_loaded():
+                return PatchResult(self.name, active=False, reason="bindcraft_not_loaded")
+            bname = afm_backends.configured_backend()
+            yield_host, yield_reason = afm_backends.host_native_accel_detected(self.name, bname)
+            if yield_host:
+                return PatchResult(self.name, active=False, reason=f"yielded_to_host:{yield_reason}")
+            return self._patch_inner(strict=strict, allow_bindcraft=allow_import)
 
 
 PLUGIN = register_plugin(BindCraft2Plugin())

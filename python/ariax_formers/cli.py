@@ -31,7 +31,8 @@ _AUTOLOAD_PTH_HEADER_LINES: tuple[str, ...] = (
 )
 
 
-def _build_autoload_pth_inner(parent_str: str | None = None) -> str:
+def _build_legacy_autoload_pth_inner(parent_str: str | None = None) -> str:
+    """Exact v1.1.2 ``.pth`` body retained for backward-compatible recognition."""
     if parent_str is None:
         return (
             "try:\n"
@@ -43,9 +44,6 @@ def _build_autoload_pth_inner(parent_str: str | None = None) -> str:
             "except Exception:\n"
             " pass"
         )
-    # Note: keep the .pth entry on a single `import ...` line for CPython
-    # site.addpackage, executing inside an isolated dict so PEP 420 / startup
-    # issues are safely ignored without crashing Python startup.
     return (
         "try:\n"
         " import os, sys, importlib.util\n"
@@ -62,6 +60,42 @@ def _build_autoload_pth_inner(parent_str: str | None = None) -> str:
         '    _s = None\n'
         "  if _s is not None:\n"
         '   __import__("ariax_formers._hook.sitecustomize", fromlist=["install_lazy_hooks"]).install_lazy_hooks(default_auto=True)\n'
+        "except Exception:\n"
+        " pass"
+    )
+
+
+def _build_autoload_pth_inner(parent_str: str | None = None) -> str:
+    if parent_str is None:
+        return (
+            "try:\n"
+            " import os, importlib.util\n"
+            ' if os.environ.get("AFM_DISABLE", "").strip().lower() not in ("1", "true", "yes", "on") and os.environ.get("AFM_AUTOLOAD", "").strip().lower() not in ("0", "false", "no", "off"):\n'
+            '  _s = importlib.util.find_spec("ariax_formers._hook.sitecustomize") if importlib.util.find_spec("ariax_formers") is not None else None\n'
+            "  if _s is not None:\n"
+            '   __import__("ariax_formers._hook.sitecustomize", fromlist=["install_lazy_hooks"]).install_lazy_hooks(default_auto=True, source="auto_pth")\n'
+            "except Exception:\n"
+            " pass"
+        )
+    # Note: keep the .pth entry on a single `import ...` line for CPython
+    # site.addpackage, executing inside an isolated dict so PEP 420 / startup
+    # issues are safely ignored without crashing Python startup.
+    return (
+        "try:\n"
+        " import os, sys, importlib.util\n"
+        ' if os.environ.get("AFM_DISABLE", "").strip().lower() not in ("1", "true", "yes", "on") and os.environ.get("AFM_AUTOLOAD", "").strip().lower() not in ("0", "false", "no", "off"):\n'
+        '  try:\n'
+        '   _s = importlib.util.find_spec("ariax_formers._hook.sitecustomize")\n'
+        '  except ModuleNotFoundError:\n'
+        '   _s = None\n'
+        f'  if _s is None and {parent_str!r} not in sys.path and os.path.isdir(os.path.join({parent_str!r}, "ariax_formers")):\n'
+        f"   sys.path.append({parent_str!r})\n"
+        '   try:\n'
+        '    _s = importlib.util.find_spec("ariax_formers._hook.sitecustomize")\n'
+        '   except ModuleNotFoundError:\n'
+        '    _s = None\n'
+        "  if _s is not None:\n"
+        '   __import__("ariax_formers._hook.sitecustomize", fromlist=["install_lazy_hooks"]).install_lazy_hooks(default_auto=True, source="auto_pth")\n'
         "except Exception:\n"
         " pass"
     )
@@ -172,10 +206,13 @@ def _extract_managed_pth_exec(line: str, *, filename: str = "<pth>") -> tuple[bo
         ast.parse(inner_src, filename=filename, mode="exec")
     except SyntaxError:
         return False, None, True
-    if inner_src == _build_autoload_pth_inner(None):
+    if inner_src in (_build_autoload_pth_inner(None), _build_legacy_autoload_pth_inner(None)):
         return True, None, False
     cand_parent = _extract_embedded_parent(inner_src)
-    if cand_parent is not None and inner_src == _build_autoload_pth_inner(cand_parent):
+    if cand_parent is not None and inner_src in (
+        _build_autoload_pth_inner(cand_parent),
+        _build_legacy_autoload_pth_inner(cand_parent),
+    ):
         return True, cand_parent, False
     return False, None, False
 

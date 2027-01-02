@@ -142,6 +142,18 @@ def is_disabled() -> bool:
     return get_env_bool("AFM_DISABLE", default=False)
 
 
+def autoload_enabled() -> bool:
+    """Return whether zero-touch ``.pth`` autoloading is enabled (default: ``True``).
+
+    Returns ``False`` when ``AFM_DISABLE=1`` or ``AFM_AUTOLOAD`` is explicitly falsy
+    (``0``, ``false``, ``no``, ``off``). Explicit ``ariax-accel`` and
+    ``ariax_formers.activate()`` only obey :func:`is_disabled`.
+    """
+    if is_disabled():
+        return False
+    return get_env_bool("AFM_AUTOLOAD", default=True)
+
+
 def native_trunk_enabled() -> bool:
     """Master enable switch for the native CUDA trunk (default: enabled)."""
     if is_disabled():

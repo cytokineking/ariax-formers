@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from ariax_formers.core import env as afm_env
-from ariax_formers.plugins import PatchResult, get_plugin, register_plugin
+from ariax_formers.plugins import PatchResult, get_plugin, register_plugin, should_skip_candidate_module
 from ariax_formers.plugins._af2_common import Af2PatchPlugin, is_module_available, strict_mode
 
 
@@ -49,13 +49,13 @@ class AlphaFold2Plugin(Af2PatchPlugin):
         has_af = is_module_available("alphafold")
         has_mber = is_module_available("mber")
         cf_active = self._colabfold_active()
-        af_explicit = afm_env.package_uses_explicit_api("alphafold")
-        mber_explicit = afm_env.package_uses_explicit_api("mber")
+        af_explicit = should_skip_candidate_module("alphafold")
+        mber_explicit = should_skip_candidate_module("mber")
 
         if cf_active and not has_mber:
             return PatchResult(self.name, active=False, reason="superseded_by_colabfold")
         if not has_af and not has_mber:
-            if af_explicit:
+            if af_explicit or mber_explicit:
                 return PatchResult(self.name, active=False, reason="explicit_api")
             msg = "package_not_installed"
             if strict_mode(strict):
@@ -68,15 +68,15 @@ class AlphaFold2Plugin(Af2PatchPlugin):
             return PatchResult(self.name, active=False, reason=reason)
         return None
 
-    def _apply_seams(self, *, strict: bool, allow_bindcraft: bool = False) -> None:
+    def _apply_seams(self, *, strict: bool, allow_bindcraft: bool = False) -> bool:
         can_af = (
             is_module_available("alphafold")
             and not self._colabfold_active()
-            and not afm_env.package_uses_explicit_api("alphafold")
+            and not should_skip_candidate_module("alphafold")
         )
         can_mber = (
             is_module_available("mber")
-            and not afm_env.package_uses_explicit_api("mber")
+            and not should_skip_candidate_module("mber")
         )
         outer = self.outer_model_module if can_af else ""
         extra = tuple(
@@ -91,7 +91,7 @@ class AlphaFold2Plugin(Af2PatchPlugin):
             m for m in self.folding_module_names
             if (can_mber if m.startswith("mber.") else can_af)
         )
-        self._apply_seams_for(
+        return self._apply_seams_for(
             outer_model_module=outer,
             extra_outer_hooks=extra,
             module_names=mods,

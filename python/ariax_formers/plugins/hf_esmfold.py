@@ -23,6 +23,7 @@ Implements:
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
 import copy
 import dataclasses
 from dataclasses import dataclass
@@ -46,15 +47,28 @@ from ariax_formers.core.contract import (
 from ariax_formers.core.env import native_trunk_enabled
 from ariax_formers.core.patch_manager import (
     PATCH_MANAGER,
+    current_patch_source,
+    higher_patch_source,
+    get_instance_patch_owner,
+    is_instance_method_patched,
     patch_instance_method,
-    unpatch_all_instance_methods,
+    patch_source_scope,
     unpatch_instance_method,
 )
 from ariax_formers.plugins import (
     PatchResult,
     UpstreamPlugin,
-    check_plugin_backend_eligibility,
     register_plugin,
+    should_skip_candidate_module,
+)
+from ariax_formers.plugins._patch_helpers import (
+    begin_plugin_config_upgrade,
+    can_fallback_restore_forward,
+    finalize_plugin_provenance,
+    guarded_plugin_patch,
+    promote_autopth_instance,
+    refresh_lazy_plugin_instances,
+    should_skip_lazy_autopatch,
 )
 from ariax_formers.plugins.boltz2 import (
     _autograd_active,
@@ -73,6 +87,7 @@ from ariax_formers.plugins.boltz2 import (
 
 _ORIGINAL_INST_FORWARDS: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 _ORIGINAL_SUB_FORWARDS: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
+_AUTO_PATCHED_INSTANCES: weakref.WeakSet[Any] = weakref.WeakSet()
 _torch_ops: Any = None
 _wc_module_weight_epoch: Any = None
 _wc_safe_version: Any = None
@@ -627,7 +642,12 @@ def _patch_block(blk: Any, *, cache: Any | None = None, precision_mode: str = "e
     from ariax_formers.torch.build import detect_cuda_arch_id
 
     if blk in _ORIGINAL_INST_FORWARDS:
-        return PatchResult("hf_esmfold", active=True, reason="already_patched", patched_symbols=(f"{type(blk).__name__}.forward",))
+        if is_instance_method_patched(blk, "forward", owner_plugin="hf_esmfold"):
+            if not promote_autopth_instance(blk, "hf_esmfold", unpatch_fn=_unpatch_block):
+                return PatchResult("hf_esmfold", active=True, reason="already_patched", patched_symbols=(f"{type(blk).__name__}.forward",))
+        else:
+            _ORIGINAL_INST_FORWARDS.pop(blk, None)
+            _ORIGINAL_SUB_FORWARDS.pop(blk, None)
     spec = detect_hf_esmfold_block(blk)
     if spec is None:
         return PatchResult("hf_esmfold", active=False, reason="block_signature_mismatch")
@@ -767,14 +787,25 @@ def _unpatch_block(blk: Any) -> None:
     orig_blk = _ORIGINAL_INST_FORWARDS.pop(blk, None)
     orig_subs = _ORIGINAL_SUB_FORWARDS.pop(blk, None)
     restored_blk = unpatch_instance_method(blk, "forward", "hf_esmfold")
-    if not restored_blk and orig_blk is not None:
+    if (
+        not restored_blk
+        and orig_blk is not None
+        and not is_instance_method_patched(blk, "forward")
+        and can_fallback_restore_forward(blk, "hf_esmfold")
+    ):
         _restore_orig_forward(blk, orig_blk)
     for sub_name in ("tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", "mlp_pair"):
         sub = getattr(blk, sub_name, None)
         if sub is None:
             continue
         restored_sub = unpatch_instance_method(sub, "forward", "hf_esmfold")
-        if not restored_sub and orig_subs is not None and sub_name in orig_subs:
+        if (
+            not restored_sub
+            and orig_subs is not None
+            and sub_name in orig_subs
+            and not is_instance_method_patched(sub, "forward")
+            and can_fallback_restore_forward(sub, "hf_esmfold")
+        ):
             _restore_orig_forward(sub, orig_subs[sub_name])
     try:
         from ariax_formers.torch.weight_cache import GLOBAL_TORCH_SLAB_CACHE
@@ -807,12 +838,22 @@ def patch_module(
         )
 
     if mod in _ORIGINAL_INST_FORWARDS:
-        return PatchResult(
-            "hf_esmfold",
-            active=True,
-            reason="already_patched",
-            patched_symbols=(f"{type(mod).__name__}.forward",),
-        )
+        if is_instance_method_patched(mod, "forward", owner_plugin="hf_esmfold"):
+            if not promote_autopth_instance(
+                mod,
+                "hf_esmfold",
+                auto_instances=_AUTO_PATCHED_INSTANCES,
+                lock=_ESM2_CACHE_LOCK,
+                unpatch_fn=unpatch_module,
+            ):
+                return PatchResult(
+                    "hf_esmfold",
+                    active=True,
+                    reason="already_patched",
+                    patched_symbols=(f"{type(mod).__name__}.forward",),
+                )
+        else:
+            _ORIGINAL_INST_FORWARDS.pop(mod, None)
 
     trunk_spec = detect_hf_esmfold_trunk(mod)
     if trunk_spec is None:
@@ -2243,12 +2284,14 @@ def accelerate_hf_esm2(
             raise ValueError(f"Module {type(model).__name__} has no HF EsmEncoder")
         return PatchResult("hf_esm2", active=False, reason="encoder_not_found")
     if encoder in _ORIGINAL_INST_FORWARDS:
-        return PatchResult(
-            "hf_esm2",
-            active=True,
-            reason="already_patched",
-            patched_symbols=(f"{type(encoder).__name__}.forward",),
-        )
+        if is_instance_method_patched(encoder, "forward", owner_plugin="hf_esm2"):
+            return PatchResult(
+                "hf_esm2",
+                active=True,
+                reason="already_patched",
+                patched_symbols=(f"{type(encoder).__name__}.forward",),
+            )
+        _ORIGINAL_INST_FORWARDS.pop(encoder, None)
     spec = detect_hf_esm2_encoder(model)
     if spec is None:
         if strict:
@@ -2693,7 +2736,12 @@ def unpatch_module(mod: Any) -> PatchResult:
     if enc is not None and enc in _ORIGINAL_INST_FORWARDS:
         orig_enc = _ORIGINAL_INST_FORWARDS.pop(enc, None)
         restored_enc = unpatch_instance_method(enc, "forward", "hf_esm2")
-        if not restored_enc and orig_enc is not None:
+        if (
+            not restored_enc
+            and orig_enc is not None
+            and not is_instance_method_patched(enc, "forward")
+            and can_fallback_restore_forward(enc, "hf_esm2")
+        ):
             _restore_orig_forward(enc, orig_enc)
         pre_handle = _ESM2_PRE_LOAD_HOOK_HANDLES.pop(enc, None)
         if pre_handle is not None:
@@ -2720,11 +2768,21 @@ def unpatch_module(mod: Any) -> PatchResult:
         return PatchResult("hf_esm2", active=False, reason="unpatched")
 
     orig = _ORIGINAL_INST_FORWARDS.pop(mod, None)
+    with _ESM2_CACHE_LOCK:
+        _AUTO_PATCHED_INSTANCES.discard(mod)
     restored = unpatch_instance_method(mod, "forward", "hf_esmfold")
     if orig is None and not restored:
         return PatchResult("hf_esmfold", active=False, reason="not_patched")
-    if not restored and orig is not None:
+    fwd_still_patched = is_instance_method_patched(mod, "forward")
+    if (
+        not restored
+        and orig is not None
+        and not fwd_still_patched
+        and can_fallback_restore_forward(mod, "hf_esmfold")
+    ):
         _restore_orig_forward(mod, orig)
+    if not restored and fwd_still_patched:
+        return PatchResult("hf_esmfold", active=False, reason="owned_by_other_plugin")
     blocks = getattr(mod, "blocks", None)
     if blocks is not None:
         for blk in blocks:
@@ -2744,73 +2802,159 @@ class HFEsmFoldPlugin(UpstreamPlugin):
 
     def __init__(self) -> None:
         super().__init__()
+        self._enable_cudagraph = True
 
+    @guarded_plugin_patch
     def patch(self, *, strict: bool = False, enable_cudagraph: bool = True) -> PatchResult:
-        if not native_trunk_enabled():
-            return PatchResult(self.name, active=False, reason="disabled_by_env")
-        inelig = check_plugin_backend_eligibility(self.name, strict=strict)
-        if inelig is not None:
-            return inelig
-        if self._active:
+        eff_source = current_patch_source()
+        already_active = self._active
+        prev_source, upgrading_source, should_apply_config = begin_plugin_config_upgrade(
+            self, eff_source=eff_source, already_active=already_active
+        )
+        prev_cg = self._enable_cudagraph
+        if should_apply_config:
+            self._enable_cudagraph = bool(enable_cudagraph)
+        config_changed = already_active and should_apply_config and (
+            self._enable_cudagraph != prev_cg
+        )
+
+        def _cleanup(inst: Any) -> None:
+            _ORIGINAL_INST_FORWARDS.pop(inst, None)
+            _ORIGINAL_SUB_FORWARDS.pop(inst, None)
+            with _ESM2_CACHE_LOCK:
+                _TRUNK_GRAPH_CACHES.pop(inst, None)
+
+        def _finalize() -> None:
+            finalize_plugin_provenance(
+                self,
+                eff_source=eff_source,
+                prev_source=prev_source,
+                upgrading_source=upgrading_source,
+                config_changed=config_changed,
+                refresh_fn=lambda **kw: refresh_lazy_plugin_instances(
+                    self.name,
+                    auto_instances=_AUTO_PATCHED_INSTANCES,
+                    lock=_ESM2_CACHE_LOCK,
+                    extra_registries=(_ORIGINAL_INST_FORWARDS,),
+                    unpatch_fn=unpatch_module,
+                    cleanup_autopth=_cleanup,
+                    **kw,
+                ),
+                detail=f"enable_cudagraph={self._enable_cudagraph}",
+            )
+
+        if should_skip_candidate_module("transformers.models.esm.modeling_esmfold"):
+            if not already_active:
+                return PatchResult(self.name, active=False, reason="explicit_api")
+            _finalize()
             return PatchResult(
                 self.name,
                 active=True,
-                reason="already_patched",
+                reason="patched" if (upgrading_source or config_changed) else "already_patched",
                 patched_symbols=tuple(self._patched_symbols),
             )
 
         try:
             mod = importlib.import_module("transformers.models.esm.modeling_esmfold")
         except (ImportError, ModuleNotFoundError):
+            if already_active:
+                _finalize()
+                return PatchResult(
+                    self.name,
+                    active=True,
+                    reason="patched" if (upgrading_source or config_changed) else "already_patched",
+                    patched_symbols=tuple(self._patched_symbols),
+                )
             reason = "transformers_esmfold_not_installed"
             if strict:
                 raise RuntimeError(f"HF ESMFold plugin unavailable: {reason}")
             return PatchResult(self.name, active=False, reason=reason)
 
         patched: list[str] = []
+        saw_explicit_api = False
         trunk_cls = getattr(mod, "EsmFoldingTrunk", None)
         if isinstance(trunk_cls, type) and hasattr(trunk_cls, "forward"):
-            cur_owner = PATCH_MANAGER.get_owner(trunk_cls, "forward")
-            if cur_owner is None or cur_owner == self.name:
-                def _make_trunk_cls_fwd(orig: Any) -> Any:
-                    @functools.wraps(orig)
-                    def _trunk_cls_fwd(inst: Any, *args: Any, **kwargs: Any) -> Any:
-                        if detect_hf_esmfold_trunk(inst) is not None and inst not in _ORIGINAL_INST_FORWARDS:
-                            patch_module(inst, enable_cudagraph=enable_cudagraph)
-                            return inst.forward(*args, **kwargs)
-                        return orig(inst, *args, **kwargs)
+            if should_skip_candidate_module(
+                "transformers.models.esm.modeling_esmfold", target_cls=trunk_cls
+            ):
+                saw_explicit_api = True
+            else:
+                cur_owner = PATCH_MANAGER.get_owner(trunk_cls, "forward")
+                sym = "transformers.models.esm.modeling_esmfold.EsmFoldingTrunk.forward"
+                if cur_owner is None or (cur_owner == self.name and sym not in self._patched_symbols):
+                    def _make_trunk_cls_fwd(
+                        orig: Any,
+                        _cls_ref: weakref.ReferenceType[type] = weakref.ref(trunk_cls),
+                    ) -> Any:
+                        @functools.wraps(orig)
+                        def _trunk_cls_fwd(inst: Any, *args: Any, **kwargs: Any) -> Any:
+                            skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                            if skip:
+                                return orig(inst, *args, **kwargs)
+                            if (
+                                detect_hf_esmfold_trunk(inst) is not None
+                                and not is_instance_method_patched(inst, "forward")
+                            ):
+                                with patch_source_scope(cls_src):
+                                    res = patch_module(inst, enable_cudagraph=self._enable_cudagraph)
+                                if res.active:
+                                    with _ESM2_CACHE_LOCK:
+                                        _AUTO_PATCHED_INSTANCES.add(inst)
+                                    return inst.forward(*args, **kwargs)
+                            return orig(inst, *args, **kwargs)
 
-                    return _trunk_cls_fwd
+                        return _trunk_cls_fwd
 
-                PATCH_MANAGER.patch_attr_with(
-                    trunk_cls,
-                    "forward",
-                    _make_trunk_cls_fwd,
-                    owner_plugin=self.name,
-                    allow_same_owner=True,
-                )
-                patched.append("transformers.models.esm.modeling_esmfold.EsmFoldingTrunk.forward")
+                    PATCH_MANAGER.patch_attr_with(
+                        trunk_cls,
+                        "forward",
+                        _make_trunk_cls_fwd,
+                        owner_plugin=self.name,
+                        allow_same_owner=True,
+                        source=higher_patch_source(prev_source, eff_source),
+                    )
+                    if sym not in self._patched_symbols:
+                        self._patched_symbols.append(sym)
+                    patched.append(sym)
 
-        if not patched:
+        if not patched and not already_active:
+            if saw_explicit_api:
+                return PatchResult(self.name, active=False, reason="explicit_api")
             reason = "esmfold_trunk_class_missing"
             if strict:
                 raise RuntimeError(f"HF ESMFold plugin unavailable: {reason}")
             return PatchResult(self.name, active=False, reason=reason)
 
-        self._patched_symbols = patched
         self._active = True
+        _finalize()
+        if already_active:
+            return PatchResult(
+                self.name,
+                active=True,
+                reason="patched" if (patched or upgrading_source or config_changed) else "already_patched",
+                patched_symbols=tuple(self._patched_symbols),
+            )
         return PatchResult(self.name, active=True, reason="patched", patched_symbols=tuple(patched))
 
     def unpatch(self) -> PatchResult:
-        unpatch_all_instance_methods(self.name)
+        with _ESM2_CACHE_LOCK:
+            candidates = list(_AUTO_PATCHED_INSTANCES)
+            _AUTO_PATCHED_INSTANCES.clear()
+        for inst in candidates:
+            if get_instance_patch_owner(inst, "forward") == "hf_esm2":
+                continue
+            unpatch_module(inst)
         PATCH_MANAGER.unpatch_plugin(self.name)
         with _ESM2_CACHE_LOCK:
-            _TRUNK_GRAPH_CACHES.clear()
-            _ESM2_FAST_PLANS.clear()
-        _ORIGINAL_INST_FORWARDS.clear()
-        _ORIGINAL_SUB_FORWARDS.clear()
+            for inst in list(_TRUNK_GRAPH_CACHES.keys()):
+                if not is_instance_method_patched(inst, "forward"):
+                    _TRUNK_GRAPH_CACHES.pop(inst, None)
+        for blk in list(_ORIGINAL_SUB_FORWARDS.keys()):
+            if not is_instance_method_patched(blk, "forward"):
+                _ORIGINAL_SUB_FORWARDS.pop(blk, None)
         self._patched_symbols.clear()
         self._active = False
+        self._clear_patch_source()
         return PatchResult(self.name, active=False, reason="unpatched")
 
 

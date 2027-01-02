@@ -1,6 +1,6 @@
 # Hardware Capabilities Matrix
 
-> **Version:** `ariax-formers v1.1.2` · **License:** `LicenseRef-AriaxBio-SAL-1.2`
+> **Version:** `ariax-formers v1.1.3` · **License:** `LicenseRef-AriaxBio-SAL-1.2`
 
 Use this guide to choose the right machine for structure prediction, binder design, or protein language modeling. Through standard hooks and plugins, any unsupported chip, model, or shape **fails open cleanly** to stock PyTorch or JAX without crashing.
 
@@ -45,7 +45,7 @@ Use this guide to choose the right machine for structure prediction, binder desi
 | **Sparse kNN / Edge-Attention / Reduce** | PyTorch | Certified (`F+B`) | Certified (`F+B`) | Certified (`F+B`) | Preview | Planned | Fail-open | Default-on MPS (`F` + `F+B` ops) | Fail-open |
 | **All-Atom `F+B` & Ecosystem (`RF3`/`RFD4`/`Mol-1`/`ProMera-2`/`BioEmu2`/`Chai-1`)** | PyTorch | Kernel-verified | Kernel-verified | Kernel-verified | Preview | Planned | Fail-open | Default-on MPS (op/shape-dependent) | Fail-open |
 
-### Non-CUDA Backend Notes (`v1.1.2`)
+### Non-CUDA Backend Notes (`v1.1.3`)
 
 - **Apple Silicon PyTorch MPS:** Default-on under `AFM_BACKEND=auto` across all 17 PyTorch plugins (opt out via `AFM_MPS=0`, `AFM_BACKEND=cpu`, or `AFM_DISABLE=1`). Structural `convert()` on MPS is inference-only for general models (rejecting training and direct `pack_ref_slab()` calls), with frozen-weight differentiable `ESMFold2` `C_z=256` pair-only `F+B` (checkpointed native Metal backward kernels) and chunk-checkpointed frozen-weight `ESMC` `F+B` enabled (`ariax_formers.torch.MPS_AUTOGRAD_SUPPORTED = True`); dedicated `torch.ops.ariax_formers_mps.*` ops expose deterministic backward passes (`triattn_bwd`, `single_apb_bwd`, `pair_swiglu_bwd`, `trimul_bwd`, `ipa_bwd_v2`, `edge_attn_bwd`, `edge_reduce_bwd`). Opt-in W8A16 inference requires both `AFM_PRECISION=fast` and `AFM_W8=esmc|diff|all`.
 - **Apple Silicon JAX Metal:** AF2 negotiates a 48-bit `metaljax` capability mask (coarse trunks, gradient trunks, and Flash-IPA activate only when advertised). AF3 uses capability-gated external FFI (`csrc/jax_metal_ffi/`) when `metaljax` exports `metaljax_register_external_ffi`.

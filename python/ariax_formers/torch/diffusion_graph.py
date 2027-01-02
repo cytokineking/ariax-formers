@@ -601,6 +601,9 @@ class _CaptureMaskOracle:
         all_same: bool | None = None,
     ) -> None:
         key = (int(mod_id), tuple(int(d) for d in shape), str(dtype))
+        if sm_cls == "ambiguous":
+            self.entries[key] = _AMBIGUOUS_MASK
+            return
         val = (str(sm_cls), None if all_same is None else bool(all_same))
         prev = self.entries.get(key)
         if prev is None:

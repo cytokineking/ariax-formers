@@ -38,11 +38,29 @@ from ariax_formers.core.contract import (
 from ariax_formers.core.env import native_trunk_enabled
 from ariax_formers.core.patch_manager import (
     PATCH_MANAGER,
+    current_patch_source,
+    higher_patch_source,
     is_instance_method_patched,
     patch_instance_method,
+    patch_source_scope,
     unpatch_instance_method,
 )
-from ariax_formers.plugins import PatchResult, UpstreamPlugin, register_plugin
+from ariax_formers.plugins import (
+    PatchResult,
+    UpstreamPlugin,
+    register_plugin,
+    should_skip_candidate_module,
+)
+from ariax_formers.plugins._patch_helpers import (
+    begin_plugin_config_upgrade,
+    can_fallback_restore_forward,
+    finalize_plugin_provenance,
+    guarded_plugin_patch,
+    promote_autopth_instance,
+    refresh_lazy_plugin_instances,
+    resolve_candidate_class,
+    should_skip_lazy_autopatch,
+)
 from ariax_formers.plugins.boltz2 import (
     _APB_ATTRS,
     _OPM_ATTRS,
@@ -918,7 +936,9 @@ def patch_module(
     prec_flags = _resolve_precision_mode_flags(precision_mode, strict=True)
     eff_enable_frozen_bwd = bool(enable_frozen_bwd) and not _prec_forbids_frozen_bwd(prec_flags)
     active_cache = GLOBAL_TORCH_SLAB_CACHE if cache is None else cache
-    if is_instance_method_patched(mod, "forward", owner_plugin="protenix"):
+    if is_instance_method_patched(mod, "forward", owner_plugin="protenix") and not promote_autopth_instance(
+        mod, "protenix", auto_instances=_AUTO_PATCHED_INSTANCES, lock=_STATE_LOCK, unpatch_fn=unpatch_module
+    ):
         return PatchResult("protenix", active=True, reason="already_patched", patched_symbols=(f"{type(mod).__name__}.forward",))
     spec = detect_protenix_module(mod)
     if spec is None:
@@ -1794,8 +1814,16 @@ def unpatch_module(mod: Any) -> PatchResult:
         _AUTO_PATCHED_INSTANCES.discard(mod)
     if not removed_pm and orig is None and not tracked_caches:
         return PatchResult("protenix", active=False, reason="not_patched")
-    if not removed_pm and orig is not None:
+    fwd_still_patched = is_instance_method_patched(mod, "forward")
+    if (
+        not removed_pm
+        and orig is not None
+        and not fwd_still_patched
+        and can_fallback_restore_forward(mod, "protenix")
+    ):
         _restore_orig_forward(mod, orig)
+    if not removed_pm and fwd_still_patched:
+        return PatchResult("protenix", active=False, reason="owned_by_other_plugin")
     _evict_module_caches(mod, tracked_caches)
     return PatchResult("protenix", active=False, reason="unpatched")
 
@@ -1819,6 +1847,7 @@ class ProtenixPlugin(UpstreamPlugin):
         self._precision_mode = "exact"
         self._allow_inference_cache = False
 
+    @guarded_plugin_patch
     def patch(
         self,
         *,
@@ -1827,38 +1856,37 @@ class ProtenixPlugin(UpstreamPlugin):
         precision_mode: str | None = None,
         allow_inference_cache: bool = False,
     ) -> PatchResult:
-        if not native_trunk_enabled():
-            return PatchResult(self.name, active=False, reason="disabled_by_env")
-        from ariax_formers.plugins import check_plugin_backend_eligibility
-
-        inelig = check_plugin_backend_eligibility(self.name, strict=strict)
-        if inelig is not None:
-            return inelig
         eff_precision_mode = _resolve_torch_plugin_precision_mode(precision_mode, strict=strict)
+        eff_source = current_patch_source()
         already_active = self._active
+        prev_source, upgrading_source, should_apply_config = begin_plugin_config_upgrade(
+            self, eff_source=eff_source, already_active=already_active
+        )
 
-        import importlib
-
-        if not already_active:
+        prev_cfg = (self._enable_frozen_bwd, self._precision_mode, self._allow_inference_cache)
+        if should_apply_config:
             self._enable_frozen_bwd = bool(enable_frozen_bwd)
             self._precision_mode = eff_precision_mode
             self._allow_inference_cache = bool(allow_inference_cache)
+        config_changed = already_active and should_apply_config and (
+            (self._enable_frozen_bwd, self._precision_mode, self._allow_inference_cache) != prev_cfg
+        )
         patched: list[str] = []
         new_kabsch_pairs: list[tuple[Any, Any]] = []
         seen_classes: set[int] = set()
         found_any = False
-        with PATCH_MANAGER.transaction(self.name):
+        saw_explicit_api = False
+        # A later import can reveal new classes after an explicit install.
+        install_source = higher_patch_source(prev_source, eff_source)
+        with patch_source_scope(install_source), PATCH_MANAGER.transaction(self.name):
             for mod_name, cls_name in (
                 ("protenix.model.modules.pairformer", "PairformerStack"),
                 ("protenix.model.modules.pairformer", "MSAModule"),
                 ("disco.model.modules.pairformer", "PairformerStack"),
             ):
-                try:
-                    mod = importlib.import_module(mod_name)
-                except (ImportError, ModuleNotFoundError):
-                    continue
-                cls = getattr(mod, cls_name, None)
-                if not isinstance(cls, type) or not hasattr(cls, "forward"):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
                     continue
                 found_any = True
                 if id(cls) in seen_classes:
@@ -1868,16 +1896,23 @@ class ProtenixPlugin(UpstreamPlugin):
                 if cur_owner is not None:
                     continue
 
-                def _make_wrapper(orig_fn: Any) -> Any:
+                def _make_wrapper(
+                    orig_fn: Any,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
                     @functools.wraps(orig_fn)
                     def _cls_forward(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
+                            return orig_fn(inst, *args, **kwargs)
                         if detect_protenix_module(inst) is not None and not is_instance_method_patched(inst, "forward"):
-                            res = patch_module(
-                                inst,
-                                enable_frozen_bwd=self._enable_frozen_bwd,
-                                precision_mode=self._precision_mode,
-                                allow_inference_cache=self._allow_inference_cache,
-                            )
+                            with patch_source_scope(cls_src):
+                                res = patch_module(
+                                    inst,
+                                    enable_frozen_bwd=self._enable_frozen_bwd,
+                                    precision_mode=self._precision_mode,
+                                    allow_inference_cache=self._allow_inference_cache,
+                                )
                             if res.active:
                                 with _STATE_LOCK:
                                     _AUTO_PATCHED_INSTANCES.add(inst)
@@ -1902,12 +1937,9 @@ class ProtenixPlugin(UpstreamPlugin):
                 ("protenix.model.modules.transformer", "DiffusionTransformer"),
                 ("disco.model.modules.transformer", "DiffusionTransformer"),
             ):
-                try:
-                    mod = importlib.import_module(mod_name)
-                except (ImportError, ModuleNotFoundError):
-                    continue
-                cls = getattr(mod, cls_name, None)
-                if not isinstance(cls, type) or not hasattr(cls, "forward"):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
                     continue
                 found_any = True
                 if id(cls) in seen_classes:
@@ -1917,20 +1949,27 @@ class ProtenixPlugin(UpstreamPlugin):
                 if cur_owner is not None:
                     continue
 
-                def _make_diff_wrapper(orig_fn: Any) -> Any:
+                def _make_diff_wrapper(
+                    orig_fn: Any,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
                     @functools.wraps(orig_fn)
                     def _cls_diff_forward(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
+                            return orig_fn(inst, *args, **kwargs)
                         if (
                             detect_diffusion_transformer_module(inst, attn_mask_bias=-1e9) is not None
                             and not is_instance_method_patched(inst, "forward")
                         ):
-                            res = patch_diffusion_transformer_module(
-                                inst,
-                                plugin_name=self.name,
-                                orig_registry=_ORIGINAL_INST_FORWARDS,
-                                attn_mask_bias=-1e9,
-                                allow_inference_cache=self._allow_inference_cache,
-                            )
+                            with patch_source_scope(cls_src):
+                                res = patch_diffusion_transformer_module(
+                                    inst,
+                                    plugin_name=self.name,
+                                    orig_registry=_ORIGINAL_INST_FORWARDS,
+                                    attn_mask_bias=-1e9,
+                                    allow_inference_cache=self._allow_inference_cache,
+                                )
                             if res.active:
                                 from ariax_formers.torch.weight_cache import (
                                     GLOBAL_TORCH_SLAB_CACHE,
@@ -1960,12 +1999,9 @@ class ProtenixPlugin(UpstreamPlugin):
                 ("protenix.model.modules.diffusion", "AtomTransformer", "chained"),
                 ("disco.model.modules.transformer", "AtomTransformer", "none"),
             ):
-                try:
-                    mod = importlib.import_module(mod_name)
-                except (ImportError, ModuleNotFoundError):
-                    continue
-                cls = getattr(mod, cls_name, None)
-                if not isinstance(cls, type) or not hasattr(cls, "forward"):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
                     continue
                 found_any = True
                 if id(cls) in seen_classes:
@@ -1975,21 +2011,29 @@ class ProtenixPlugin(UpstreamPlugin):
                 if cur_owner is not None:
                     continue
 
-                def _make_atom_wrapper(orig_fn: Any, _dkv: str = dkv_mode) -> Any:
+                def _make_atom_wrapper(
+                    orig_fn: Any,
+                    _dkv: str = dkv_mode,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
                     @functools.wraps(orig_fn)
                     def _cls_atom_forward(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
+                            return orig_fn(inst, *args, **kwargs)
                         if (
                             detect_atom_transformer_module(inst, default_kv_mode=_dkv, attn_mask_bias=-1e9) is not None
                             and not is_instance_method_patched(inst, "forward")
                         ):
-                            res = patch_atom_transformer_module(
-                                inst,
-                                plugin_name=self.name,
-                                orig_registry=_ORIGINAL_INST_FORWARDS,
-                                default_kv_mode=_dkv,
-                                attn_mask_bias=-1e9,
-                                allow_inference_cache=self._allow_inference_cache,
-                            )
+                            with patch_source_scope(cls_src):
+                                res = patch_atom_transformer_module(
+                                    inst,
+                                    plugin_name=self.name,
+                                    orig_registry=_ORIGINAL_INST_FORWARDS,
+                                    default_kv_mode=_dkv,
+                                    attn_mask_bias=-1e9,
+                                    allow_inference_cache=self._allow_inference_cache,
+                                )
                             if res.active:
                                 from ariax_formers.torch.weight_cache import (
                                     GLOBAL_TORCH_SLAB_CACHE,
@@ -2020,12 +2064,9 @@ class ProtenixPlugin(UpstreamPlugin):
                 ("disco.model.modules.diffusion", "DiffusionModule"),
                 ("disco.model.modules.diffusion", "JointDiffusionModule"),
             ):
-                try:
-                    mod = importlib.import_module(mod_name)
-                except (ImportError, ModuleNotFoundError):
-                    continue
-                cls = getattr(mod, cls_name, None)
-                if not isinstance(cls, type) or not hasattr(cls, "forward"):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
                     continue
                 found_any = True
                 if id(cls) in seen_classes:
@@ -2035,9 +2076,15 @@ class ProtenixPlugin(UpstreamPlugin):
                 if cur_owner is not None:
                     continue
 
-                def _make_diff_scope_wrapper(orig_fn: Any) -> Any:
+                def _make_diff_scope_wrapper(
+                    orig_fn: Any,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
                     @functools.wraps(orig_fn)
                     def _cls_diff_scope_forward(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
+                        skip, _ = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
+                            return orig_fn(inst, *args, **kwargs)
                         import torch as _torch
 
                         if (
@@ -2063,45 +2110,57 @@ class ProtenixPlugin(UpstreamPlugin):
                     self._patched_symbols.append(sym)
                 patched.append(sym)
 
-            pre_rmsd_mod = sys.modules.get("protenix.metrics.rmsd")
-            pre_rmsd_wra = (
-                getattr(pre_rmsd_mod, "weighted_rigid_align", None)
-                if pre_rmsd_mod is not None
-                else None
-            )
-            kabsch_added = _patch_weighted_rigid_align_symbols(
-                self.name,
-                (("protenix.metrics.rmsd", "weighted_rigid_align"),),
-                self._patched_symbols,
-            )
-            rmsd_mod = sys.modules.get("protenix.metrics.rmsd")
-            rmsd_wra = getattr(rmsd_mod, "weighted_rigid_align", None) if rmsd_mod is not None else None
-            if (
-                "protenix.metrics.rmsd.weighted_rigid_align" in kabsch_added
-                and callable(rmsd_wra)
-            ):
-                orig_rmsd_wra = (
-                    pre_rmsd_wra if callable(pre_rmsd_wra) else getattr(rmsd_wra, "__wrapped__", None)
+            kabsch_added: list[str] = []
+            if should_skip_candidate_module("protenix.metrics.rmsd"):
+                saw_explicit_api = True
+                rmsd_wra = None
+            else:
+                pre_rmsd_mod = sys.modules.get("protenix.metrics.rmsd")
+                pre_rmsd_wra = (
+                    getattr(pre_rmsd_mod, "weighted_rigid_align", None)
+                    if pre_rmsd_mod is not None
+                    else None
                 )
-                if callable(orig_rmsd_wra) and orig_rmsd_wra is not rmsd_wra:
-                    new_kabsch_pairs.append((orig_rmsd_wra, rmsd_wra))
-            loss_mod = sys.modules.get("protenix.model.loss")
-            loss_wra = getattr(loss_mod, "weighted_rigid_align", None) if loss_mod is not None else None
-            if loss_mod is not None and callable(loss_wra) and (rmsd_wra is None or loss_wra is not rmsd_wra):
-                def _loaded_only(name: str) -> Any:
-                    loaded = sys.modules.get(name)
-                    if loaded is None:
-                        raise ModuleNotFoundError(name)
-                    return loaded
-
-                kabsch_added.extend(
-                    _patch_weighted_rigid_align_symbols(
-                        self.name,
-                        (("protenix.model.loss", "weighted_rigid_align"),),
-                        self._patched_symbols,
-                        import_fn=_loaded_only,
+                kabsch_added = _patch_weighted_rigid_align_symbols(
+                    self.name,
+                    (("protenix.metrics.rmsd", "weighted_rigid_align"),),
+                    self._patched_symbols,
+                )
+                rmsd_mod = sys.modules.get("protenix.metrics.rmsd")
+                rmsd_wra = (
+                    getattr(rmsd_mod, "weighted_rigid_align", None)
+                    if rmsd_mod is not None
+                    else None
+                )
+                if (
+                    "protenix.metrics.rmsd.weighted_rigid_align" in kabsch_added
+                    and callable(rmsd_wra)
+                ):
+                    orig_rmsd_wra = (
+                        pre_rmsd_wra if callable(pre_rmsd_wra) else getattr(rmsd_wra, "__wrapped__", None)
                     )
-                )
+                    if callable(orig_rmsd_wra) and orig_rmsd_wra is not rmsd_wra:
+                        new_kabsch_pairs.append((orig_rmsd_wra, rmsd_wra))
+            if should_skip_candidate_module("protenix.model.loss"):
+                saw_explicit_api = True
+            else:
+                loss_mod = sys.modules.get("protenix.model.loss")
+                loss_wra = getattr(loss_mod, "weighted_rigid_align", None) if loss_mod is not None else None
+                if loss_mod is not None and callable(loss_wra) and (rmsd_wra is None or loss_wra is not rmsd_wra):
+                    def _loaded_only(name: str) -> Any:
+                        loaded = sys.modules.get(name)
+                        if loaded is None:
+                            raise ModuleNotFoundError(name)
+                        return loaded
+
+                    kabsch_added.extend(
+                        _patch_weighted_rigid_align_symbols(
+                            self.name,
+                            (("protenix.model.loss", "weighted_rigid_align"),),
+                            self._patched_symbols,
+                            import_fn=_loaded_only,
+                        )
+                    )
             if kabsch_added:
                 found_any = True
                 patched.extend(kabsch_added)
@@ -2111,16 +2170,45 @@ class ProtenixPlugin(UpstreamPlugin):
                 _KABSCH_WRAPPED_PAIRS.extend(new_kabsch_pairs)
 
         if not found_any and not already_active:
+            if saw_explicit_api:
+                return PatchResult(self.name, active=False, reason="explicit_api")
             reason = "protenix_not_installed"
             if strict:
                 raise RuntimeError(f"Protenix plugin unavailable: {reason}")
             return PatchResult(self.name, active=False, reason=reason)
+
+        def _cleanup(inst: Any) -> None:
+            _ORIGINAL_INST_FORWARDS.pop(inst, None)
+            with _STATE_LOCK:
+                tracked = _MODULE_CACHES.pop(inst, None)
+            _evict_module_caches(inst, tracked)
+
         self._active = True
+        finalize_plugin_provenance(
+            self,
+            eff_source=eff_source,
+            prev_source=prev_source,
+            upgrading_source=upgrading_source,
+            config_changed=config_changed,
+            refresh_fn=lambda **kw: refresh_lazy_plugin_instances(
+                self.name,
+                auto_instances=_AUTO_PATCHED_INSTANCES,
+                lock=_STATE_LOCK,
+                extra_registries=(_ORIGINAL_INST_FORWARDS,),
+                unpatch_fn=unpatch_module,
+                cleanup_autopth=_cleanup,
+                **kw,
+            ),
+            detail=(
+                f"precision_mode={self._precision_mode}, enable_frozen_bwd={self._enable_frozen_bwd}, "
+                f"allow_inference_cache={self._allow_inference_cache}"
+            ),
+        )
         if already_active:
             return PatchResult(
                 self.name,
                 active=True,
-                reason="patched" if patched else "already_patched",
+                reason="patched" if (patched or upgrading_source or config_changed) else "already_patched",
                 patched_symbols=tuple(self._patched_symbols),
             )
         return PatchResult(self.name, active=True, reason="patched", patched_symbols=tuple(patched))
@@ -2143,12 +2231,18 @@ class ProtenixPlugin(UpstreamPlugin):
                 for inst in stale_insts:
                     _MODULE_CACHES.pop(inst, None)
         for inst, caches in rem_caches:
-            _evict_module_caches(inst, caches)
+            if not is_instance_method_patched(inst, "forward") or is_instance_method_patched(
+                inst, "forward", owner_plugin=self.name
+            ):
+                _evict_module_caches(inst, caches)
         try:
             from ariax_formers.plugins import boltz2 as _b2
 
             for inst in insts:
-                _b2._reset_diff_graph_runner(inst)
+                if not is_instance_method_patched(inst, "forward") or is_instance_method_patched(
+                    inst, "forward", owner_plugin=self.name
+                ):
+                    _b2._reset_diff_graph_runner(inst)
         except Exception:
             pass
         PATCH_MANAGER.unpatch_plugin(self.name)
@@ -2166,6 +2260,7 @@ class ProtenixPlugin(UpstreamPlugin):
                     break
         self._patched_symbols.clear()
         self._active = False
+        self._clear_patch_source()
         return PatchResult(self.name, active=False, reason="unpatched")
 
 

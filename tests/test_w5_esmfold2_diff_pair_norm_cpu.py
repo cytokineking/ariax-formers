@@ -482,3 +482,272 @@ def test_detect_biohub_esmfold2_diff_rejects_mismatched_blocks() -> None:
     dit_sb = _make_dit(pair_norm_bias=True, num_blocks=2)
     dit_sb.attn_blocks[0].adaln.s_shift = nn.Linear(24, 32, bias=True)
     assert detect_unified_diffusion_transformer(dit_sb) is None
+
+
+def test_esmfold2_diff_num_diffusion_samples_raw_biohub() -> None:
+    from ariax_formers.core.contract import get_dispatch_stats, reset_dispatch_stats
+    from ariax_formers.plugins import esmfold2 as ef2_plugin
+
+    dit = _make_dit(pair_norm_bias=False, num_blocks=2)
+    a4 = torch.randn(4, 5, 32)
+    s = torch.randn(1, 5, 24)
+    z = torch.randn(1, 5, 5, 16)
+
+    reset_dispatch_stats()
+    with torch.no_grad():
+        handled_bad, _ = ef2_plugin._dispatch_esmfold2_diff_call(
+            dit, type(dit).forward, (a4, s, z), {"num_diffusion_samples": 2}
+        )
+    declines = get_dispatch_stats()["declines"]
+    assert handled_bad is False
+    assert any("num_diffusion_samples_mismatch" in k for k in declines), declines
+
+    reset_dispatch_stats()
+    with torch.no_grad():
+        ref_out, ref_inter = dit(a4[:2], s, z, num_diffusion_samples=2)
+        handled_ok, out_ok = ef2_plugin._dispatch_esmfold2_diff_call(
+            dit, type(dit).forward, (a4[:2], s, z), {"num_diffusion_samples": 2}
+        )
+    assert handled_ok is True, get_dispatch_stats()["declines"]
+    assert isinstance(out_ok, tuple) and out_ok[1] == ref_inter
+    assert torch.allclose(out_ok[0], ref_out, atol=1e-4, rtol=1e-4)
+
+
+def test_detect_biohub_esmfold2_diff_rejects_s_shift_bias_even_zero() -> None:
+    from ariax_formers.plugins import esmfold2 as ef2_plugin
+
+    dit_attn = _make_dit(pair_norm_bias=False, num_blocks=2)
+    dit_attn.attn_blocks[0].adaln.s_shift = nn.Linear(24, 32, bias=True)
+    nn.init.zeros_(dit_attn.attn_blocks[0].adaln.s_shift.bias)
+    assert ef2_plugin._detect_biohub_esmfold2_diff(dit_attn) is None
+
+    dit_trans = _make_dit(pair_norm_bias=False, num_blocks=2)
+    dit_trans.transition_blocks[1].adaln.s_shift = nn.Linear(24, 32, bias=True)
+    nn.init.zeros_(dit_trans.transition_blocks[1].adaln.s_shift.bias)
+    assert ef2_plugin._detect_biohub_esmfold2_diff(dit_trans) is None
+
+
+def test_esmfold2_diff_cpu_attention_mask_validation() -> None:
+    from ariax_formers.core.contract import get_dispatch_stats, reset_dispatch_stats
+    from ariax_formers.plugins import esmfold2 as ef2_plugin
+
+    dit = _make_dit(pair_norm_bias=False, num_blocks=2)
+    a = torch.randn(1, 5, 32)
+    s = torch.randn(1, 5, 24)
+    z = torch.randn(1, 5, 5, 16)
+
+    frac_mask = torch.tensor([[1.0, 1.0, 0.25, 0.0, 0.0]])
+    reset_dispatch_stats()
+    with torch.no_grad():
+        handled_frac, _ = ef2_plugin._dispatch_esmfold2_diff_call(
+            dit, type(dit).forward, (a, s, z), {"attention_mask": frac_mask}
+        )
+    assert handled_frac is False
+    assert any("non_binary_seq_mask" in k for k in get_dispatch_stats()["declines"])
+
+    zero_mask = torch.zeros(1, 5)
+    reset_dispatch_stats()
+    with torch.no_grad():
+        handled_zero, _ = ef2_plugin._dispatch_esmfold2_diff_call(
+            dit, type(dit).forward, (a, s, z), {"attention_mask": zero_mask}
+        )
+    assert handled_zero is False
+    assert any("all_zero_seq_mask" in k for k in get_dispatch_stats()["declines"])
+
+    zero_bool = torch.zeros(1, 5, dtype=torch.bool)
+    reset_dispatch_stats()
+    with torch.no_grad():
+        handled_zb, _ = ef2_plugin._dispatch_esmfold2_diff_call(
+            dit, type(dit).forward, (a, s, z), {"attention_mask": zero_bool}, _invoke_fallback=False
+        )
+    assert handled_zb is False
+    assert any("all_zero_seq_mask" in k for k in get_dispatch_stats()["declines"])
+
+    bad_dtype_mask = torch.ones(1, 5, dtype=torch.complex64)
+    reset_dispatch_stats()
+    with torch.no_grad():
+        handled_dt, _ = ef2_plugin._dispatch_esmfold2_diff_call(
+            dit, type(dit).forward, (a, s, z), {"attention_mask": bad_dtype_mask}, _invoke_fallback=False
+        )
+    assert handled_dt is False
+    assert any("unsupported_seq_mask_dtype" in k for k in get_dispatch_stats()["declines"])
+
+    pad_mask = torch.tensor([[1.0, 1.0, 1.0, 0.0, 0.0]])
+    reset_dispatch_stats()
+    with torch.no_grad():
+        ref_out, _ = dit(a, s, z, attention_mask=pad_mask)
+        handled_pad, out_pad = ef2_plugin._dispatch_esmfold2_diff_call(
+            dit, type(dit).forward, (a, s, z), {"attention_mask": pad_mask}
+        )
+    assert handled_pad is True, get_dispatch_stats()["declines"]
+    assert torch.allclose(out_pad[0], ref_out, atol=1e-4, rtol=1e-4)
+
+    pad_bool = torch.tensor([[True, True, True, False, False]])
+    reset_dispatch_stats()
+    with torch.no_grad():
+        handled_pb, out_pb = ef2_plugin._dispatch_esmfold2_diff_call(
+            dit, type(dit).forward, (a, s, z), {"attention_mask": pad_bool}
+        )
+    assert handled_pb is True, get_dispatch_stats()["declines"]
+    assert torch.allclose(out_pb[0], ref_out, atol=1e-4, rtol=1e-4)
+
+
+def test_detect_biohub_esmfold2_diff_rejects_backend_and_scale_mismatch() -> None:
+    from ariax_formers.plugins import esmfold2 as ef2_plugin
+
+    dit_cueq = _make_dit(pair_norm_bias=False, num_blocks=2)
+    dit_cueq.attn_blocks[0]._kernel_backend = "cuequivariance"
+    assert ef2_plugin._detect_biohub_esmfold2_diff(dit_cueq) is None
+
+    dit_fused = _make_dit(pair_norm_bias=False, num_blocks=2)
+    dit_fused.attn_blocks[0]._kernel_backend = "fused"
+    assert ef2_plugin._detect_biohub_esmfold2_diff(dit_fused) is not None
+
+    dit_scale = _make_dit(pair_norm_bias=False, num_blocks=2)
+    dit_scale.attn_blocks[0].scale = 0.5
+    assert ef2_plugin._detect_biohub_esmfold2_diff(dit_scale) is None
+
+    dit_bool_scale = _make_dit(pair_norm_bias=False, num_blocks=2)
+    dit_bool_scale.attn_blocks[0].scale = True
+    assert ef2_plugin._detect_biohub_esmfold2_diff(dit_bool_scale) is not None
+
+
+def test_ef2_beta_non_cpu_no_sync_and_explicit_beta_none_declined(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ariax_formers.core.contract import get_dispatch_stats, reset_dispatch_stats
+    from ariax_formers.plugins import esmfold2 as ef2_plugin
+
+    class _FakeMpsScalar(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data: torch.Tensor) -> "_FakeMpsScalar":
+            return torch.Tensor._make_subclass(cls, data, False)
+
+        @property
+        def device(self) -> Any:
+            return SimpleNamespace(type="mps")
+
+        def item(self) -> float:
+            raise AssertionError("_is_zero_ef2_beta must not call .item() on non-CPU tensors")
+
+    assert ef2_plugin._is_zero_ef2_beta(torch.tensor(0.0)) is True
+    assert ef2_plugin._is_zero_ef2_beta(torch.tensor(0.25)) is False
+    assert ef2_plugin._is_zero_ef2_beta(_FakeMpsScalar(torch.tensor(0.0))) is False
+
+    dit = _make_dit(pair_norm_bias=False, num_blocks=2)
+    a = torch.randn(1, 5, 32)
+    s = torch.randn(1, 5, 24)
+    z = torch.randn(1, 5, 5, 16)
+
+    reset_dispatch_stats()
+    with torch.no_grad():
+        handled, _ = ef2_plugin._dispatch_esmfold2_diff_call(
+            dit, type(dit).forward, (a, s, z), {"beta": None}
+        )
+    declines = get_dispatch_stats()["declines"]
+    assert handled is False
+    assert any("unsupported_beta_none" in k for k in declines), declines
+
+
+def test_esmfold2_diff_capture_and_nonempty_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ariax_formers.core.contract import get_dispatch_stats, reset_dispatch_stats
+    from ariax_formers.plugins import esmfold2 as ef2_plugin
+    from ariax_formers.torch import weight_cache
+
+    dit = _make_dit(pair_norm_bias=False, num_blocks=2)
+    a = torch.randn(1, 5, 32)
+    s = torch.randn(1, 5, 24)
+    z = torch.randn(1, 5, 5, 16)
+    untagged_mask = torch.ones(1, 5, dtype=torch.bool)
+
+    monkeypatch.setattr(weight_cache, "is_in_graph_capture", lambda: True)
+    reset_dispatch_stats()
+    with torch.no_grad():
+        handled, _ = ef2_plugin._dispatch_esmfold2_diff_call(
+            dit, type(dit).forward, (a, s, z), {"attention_mask": untagged_mask}, _invoke_fallback=False
+        )
+    assert handled is False
+    assert any("unclassified_mask_during_capture" in k for k in get_dispatch_stats()["declines"])
+
+    # Verify versioned non-empty cache calls .item() once and serves cache hits without sync.
+    calls = {"n": 0}
+    orig_item = torch.Tensor.item
+
+    def _counting_item(self: torch.Tensor) -> Any:
+        calls["n"] += 1
+        return orig_item(self)
+
+    monkeypatch.setattr(torch.Tensor, "item", _counting_item)
+    pad_t = torch.tensor([[True, False, True, False, False]])
+    assert ef2_plugin._ef2_cached_gpu_mask_non_empty(pad_t) is True
+    assert calls["n"] == 1
+    assert ef2_plugin._ef2_cached_gpu_mask_non_empty(pad_t) is True
+    assert calls["n"] == 1
+
+    with torch.inference_mode():
+        inf_t = torch.tensor([[True, False, False, False, False]])
+    assert ef2_plugin._ef2_cached_gpu_mask_non_empty(inf_t) is None
+    assert calls["n"] == 1
+
+
+def test_esmfold2_patch_module_upgrades_auto_pth_to_explicit() -> None:
+    from ariax_formers.torch.weight_cache import TorchWeightSlabCache
+    from ariax_formers.core.patch_manager import (
+        PATCH_SOURCE_AUTO_PTH,
+        PATCH_SOURCE_EXPLICIT,
+        get_instance_patch_source,
+        patch_source_scope,
+    )
+    from ariax_formers.plugins import esmfold2 as ef2_plugin
+
+    class _SwiGLUMLP(nn.Module):
+        def __init__(self, c_z: int = 256, hidden: int = 1024) -> None:
+            super().__init__()
+            self.gate_up_proj = nn.Linear(c_z, 2 * hidden, bias=False)
+            self.down_proj = nn.Linear(hidden, c_z, bias=False)
+
+    class _Trans(nn.Module):
+        def __init__(self, c_z: int = 256, hidden: int = 1024) -> None:
+            super().__init__()
+            self.norm = nn.LayerNorm(c_z)
+            self.mlp = _SwiGLUMLP(c_z, hidden)
+
+    class _TriMul(nn.Module):
+        def __init__(self, c_z: int = 256, mid: int = 128) -> None:
+            super().__init__()
+            self.norm_in = nn.LayerNorm(c_z)
+            self.proj_out = nn.Linear(mid, c_z, bias=False)
+
+    class _Block(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tri_mul_out = _TriMul()
+            self.tri_mul_in = _TriMul()
+            self.transition_z = _Trans()
+
+    class _Trunk(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([_Block()])
+
+        def forward(self, z: torch.Tensor, pair_mask: torch.Tensor | None = None) -> torch.Tensor:
+            return z
+
+    trunk = _Trunk().eval()
+    try:
+        with patch_source_scope(PATCH_SOURCE_AUTO_PTH):
+            res_auto = ef2_plugin.patch_module(trunk)
+            assert res_auto.active is True
+            with ef2_plugin._STATE_LOCK:
+                ef2_plugin._AUTO_PATCHED_INSTANCES.add(trunk)
+        assert get_instance_patch_source(trunk, "forward") == PATCH_SOURCE_AUTO_PTH
+
+        res_exp = ef2_plugin.patch_module(trunk, cache=TorchWeightSlabCache(), enable_frozen_bwd=False)
+        assert res_exp.active is True
+        assert res_exp.reason == "patched_custom"
+        assert get_instance_patch_source(trunk, "forward") == PATCH_SOURCE_EXPLICIT
+        assert trunk not in ef2_plugin._AUTO_PATCHED_INSTANCES
+        ef2_plugin.PLUGIN.unpatch()
+        assert get_instance_patch_source(trunk, "forward") == PATCH_SOURCE_EXPLICIT
+    finally:
+        ef2_plugin.unpatch_module(trunk)

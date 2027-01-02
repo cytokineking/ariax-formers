@@ -28,6 +28,16 @@ _THIS_FILE = os.path.realpath(__file__)
 _THIS_DIR = os.path.dirname(_THIS_FILE)
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
+
+_PATCH_SOURCE_AUTO_PTH = "auto_pth"
+_PATCH_SOURCE_LAUNCHER = "launcher_accel"
+_PATCH_SOURCE_EXPLICIT = "explicit"
+_SOURCE_PRIORITY: dict[str, int] = {
+    _PATCH_SOURCE_AUTO_PTH: 1,
+    _PATCH_SOURCE_LAUNCHER: 2,
+    _PATCH_SOURCE_EXPLICIT: 3,
+}
 
 # Pure-stdlib priority-ordered mirror of ariax_formers.plugins.ordered_trigger_map()
 # for default Layer-2 neural-network module plugins ONLY.
@@ -146,6 +156,26 @@ _STATIC_TRIGGER_NAMES: dict[str, tuple[str, ...]] = {
 _KNOWN_BUILTINS = frozenset(
     name for names in _STATIC_TRIGGER_NAMES.values() for name in names
 )
+_KNOWN_BUILTINS_BY_LOWER: dict[str, str] = {n.lower(): n for n in _KNOWN_BUILTINS}
+
+_AUTOPATCH_TARGET_ALIASES: dict[str, tuple[str, ...]] = {
+    "boltz": ("boltz2",),
+    "alphafold": ("alphafold2",),
+    "bindcraft": ("bindcraft2",),
+    "esm": ("esmc", "esmfold2"),
+    "transformers": ("esmc", "esmfold2", "hf_esmfold"),
+    "rf3": ("rf3_rfd3",),
+    "rfd3": ("rf3_rfd3",),
+    "rfd3na": ("rf3_rfd3",),
+    "rfproteina": ("rfd4_proteina",),
+    "proteinfoundation": ("rfd4_proteina",),
+    "mol": ("mol1",),
+    "promera": ("promera2",),
+    "chai_lab": ("chai1_eager",),
+    "disco": ("protenix",),
+    "mber": ("alphafold2",),
+    "af2": ("alphafold2", "colabfold", "colabdesign", "bindcraft2"),
+}
 
 _EXPLICIT_API_HOST_PACKAGES: dict[str, tuple[str, ...]] = {
     "colabdesign": ("functions",),
@@ -156,6 +186,48 @@ _EXPLICIT_API_HOST_PACKAGES: dict[str, tuple[str, ...]] = {
 
 def _is_env_truthy(var: str) -> bool:
     return os.environ.get(var, "").strip().lower() in _TRUTHY
+
+
+def _is_autoload_disabled() -> bool:
+    if _is_env_truthy("AFM_DISABLE"):
+        return True
+    return os.environ.get("AFM_AUTOLOAD", "").strip().lower() in _FALSY
+
+
+def _source_priority(source: str | None) -> int:
+    if source is None:
+        return 0
+    return _SOURCE_PRIORITY.get(str(source), 0)
+
+
+def _higher_source(a: str | None, b: str | None) -> str:
+    pa = _source_priority(a)
+    pb = _source_priority(b)
+    if pb > pa:
+        return str(b)
+    if pa > 0:
+        return str(a)
+    return _PATCH_SOURCE_EXPLICIT
+
+
+def _resolve_autopatch_targets(targets: Any) -> set[str]:
+    if targets is None:
+        return set()
+    items = [targets] if isinstance(targets, str) else list(targets)
+    resolved: set[str] = set()
+    for raw in items:
+        if raw is None:
+            continue
+        tok = str(raw).strip().lower()
+        if not tok:
+            continue
+        if tok in _AUTOPATCH_TARGET_ALIASES:
+            resolved.update(_AUTOPATCH_TARGET_ALIASES[tok])
+        elif tok in _KNOWN_BUILTINS_BY_LOWER:
+            resolved.add(_KNOWN_BUILTINS_BY_LOWER[tok])
+        else:
+            resolved.add(tok)
+    return resolved
 
 
 def _safe_module_attr(mod: Any, name: str, default: Any = None) -> Any:
@@ -423,6 +495,8 @@ _SESSION_LISTENERS: list[Any] = []
 _SESSION_LISTENERS_LOCK: Any | None = None
 _AUTO_PATCH_LOCAL: Any | None = None
 _VERBOSE_ATEXIT_REGISTERED: bool = False
+_SUPPRESSED_AUTOPATCH_ALL: bool = False
+_SUPPRESSED_AUTOPATCH_PLUGINS: set[str] = set()
 
 
 def _get_auto_patch_local() -> Any:
@@ -518,6 +592,146 @@ def _notify_plugin_listeners(name: str) -> None:
             pass
 
 
+def is_autopatch_suppressed(plugin_name: str) -> bool:
+    """Return True if ``auto_pth`` autoloading is suppressed globally or for *plugin_name*."""
+    low = str(plugin_name or "").strip().lower()
+    with _get_listeners_lock():
+        if _SUPPRESSED_AUTOPATCH_ALL:
+            return True
+        return (plugin_name in _SUPPRESSED_AUTOPATCH_PLUGINS) or (low in _SUPPRESSED_AUTOPATCH_PLUGINS)
+
+
+def reset_autopatch_suppression() -> None:
+    """Clear process-wide ``auto_pth`` suppression state."""
+    global _SUPPRESSED_AUTOPATCH_ALL
+    with _get_listeners_lock():
+        _SUPPRESSED_AUTOPATCH_ALL = False
+        _SUPPRESSED_AUTOPATCH_PLUGINS.clear()
+
+
+def credit_strict_target(name: str) -> None:
+    """Record *name* as satisfied on active strict ``_AriaxAutoPatchFinder`` instances."""
+    for f in list(sys.meta_path):
+        if type(f).__name__ != "_AriaxAutoPatchFinder":
+            continue
+        if (
+            getattr(f, "_strict", False)
+            and getattr(f, "_explicit_targets", None)
+            and name in f._explicit_targets
+        ):
+            mark = getattr(f, "mark_applied", None)
+            if callable(mark):
+                mark(name)
+
+
+def _is_auto_pth_provenance(p_src: str | None, pm_src: str | None) -> bool:
+    if p_src is not None and p_src != _PATCH_SOURCE_AUTO_PTH:
+        return False
+    if pm_src is not None and pm_src != _PATCH_SOURCE_AUTO_PTH:
+        return False
+    return (p_src == _PATCH_SOURCE_AUTO_PTH) or (pm_src == _PATCH_SOURCE_AUTO_PTH)
+
+
+def suppress_autopatch(
+    targets: Any = None,
+    *,
+    unpatch: bool = True,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Suppress ``auto_pth`` autoloading globally or for *targets*.
+
+    Never touches ``launcher_accel`` or ``explicit`` finders/plugins.
+    """
+    global _SUPPRESSED_AUTOPATCH_ALL
+    if targets is None:
+        suppress_all = True
+        resolved_targets: set[str] | None = None
+    elif isinstance(targets, str):
+        suppress_all = False
+        resolved_targets = _resolve_autopatch_targets(targets)
+    else:
+        target_list = list(targets)
+        if not target_list:
+            suppress_all = True
+            resolved_targets = None
+        else:
+            suppress_all = False
+            resolved_targets = _resolve_autopatch_targets(target_list)
+
+    with _get_listeners_lock():
+        if suppress_all:
+            _SUPPRESSED_AUTOPATCH_ALL = True
+        elif resolved_targets:
+            _SUPPRESSED_AUTOPATCH_PLUGINS.update(resolved_targets)
+        sup_all = _SUPPRESSED_AUTOPATCH_ALL
+        sup_plugins = sorted(_SUPPRESSED_AUTOPATCH_PLUGINS)
+
+    unpatched: list[str] = []
+    plugins_mod = sys.modules.get("ariax_formers.plugins")
+    if unpatch and plugins_mod is not None:
+        pm_mod = sys.modules.get("ariax_formers.core.patch_manager")
+        pm = getattr(pm_mod, "PATCH_MANAGER", None) if pm_mod is not None else None
+        if suppress_all:
+            candidates = list(plugins_mod.list_plugins())
+        else:
+            candidates = sorted(resolved_targets or ())
+        for name in candidates:
+            try:
+                plugin = plugins_mod.get_plugin(name)
+            except KeyError:
+                continue
+            if not bool(getattr(plugin, "active", False)):
+                continue
+            p_src = getattr(plugin, "patch_source", None)
+            pm_src = pm.get_plugin_source(name) if pm is not None else None
+            if not _is_auto_pth_provenance(p_src, pm_src):
+                continue
+            res = plugins_mod.unpatch_target(name)
+            if not bool(getattr(res, "active", False)):
+                unpatched.append(name)
+                for f in list(sys.meta_path):
+                    if type(f).__name__ != "_AriaxAutoPatchFinder":
+                        continue
+                    if getattr(f, "_source", _PATCH_SOURCE_AUTO_PTH) != _PATCH_SOURCE_AUTO_PTH:
+                        continue
+                    get_lock = getattr(f, "_get_lock", None)
+                    lock = get_lock() if callable(get_lock) else None
+                    if lock is not None:
+                        with lock:
+                            f._applied.discard(name)
+                            f._applied_triggers = {
+                                pair for pair in f._applied_triggers if pair[1] != name
+                            }
+                    else:
+                        f._applied.discard(name)
+                        f._applied_triggers = {
+                            pair for pair in f._applied_triggers if pair[1] != name
+                        }
+
+    unpatched_sorted = sorted(unpatched)
+    if (
+        _is_env_truthy("AFM_VERBOSE")
+        and not _is_env_truthy("AFM_DISABLE")
+        and (suppress_all or resolved_targets or unpatched_sorted)
+    ):
+        scope_desc = "all" if suppress_all else ",".join(sorted(resolved_targets or ()))
+        why = f", reason={reason}" if reason else ""
+        extra = f", unpatched={','.join(unpatched_sorted)}" if unpatched_sorted else ""
+        try:
+            sys.stderr.write(
+                f"[ariax-formers] Yielded .pth autoloader (targets={scope_desc}{why}{extra})\n"
+            )
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    return {
+        "suppressed_all": sup_all,
+        "suppressed_plugins": sup_plugins,
+        "unpatched": unpatched_sorted,
+    }
+
+
 class _AriaxAutoPatchFinder:
     """Non-intrusive ``sys.meta_path`` hook with lazy plugin resolution."""
 
@@ -526,10 +740,12 @@ class _AriaxAutoPatchFinder:
         triggers: dict[str, list[tuple[str, Any | None]]],
         strict: bool,
         explicit_targets: frozenset[str] | None = None,
+        source: str = _PATCH_SOURCE_AUTO_PTH,
     ) -> None:
         self._triggers = triggers
         self._strict = strict
         self._explicit_targets = explicit_targets
+        self._source = source if source in _SOURCE_PRIORITY else _PATCH_SOURCE_AUTO_PTH
         self._lock: Any | None = None
         self._finding: set[str] = set()
         self._exec_in_progress: set[str] = set()
@@ -691,6 +907,30 @@ class _AriaxAutoPatchFinder:
             with self._get_lock():
                 activated = set(self._applied)
             missing_targets = sorted(self._explicit_targets - activated)
+            if self._source == _PATCH_SOURCE_AUTO_PTH:
+                if _is_autoload_disabled():
+                    return
+                missing_targets = [n for n in missing_targets if not is_autopatch_suppressed(n)]
+            if missing_targets:
+                plugins_mod = sys.modules.get("ariax_formers.plugins")
+                if plugins_mod is not None:
+                    still_missing: list[str] = []
+                    newly_credited: list[str] = []
+                    for target_name in missing_targets:
+                        try:
+                            plugin = plugins_mod.get_plugin(target_name)
+                        except Exception:
+                            still_missing.append(target_name)
+                            continue
+                        if bool(getattr(plugin, "active", False)):
+                            newly_credited.append(target_name)
+                        else:
+                            still_missing.append(target_name)
+                    if newly_credited:
+                        with self._get_lock():
+                            self._applied.update(newly_credited)
+                        activated.update(newly_credited)
+                    missing_targets = still_missing
             if not missing_targets:
                 return
             missing = ", ".join(missing_targets)
@@ -801,11 +1041,19 @@ class _AriaxAutoPatchFinder:
     def _on_loaded(self, fullname: str) -> None:
         if self._removed or _is_env_truthy("AFM_DISABLE"):
             return
+        if self._source == _PATCH_SOURCE_AUTO_PTH and (
+            _is_autoload_disabled() or _SUPPRESSED_AUTOPATCH_ALL
+        ):
+            return
         if _package_uses_explicit_api(fullname):
             return
         candidates = self._triggers.get(fullname)
         if not candidates:
             return
+        if self._source == _PATCH_SOURCE_AUTO_PTH:
+            candidates = [(n, p) for n, p in candidates if not is_autopatch_suppressed(n)]
+            if not candidates:
+                return
         eff_strict = bool(self._strict or _is_env_truthy("AFM_AUTO_PATCH_STRICT"))
         from ariax_formers.core import backends as afm_backends
 
@@ -866,6 +1114,20 @@ class _AriaxAutoPatchFinder:
                     continue
                 self._installing_plugins.add(name)
             try:
+                pm_mod = sys.modules.get("ariax_formers.core.patch_manager")
+                if pm_mod is None:
+                    import importlib
+
+                    pm_mod = importlib.import_module("ariax_formers.core.patch_manager")
+                pm = pm_mod.PATCH_MANAGER
+                if pm.is_installing(name):
+                    continue
+                if (
+                    fullname == "transformers.models.esm.modeling_esmfold"
+                    and name == "esmfold2"
+                    and pm.is_installing("hf_esmfold")
+                ):
+                    continue
                 plugin = self._get_plugin(name, plugin_obj)
                 if plugin is None:
                     continue
@@ -874,12 +1136,23 @@ class _AriaxAutoPatchFinder:
                     with lock:
                         self._session_order.append(name)
                     _notify_plugin_listeners(name)
-                auto_loc = _get_auto_patch_local()
-                auto_loc.depth = int(getattr(auto_loc, "depth", 0)) + 1
-                try:
-                    res = plugin.patch(strict=eff_strict)
-                finally:
-                    auto_loc.depth = max(0, int(getattr(auto_loc, "depth", 1)) - 1)
+                if self._source == _PATCH_SOURCE_AUTO_PTH and is_autopatch_suppressed(name):
+                    continue
+                guard_cm = (
+                    pm._hook_install_guard(name)
+                    if hasattr(pm, "_hook_install_guard")
+                    else pm.install_guard(name)
+                )
+                with guard_cm as entered:
+                    if not entered:
+                        continue
+                    with pm_mod.patch_source_scope(self._source):
+                        auto_loc = _get_auto_patch_local()
+                        auto_loc.depth = int(getattr(auto_loc, "depth", 0)) + 1
+                        try:
+                            res = plugin.patch(strict=eff_strict)
+                        finally:
+                            auto_loc.depth = max(0, int(getattr(auto_loc, "depth", 1)) - 1)
             except Exception:
                 if eff_strict:
                     raise
@@ -888,6 +1161,21 @@ class _AriaxAutoPatchFinder:
                 with lock:
                     self._installing_plugins.discard(name)
             if getattr(res, "active", False):
+                if (
+                    self._source == _PATCH_SOURCE_AUTO_PTH
+                    and not was_active
+                    and is_autopatch_suppressed(name)
+                    and _is_auto_pth_provenance(
+                        getattr(plugin, "patch_source", None),
+                        pm.get_plugin_source(name) if hasattr(pm, "get_plugin_source") else None,
+                    )
+                ):
+                    try:
+                        plugin.unpatch()
+                    except Exception:
+                        if eff_strict:
+                            raise
+                    continue
                 with lock:
                     self._applied.add(name)
                     self._applied_triggers.add(trigger_key)
@@ -915,6 +1203,10 @@ class _AriaxAutoPatchFinder:
             and not self._metal_prejax_done
             and not _is_env_truthy("AFM_DISABLE")
         ):
+            if self._source == _PATCH_SOURCE_AUTO_PTH and (
+                _is_autoload_disabled() or _SUPPRESSED_AUTOPATCH_ALL
+            ):
+                return None
             self._metal_prejax_done = True
             if not self._is_strictly_cuda_only_targets():
                 _maybe_configure_metal_before_jax(
@@ -926,6 +1218,11 @@ class _AriaxAutoPatchFinder:
             return None
         if _is_env_truthy("AFM_DISABLE"):
             return None
+        if self._source == _PATCH_SOURCE_AUTO_PTH:
+            if _is_autoload_disabled() or _SUPPRESSED_AUTOPATCH_ALL:
+                return None
+            if all(is_autopatch_suppressed(name) for name, _ in self._triggers[fullname]):
+                return None
         if _package_uses_explicit_api(fullname):
             return None
         lock = self._get_lock()
@@ -957,6 +1254,7 @@ def install_lazy_hooks(
     targets: set[str] | None = None,
     strict: bool | None = None,
     default_auto: bool = False,
+    source: str | None = None,
 ) -> _AriaxAutoPatchFinder | None:
     """Install the lightweight ``sys.meta_path`` hook without importing JAX/PyTorch.
 
@@ -965,6 +1263,18 @@ def install_lazy_hooks(
     Returns the newly installed finder, or ``None`` if disabled/no-op/already installed.
     """
     if _is_env_truthy("AFM_DISABLE"):
+        return None
+    if source is not None:
+        if source not in _SOURCE_PRIORITY:
+            raise ValueError(
+                f"Invalid patch source {source!r}; expected one of {tuple(_SOURCE_PRIORITY)}"
+            )
+        eff_source = source
+    elif default_auto:
+        eff_source = _PATCH_SOURCE_AUTO_PTH
+    else:
+        eff_source = _PATCH_SOURCE_LAUNCHER
+    if eff_source == _PATCH_SOURCE_AUTO_PTH and _is_autoload_disabled():
         return None
     _register_verbose_atexit_if_enabled()
     eff_strict = _is_env_truthy("AFM_AUTO_PATCH_STRICT") if strict is None else bool(strict)
@@ -1007,15 +1317,26 @@ def install_lazy_hooks(
         ex_strict = getattr(existing, "_strict", None)
         ex_explicit = getattr(existing, "_explicit_targets", None)
         ex_triggers = getattr(existing, "_triggers", None)
+        ex_source = getattr(existing, "_source", _PATCH_SOURCE_AUTO_PTH)
+        # A late .pth or launcher must not replace a stronger finder or widen
+        # its target list by installing a second, lower-priority finder.
+        if _source_priority(ex_source) > _source_priority(eff_source):
+            return None
         if (
             ex_strict == eff_strict
             and ex_explicit == explicit_targets
             and ex_triggers == triggers
         ):
+            upgraded_source = _higher_source(ex_source, eff_source)
+            if upgraded_source != ex_source:
+                existing._source = upgraded_source
             return None
-        # Upgrade a broad default-auto finder (e.g. from .pth activate) when an explicit
-        # ariax-accel --targets/--strict invocation asks for narrower/stricter behavior.
-        if ex_explicit is None and not ex_strict and (explicit_targets is not None or eff_strict):
+        # Upgrade a broad default-auto or auto_pth finder when an explicit or
+        # higher-priority invocation asks for narrower/stricter/higher-provenance behavior.
+        if (
+            (ex_explicit is None and not ex_strict and (explicit_targets is not None or eff_strict))
+            or (ex_source == _PATCH_SOURCE_AUTO_PTH and eff_source != _PATCH_SOURCE_AUTO_PTH)
+        ):
             unreg = getattr(existing, "_unregister_atexit", None)
             if callable(unreg):
                 unreg()
@@ -1028,6 +1349,7 @@ def install_lazy_hooks(
         triggers=triggers,
         strict=eff_strict,
         explicit_targets=explicit_targets,
+        source=eff_source,
     )
     sys.meta_path.insert(0, finder)
     return finder
@@ -1050,7 +1372,12 @@ def remove_lazy_hooks(finder: _AriaxAutoPatchFinder | None = None) -> None:
 
 
 def _install_auto_patch() -> None:
-    install_lazy_hooks(targets=None, strict=None, default_auto=False)
+    install_lazy_hooks(
+        targets=None,
+        strict=None,
+        default_auto=False,
+        source=_PATCH_SOURCE_LAUNCHER,
+    )
 
 
 if __name__ == "sitecustomize":

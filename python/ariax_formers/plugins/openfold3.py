@@ -34,14 +34,30 @@ from ariax_formers.core.contract import (
     record_dispatch,
     sanitize_verify_kwargs,
 )
-from ariax_formers.core.env import native_trunk_enabled
 from ariax_formers.core.patch_manager import (
     PATCH_MANAGER,
+    current_patch_source,
+    higher_patch_source,
     is_instance_method_patched,
     patch_instance_method,
+    patch_source_scope,
     unpatch_instance_method,
 )
-from ariax_formers.plugins import PatchResult, UpstreamPlugin, register_plugin
+from ariax_formers.plugins import (
+    PatchResult,
+    UpstreamPlugin,
+    register_plugin,
+)
+from ariax_formers.plugins._patch_helpers import (
+    begin_plugin_config_upgrade,
+    can_fallback_restore_forward,
+    finalize_plugin_provenance,
+    guarded_plugin_patch,
+    promote_autopth_instance,
+    refresh_lazy_plugin_instances,
+    resolve_candidate_class,
+    should_skip_lazy_autopatch,
+)
 from ariax_formers.plugins.boltz2 import (
     _APB_ATTRS,
     _OPM_ATTRS,
@@ -1623,7 +1639,9 @@ def patch_module(
     prec_flags = _resolve_precision_mode_flags(precision_mode, strict=True)
     eff_enable_frozen_bwd = bool(enable_frozen_bwd) and not _prec_forbids_frozen_bwd(prec_flags)
     active_cache = GLOBAL_TORCH_SLAB_CACHE if cache is None else cache
-    if is_instance_method_patched(mod, "forward", owner_plugin="openfold3"):
+    if is_instance_method_patched(mod, "forward", owner_plugin="openfold3") and not promote_autopth_instance(
+        mod, "openfold3", auto_instances=_AUTO_PATCHED_INSTANCES, lock=_STATE_LOCK, unpatch_fn=unpatch_module
+    ):
         return PatchResult("openfold3", active=True, reason="already_patched", patched_symbols=(f"{type(mod).__name__}.forward",))
     spec = detect_openfold3_module(mod, version_hint=version_hint)
     if spec is None:
@@ -2161,8 +2179,16 @@ def unpatch_module(mod: Any) -> PatchResult:
     orig = _ORIGINAL_INST_FORWARDS.pop(mod, None)
     if not removed_pm and orig is None:
         return PatchResult("openfold3", active=False, reason="not_patched")
-    if not removed_pm and orig is not None:
+    fwd_still_patched = is_instance_method_patched(mod, "forward")
+    if (
+        not removed_pm
+        and orig is not None
+        and not fwd_still_patched
+        and can_fallback_restore_forward(mod, "openfold3")
+    ):
         _restore_orig_forward(mod, orig)
+    if not removed_pm and fwd_still_patched:
+        return PatchResult("openfold3", active=False, reason="owned_by_other_plugin")
     try:
         from ariax_formers.torch.weight_cache import GLOBAL_TORCH_SLAB_CACHE
         GLOBAL_TORCH_SLAB_CACHE.invalidate(mod)
@@ -2186,6 +2212,7 @@ class OpenFold3Plugin(UpstreamPlugin):
         self._precision_mode = "exact"
         self._allow_inference_cache = False
 
+    @guarded_plugin_patch
     def patch(
         self,
         *,
@@ -2194,38 +2221,37 @@ class OpenFold3Plugin(UpstreamPlugin):
         precision_mode: str | None = None,
         allow_inference_cache: bool = False,
     ) -> PatchResult:
-        if not native_trunk_enabled():
-            return PatchResult(self.name, active=False, reason="disabled_by_env")
-        from ariax_formers.plugins import check_plugin_backend_eligibility
-
-        inelig = check_plugin_backend_eligibility(self.name, strict=strict)
-        if inelig is not None:
-            return inelig
         eff_precision_mode = _resolve_torch_plugin_precision_mode(precision_mode, strict=strict)
+        eff_source = current_patch_source()
         already_active = self._active
+        prev_source, upgrading_source, should_apply_config = begin_plugin_config_upgrade(
+            self, eff_source=eff_source, already_active=already_active
+        )
 
-        import importlib
-
-        if not already_active:
+        prev_cfg = (self._enable_frozen_bwd, self._precision_mode, self._allow_inference_cache)
+        if should_apply_config:
             self._enable_frozen_bwd = bool(enable_frozen_bwd)
             self._precision_mode = eff_precision_mode
             self._allow_inference_cache = bool(allow_inference_cache)
+        config_changed = already_active and should_apply_config and (
+            (self._enable_frozen_bwd, self._precision_mode, self._allow_inference_cache) != prev_cfg
+        )
         patched: list[str] = []
         seen_classes: set[int] = set()
         found_any = False
-        with PATCH_MANAGER.transaction(self.name):
+        saw_explicit_api = False
+        # A later import can reveal new classes after an explicit install.
+        install_source = higher_patch_source(prev_source, eff_source)
+        with patch_source_scope(install_source), PATCH_MANAGER.transaction(self.name):
             for mod_name, cls_name in (
                 ("openfold3.core.model.latent.pairformer", "PairFormerStack"),
                 ("openfold3.core.model.layers.msa", "MSAModule"),
                 ("openfold3.core.model.layers.msa", "MSAModuleStack"),
                 ("openfold3.core.model.latent.msa_module", "MSAModuleStack"),
             ):
-                try:
-                    mod = importlib.import_module(mod_name)
-                except (ImportError, ModuleNotFoundError):
-                    continue
-                cls = getattr(mod, cls_name, None)
-                if not isinstance(cls, type) or not hasattr(cls, "forward"):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
                     continue
                 found_any = True
                 if id(cls) in seen_classes:
@@ -2235,16 +2261,23 @@ class OpenFold3Plugin(UpstreamPlugin):
                 if cur_owner is not None:
                     continue
 
-                def _make_wrapper(orig_fn: Any) -> Any:
+                def _make_wrapper(
+                    orig_fn: Any,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
                     @functools.wraps(orig_fn)
                     def _cls_forward(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
+                            return orig_fn(inst, *args, **kwargs)
                         if detect_openfold3_module(inst) is not None and not is_instance_method_patched(inst, "forward"):
-                            res = patch_module(
-                                inst,
-                                enable_frozen_bwd=self._enable_frozen_bwd,
-                                precision_mode=self._precision_mode,
-                                allow_inference_cache=self._allow_inference_cache,
-                            )
+                            with patch_source_scope(cls_src):
+                                res = patch_module(
+                                    inst,
+                                    enable_frozen_bwd=self._enable_frozen_bwd,
+                                    precision_mode=self._precision_mode,
+                                    allow_inference_cache=self._allow_inference_cache,
+                                )
                             if res.active:
                                 with _STATE_LOCK:
                                     _AUTO_PATCHED_INSTANCES.add(inst)
@@ -2267,12 +2300,9 @@ class OpenFold3Plugin(UpstreamPlugin):
             for mod_name, cls_name in (
                 ("openfold3.core.model.layers.diffusion_transformer", "DiffusionTransformer"),
             ):
-                try:
-                    mod = importlib.import_module(mod_name)
-                except (ImportError, ModuleNotFoundError):
-                    continue
-                cls = getattr(mod, cls_name, None)
-                if not isinstance(cls, type) or not hasattr(cls, "forward"):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
                     continue
                 found_any = True
                 if id(cls) in seen_classes:
@@ -2282,20 +2312,27 @@ class OpenFold3Plugin(UpstreamPlugin):
                 if cur_owner is not None:
                     continue
 
-                def _make_diff_wrapper(orig_fn: Any) -> Any:
+                def _make_diff_wrapper(
+                    orig_fn: Any,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
                     @functools.wraps(orig_fn)
                     def _cls_diff_forward(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
+                            return orig_fn(inst, *args, **kwargs)
                         if (
                             detect_diffusion_transformer_module(inst, attn_mask_bias=-1e9) is not None
-                            and not is_instance_method_patched(inst, "forward", owner_plugin=self.name)
+                            and not is_instance_method_patched(inst, "forward")
                         ):
-                            res = patch_diffusion_transformer_module(
-                                inst,
-                                plugin_name=self.name,
-                                orig_registry=_ORIGINAL_INST_FORWARDS,
-                                attn_mask_bias=-1e9,
-                                allow_inference_cache=self._allow_inference_cache,
-                            )
+                            with patch_source_scope(cls_src):
+                                res = patch_diffusion_transformer_module(
+                                    inst,
+                                    plugin_name=self.name,
+                                    orig_registry=_ORIGINAL_INST_FORWARDS,
+                                    attn_mask_bias=-1e9,
+                                    allow_inference_cache=self._allow_inference_cache,
+                                )
                             if res.active:
                                 with _STATE_LOCK:
                                     _AUTO_PATCHED_INSTANCES.add(inst)
@@ -2316,16 +2353,61 @@ class OpenFold3Plugin(UpstreamPlugin):
                 patched.append(sym)
 
         if not found_any and not already_active:
+            if saw_explicit_api:
+                return PatchResult(self.name, active=False, reason="explicit_api")
             reason = "openfold3_not_installed"
             if strict:
                 raise RuntimeError(f"OpenFold3 plugin unavailable: {reason}")
             return PatchResult(self.name, active=False, reason=reason)
+
+        def _reset_graph(inst: Any) -> None:
+            try:
+                from ariax_formers.plugins import boltz2 as _b2
+
+                _b2._reset_diff_graph_runner(inst)
+            except Exception:
+                pass
+
+        def _unpatch_lazy(inst: Any) -> None:
+            unpatch_module(inst)
+            _reset_graph(inst)
+
+        def _cleanup(inst: Any) -> None:
+            _ORIGINAL_INST_FORWARDS.pop(inst, None)
+            _reset_graph(inst)
+            try:
+                from ariax_formers.torch.weight_cache import GLOBAL_TORCH_SLAB_CACHE
+
+                GLOBAL_TORCH_SLAB_CACHE.invalidate(inst)
+            except ImportError:
+                pass
+
         self._active = True
+        finalize_plugin_provenance(
+            self,
+            eff_source=eff_source,
+            prev_source=prev_source,
+            upgrading_source=upgrading_source,
+            config_changed=config_changed,
+            refresh_fn=lambda **kw: refresh_lazy_plugin_instances(
+                self.name,
+                auto_instances=_AUTO_PATCHED_INSTANCES,
+                lock=_STATE_LOCK,
+                extra_registries=(_ORIGINAL_INST_FORWARDS,),
+                unpatch_fn=_unpatch_lazy,
+                cleanup_autopth=_cleanup,
+                **kw,
+            ),
+            detail=(
+                f"precision_mode={self._precision_mode}, enable_frozen_bwd={self._enable_frozen_bwd}, "
+                f"allow_inference_cache={self._allow_inference_cache}"
+            ),
+        )
         if already_active:
             return PatchResult(
                 self.name,
                 active=True,
-                reason="patched" if patched else "already_patched",
+                reason="patched" if (patched or upgrading_source or config_changed) else "already_patched",
                 patched_symbols=tuple(self._patched_symbols),
             )
         return PatchResult(self.name, active=True, reason="patched", patched_symbols=tuple(patched))
@@ -2340,12 +2422,16 @@ class OpenFold3Plugin(UpstreamPlugin):
             from ariax_formers.plugins import boltz2 as _b2
 
             for inst in insts:
-                _b2._reset_diff_graph_runner(inst)
+                if not is_instance_method_patched(inst, "forward") or is_instance_method_patched(
+                    inst, "forward", owner_plugin=self.name
+                ):
+                    _b2._reset_diff_graph_runner(inst)
         except Exception:
             pass
         PATCH_MANAGER.unpatch_plugin(self.name)
         self._patched_symbols.clear()
         self._active = False
+        self._clear_patch_source()
         return PatchResult(self.name, active=False, reason="unpatched")
 
 

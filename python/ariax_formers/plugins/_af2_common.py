@@ -42,8 +42,9 @@ import weakref
 from ariax_formers.core import backends as afm_backends
 from ariax_formers.core import contract as afm_contract
 from ariax_formers.core import env as afm_env
+from ariax_formers.core.patch_manager import PATCH_MANAGER, current_patch_source
 from ariax_formers.jax import prng_compat
-from ariax_formers.plugins import PatchResult, UpstreamPlugin
+from ariax_formers.plugins import PatchResult, UpstreamPlugin, should_skip_candidate_module
 from ariax_formers.plugins._slab_cache import (
     GLOBAL_HOST_SLAB_CACHE,
     HostSlabCache,
@@ -5608,12 +5609,13 @@ def restore_run_model_instances(plugin_name: str | None = None) -> int:
             own_dict = getattr(inst, "__dict__", {})
             for attr_name, (orig_kind, orig_payload, installed_tok) in reversed(list(saved_attrs.items())):
                 try:
-                    installed_val = (
-                        installed_tok()
-                        if isinstance(installed_tok, weakref.ReferenceType)
-                        else installed_tok
-                    )
-                    if attr_name in own_dict and own_dict[attr_name] is not installed_val:
+                    if isinstance(installed_tok, weakref.ReferenceType):
+                        installed_val = installed_tok()
+                        if installed_val is None:
+                            continue
+                    else:
+                        installed_val = installed_tok
+                    if own_dict.get(attr_name, _MISSING) is not installed_val:
                         continue
                     if orig_kind == "del":
                         if attr_name in own_dict:
@@ -6564,6 +6566,28 @@ def _make_fine_sublayer_factory(op_name: str) -> Callable[..., Callable[..., Any
 # ---------------------------------------------------------------------------
 
 
+_MISSING = object()
+
+
+def _live_static_attr(target: Any, attr_name: str) -> Any:
+    own_dict = getattr(target, "__dict__", None)
+    if isinstance(own_dict, Mapping):
+        return own_dict.get(attr_name, _MISSING)
+    return inspect.getattr_static(target, attr_name, _MISSING)
+
+
+def _resolve_mro_base_attr(target: Any, attr_name: str) -> Any:
+    if not isinstance(target, type):
+        return _MISSING
+    for base in target.__mro__[1:]:
+        if attr_name in base.__dict__:
+            raw = base.__dict__[attr_name]
+            if isinstance(raw, (classmethod, staticmethod)):
+                return raw.__get__(None, target)
+            return raw
+    return _MISSING
+
+
 @dataclass
 class _SavedAttr:
     target: Any
@@ -6585,6 +6609,9 @@ class _SharedSymbolEntry:
     raw_value: Any
     installed_value: Any
     symbol: str
+    owner_plugin: Any | None = None
+    wrapper_factory: Callable[..., Callable[..., Any]] | None = None
+    strict: bool = False
 
 
 _SHARED_SYMBOL_LOCK = threading.RLock()
@@ -6595,6 +6622,7 @@ class Af2PatchPlugin(UpstreamPlugin):
     """Shared reversible, thread-safe, idempotent plugin base for AF2 ecosystems."""
 
     root_package: str = ""
+    sibling_roots: tuple[str, ...] = ()
     outer_model_module: str = ""
     module_names: tuple[str, ...] = ()
     folding_module_names: tuple[str, ...] = ()
@@ -6605,6 +6633,7 @@ class Af2PatchPlugin(UpstreamPlugin):
         super().__init__()
         self._lock = threading.RLock()
         self._saved: dict[tuple[int, str], _SavedAttr] = {}
+        self._saw_explicit_api: bool = False
 
     def _record_and_set(
         self,
@@ -6643,6 +6672,9 @@ class Af2PatchPlugin(UpstreamPlugin):
                     raw_value=raw_val,
                     installed_value=new_value,
                     symbol=symbol,
+                    owner_plugin=self,
+                    wrapper_factory=wrapper_factory,
+                    strict=strict,
                 )
             )
             setattr(target, attr_name, new_value)
@@ -6676,6 +6708,13 @@ class Af2PatchPlugin(UpstreamPlugin):
     ) -> bool:
         if target is None or not hasattr(target, attr_name):
             return False
+        # A permitted package can re-export a class from an opted-out sibling.
+        # Also recheck the candidate after import, when its flags are available.
+        target_cls = target if isinstance(target, type) else None
+        module_name = symbol.rsplit(".", 2 if target_cls is not None else 1)[0]
+        if should_skip_candidate_module(module_name, target_cls=target_cls):
+            self._saw_explicit_api = True
+            return False
         key = (id(target), attr_name)
         if key in self._saved:
             return False
@@ -6694,10 +6733,34 @@ class Af2PatchPlugin(UpstreamPlugin):
         return True
 
     def _precheck_available(self, *, strict: bool) -> PatchResult | None:
-        if afm_env.package_uses_explicit_api(self.root_package):
-            return PatchResult(self.name, active=False, reason="explicit_api")
         if not afm_env.native_trunk_enabled():
             return PatchResult(self.name, active=False, reason="disabled_by_env")
+        if self.sibling_roots:
+            roots = tuple(r for r in (self.root_package, *self.sibling_roots) if r)
+            any_available = False
+            any_skipped = False
+            any_usable = False
+            for root in roots:
+                avail = is_module_available(root)
+                skipped = should_skip_candidate_module(root)
+                if avail:
+                    any_available = True
+                if skipped:
+                    any_skipped = True
+                if avail and not skipped:
+                    any_usable = True
+            if any_usable:
+                return None
+            if any_skipped:
+                return PatchResult(self.name, active=False, reason="explicit_api")
+            if not any_available:
+                msg = "package_not_installed"
+                if strict_mode(strict):
+                    raise RuntimeError(f"ariax-formers[{self.name}] unavailable: {msg}")
+                return PatchResult(self.name, active=False, reason=msg)
+            return None
+        if should_skip_candidate_module(self.root_package):
+            return PatchResult(self.name, active=False, reason="explicit_api")
         if self.root_package and not is_module_available(self.root_package):
             msg = "package_not_installed"
             if strict_mode(strict):
@@ -6705,8 +6768,8 @@ class Af2PatchPlugin(UpstreamPlugin):
             return PatchResult(self.name, active=False, reason=msg)
         return None
 
-    def _apply_seams(self, *, strict: bool, allow_bindcraft: bool = False) -> None:
-        self._apply_seams_for(
+    def _apply_seams(self, *, strict: bool, allow_bindcraft: bool = False) -> bool:
+        return self._apply_seams_for(
             outer_model_module=self.outer_model_module,
             extra_outer_hooks=self.extra_outer_hooks,
             module_names=self.module_names,
@@ -6724,26 +6787,30 @@ class Af2PatchPlugin(UpstreamPlugin):
         folding_module_names: tuple[str, ...] = (),
         strict: bool,
         allow_bindcraft: bool = False,
-    ) -> None:
+    ) -> bool:
+        saw_explicit_api = False
         # Outer AOT RunModel seam.
         if outer_model_module:
-            rm_mod = safe_import_module(outer_model_module, allow_bindcraft=allow_bindcraft)
-            rm_cls = getattr(rm_mod, "RunModel", None) if rm_mod is not None else None
-            if rm_cls is not None:
-                self._patch_method(
-                    rm_cls,
-                    "__init__",
-                    _wrap_run_model_init,
-                    symbol=f"{outer_model_module}.RunModel.__init__",
-                    strict=strict,
-                )
-                self._patch_method(
-                    rm_cls,
-                    "predict",
-                    _wrap_run_model_predict,
-                    symbol=f"{outer_model_module}.RunModel.predict",
-                    strict=strict,
-                )
+            if should_skip_candidate_module(outer_model_module):
+                saw_explicit_api = True
+            else:
+                rm_mod = safe_import_module(outer_model_module, allow_bindcraft=allow_bindcraft)
+                rm_cls = getattr(rm_mod, "RunModel", None) if rm_mod is not None else None
+                if rm_cls is not None:
+                    self._patch_method(
+                        rm_cls,
+                        "__init__",
+                        _wrap_run_model_init,
+                        symbol=f"{outer_model_module}.RunModel.__init__",
+                        strict=strict,
+                    )
+                    self._patch_method(
+                        rm_cls,
+                        "predict",
+                        _wrap_run_model_predict,
+                        symbol=f"{outer_model_module}.RunModel.predict",
+                        strict=strict,
+                    )
 
         # Extra ecosystem-specific outer hooks.
         wrapper_map = {
@@ -6752,22 +6819,9 @@ class Af2PatchPlugin(UpstreamPlugin):
             "run_model_init": _wrap_run_model_init,
             "run_model_predict": _wrap_run_model_predict,
         }
-        auto_hook_mod = None
-        for _sc_name in ("ariax_formers._hook.sitecustomize", "sitecustomize"):
-            _sc = sys.modules.get(_sc_name)
-            if (
-                _sc is not None
-                and callable(getattr(_sc, "is_auto_patch_active", None))
-                and _sc.is_auto_patch_active()
-            ):
-                auto_hook_mod = _sc
-                break
         for mod_name, cls_name, attr_name, kind in extra_outer_hooks:
-            if (
-                auto_hook_mod is not None
-                and callable(getattr(auto_hook_mod, "_package_uses_explicit_api", None))
-                and auto_hook_mod._package_uses_explicit_api(mod_name)
-            ):
+            if should_skip_candidate_module(mod_name):
+                saw_explicit_api = True
                 continue
             mod = safe_import_module(mod_name, allow_bindcraft=allow_bindcraft)
             if mod is None:
@@ -6788,6 +6842,9 @@ class Af2PatchPlugin(UpstreamPlugin):
             ("EvoformerIteration", _wrap_evoformer_iteration_call),
         )
         for mod_name in module_names:
+            if should_skip_candidate_module(mod_name):
+                saw_explicit_api = True
+                continue
             mod = safe_import_module(mod_name, allow_bindcraft=allow_bindcraft)
             if mod is None:
                 continue
@@ -6826,6 +6883,9 @@ class Af2PatchPlugin(UpstreamPlugin):
 
         # StructureModule & fine IPA seams (folding_multimer / folding).
         for mod_name in folding_module_names:
+            if should_skip_candidate_module(mod_name):
+                saw_explicit_api = True
+                continue
             mod = safe_import_module(mod_name, allow_bindcraft=allow_bindcraft)
             if mod is None:
                 continue
@@ -6849,13 +6909,19 @@ class Af2PatchPlugin(UpstreamPlugin):
                     symbol=f"{mod_name}.{cls_name}.__call__",
                     strict=strict,
                 )
+        if saw_explicit_api:
+            self._saw_explicit_api = True
+        return saw_explicit_api
 
-    def patch(self, *, strict: bool = False, allow_bindcraft: bool = False) -> PatchResult:
+    def _patch_inner(self, *, strict: bool = False, allow_bindcraft: bool = False) -> PatchResult:
         with self._lock:
             already_active = self._active
             early = self._precheck_available(strict=strict)
             if early is not None:
                 if already_active:
+                    eff_src = current_patch_source()
+                    self._mark_patch_source(eff_src)
+                    PATCH_MANAGER.upgrade_plugin_source(self.name, eff_src)
                     return PatchResult(
                         self.name,
                         active=True,
@@ -6865,18 +6931,26 @@ class Af2PatchPlugin(UpstreamPlugin):
                 return early
 
             prev_count = len(self._patched_symbols)
+            self._saw_explicit_api = False
             try:
-                self._apply_seams(strict=strict, allow_bindcraft=allow_bindcraft)
+                saw_explicit_api = bool(
+                    self._apply_seams(strict=strict, allow_bindcraft=allow_bindcraft)
+                ) or bool(self._saw_explicit_api)
             except Exception:
                 if not already_active:
                     self.unpatch()
                 raise
             if not self._patched_symbols:
+                if saw_explicit_api:
+                    return PatchResult(self.name, active=False, reason="explicit_api")
                 msg = "no_target_symbols_found"
                 if strict_mode(strict):
                     raise RuntimeError(f"ariax-formers[{self.name}] unavailable: {msg}")
                 return PatchResult(self.name, active=False, reason=msg)
             self._active = True
+            eff_src = current_patch_source()
+            self._mark_patch_source(eff_src)
+            PATCH_MANAGER.upgrade_plugin_source(self.name, eff_src)
             newly_patched = len(self._patched_symbols) > prev_count
             return PatchResult(
                 self.name,
@@ -6885,6 +6959,17 @@ class Af2PatchPlugin(UpstreamPlugin):
                 patched_symbols=tuple(self._patched_symbols),
             )
 
+    def patch(self, *, strict: bool = False, allow_bindcraft: bool = False) -> PatchResult:
+        with PATCH_MANAGER.install_guard(self.name) as entered:
+            if not entered:
+                return PatchResult(
+                    self.name,
+                    active=bool(self._active),
+                    reason="already_patched" if self._active else "installing",
+                    patched_symbols=tuple(self._patched_symbols),
+                )
+            return self._patch_inner(strict=strict, allow_bindcraft=allow_bindcraft)
+
     def unpatch(self) -> PatchResult:
         with self._lock:
             with _SHARED_SYMBOL_LOCK:
@@ -6892,10 +6977,11 @@ class Af2PatchPlugin(UpstreamPlugin):
                     stack = _SHARED_SYMBOL_STACKS.get(key)
                     if not stack:
                         try:
-                            if saved.had_own_attr:
-                                setattr(saved.target, saved.attr_name, saved.raw_value)
-                            else:
-                                delattr(saved.target, saved.attr_name)
+                            if _live_static_attr(saved.target, saved.attr_name) is saved.installed_value:
+                                if saved.had_own_attr:
+                                    setattr(saved.target, saved.attr_name, saved.raw_value)
+                                else:
+                                    delattr(saved.target, saved.attr_name)
                         except Exception:
                             pass
                         continue
@@ -6909,23 +6995,99 @@ class Af2PatchPlugin(UpstreamPlugin):
                     if idx == len(stack) - 1:
                         entry = stack.pop()
                         try:
-                            if entry.had_own_attr:
-                                setattr(entry.target, entry.attr_name, entry.raw_value)
-                            else:
-                                delattr(entry.target, entry.attr_name)
+                            if _live_static_attr(entry.target, entry.attr_name) is entry.installed_value:
+                                if entry.had_own_attr:
+                                    setattr(entry.target, entry.attr_name, entry.raw_value)
+                                else:
+                                    delattr(entry.target, entry.attr_name)
                         except Exception:
                             pass
                         if not stack:
                             _SHARED_SYMBOL_STACKS.pop(key, None)
                     else:
                         # Out-of-order unpatch: transfer original pre-wrap value upward
-                        # so the remaining top owner restores the true original once it exits.
+                        # and rebuild surviving outer wrappers so the removed wrapper
+                        # is never left captured in the live call chain.
                         removed = stack.pop(idx)
+                        if stack[idx].raw_value is not removed.installed_value:
+                            continue
                         stack[idx].had_own_attr = removed.had_own_attr
                         stack[idx].raw_value = removed.raw_value
+                        next_saved = getattr(stack[idx].owner_plugin, "_saved", None)
+                        if isinstance(next_saved, dict) and key in next_saved:
+                            next_saved[key].had_own_attr = removed.had_own_attr
+                            next_saved[key].raw_value = removed.raw_value
+                        surviving = stack[idx:]
+                        # An external replacement can also separate two surviving
+                        # wrappers. Rebuilding across that gap would erase it.
+                        if any(
+                            outer.raw_value is not inner.installed_value
+                            for inner, outer in zip(surviving, surviving[1:])
+                        ):
+                            continue
+                        live = _live_static_attr(removed.target, removed.attr_name)
+                        if (
+                            live is stack[-1].installed_value
+                            and all(
+                                e.owner_plugin is not None and e.wrapper_factory is not None
+                                for e in surviving
+                            )
+                        ):
+                            rebuilt: list[tuple[_SharedSymbolEntry, bool, Any, Any]] = []
+                            can_rebuild = True
+                            prev_wrapped: Any = None
+                            for step_i, e in enumerate(surviving):
+                                if step_i == 0:
+                                    step_had_own = removed.had_own_attr
+                                    step_raw_val = removed.raw_value
+                                    orig_callable = (
+                                        (
+                                            step_raw_val.__get__(None, removed.target)
+                                            if isinstance(step_raw_val, (classmethod, staticmethod))
+                                            else step_raw_val
+                                        )
+                                        if step_had_own
+                                        else _resolve_mro_base_attr(removed.target, removed.attr_name)
+                                    )
+                                else:
+                                    step_had_own = True
+                                    step_raw_val = prev_wrapped
+                                    orig_callable = prev_wrapped
+                                if orig_callable is _MISSING or not callable(orig_callable):
+                                    can_rebuild = False
+                                    break
+                                try:
+                                    new_wrapped = e.owner_plugin._build_wrapped_attr(
+                                        removed.target,
+                                        removed.attr_name,
+                                        orig_callable,
+                                        e.wrapper_factory,
+                                        strict=e.strict,
+                                    )
+                                except Exception:
+                                    can_rebuild = False
+                                    break
+                                rebuilt.append((e, step_had_own, step_raw_val, new_wrapped))
+                                prev_wrapped = new_wrapped
+                            if can_rebuild and rebuilt:
+                                for e, step_had_own, step_raw_val, new_wrapped in rebuilt:
+                                    e.had_own_attr = step_had_own
+                                    e.raw_value = step_raw_val
+                                    e.installed_value = new_wrapped
+                                    owner_saved = getattr(e.owner_plugin, "_saved", None)
+                                    if isinstance(owner_saved, dict) and key in owner_saved:
+                                        owner_saved[key].had_own_attr = step_had_own
+                                        owner_saved[key].raw_value = step_raw_val
+                                        owner_saved[key].installed_value = new_wrapped
+                                try:
+                                    setattr(removed.target, removed.attr_name, rebuilt[-1][3])
+                                except Exception:
+                                    pass
             self._saved.clear()
             self._patched_symbols.clear()
             self._active = False
+            self._saw_explicit_api = False
+            self._clear_patch_source()
         restore_run_model_instances(self.name)
         clear_af2_slab_caches()
         _reset_logged_reasons()

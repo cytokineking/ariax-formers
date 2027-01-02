@@ -45,15 +45,28 @@ from ariax_formers.core.env import (
 )
 from ariax_formers.core.patch_manager import (
     PATCH_MANAGER,
+    current_patch_source,
+    higher_patch_source,
     is_instance_method_patched,
     patch_instance_method,
+    patch_source_scope,
     unpatch_instance_method,
 )
 from ariax_formers.plugins import (
     PatchResult,
     UpstreamPlugin,
-    check_plugin_backend_eligibility,
     register_plugin,
+    should_skip_candidate_module,
+)
+from ariax_formers.plugins._patch_helpers import (
+    begin_plugin_config_upgrade,
+    can_fallback_restore_forward,
+    finalize_plugin_provenance,
+    guarded_plugin_patch,
+    promote_autopth_instance,
+    refresh_lazy_plugin_instances,
+    resolve_candidate_class,
+    should_skip_lazy_autopatch,
 )
 
 logger = logging.getLogger("ariax_formers.plugins.boltz2")
@@ -3316,6 +3329,7 @@ def _get_or_build_diff_bias_proj_slab_v2(
         from ariax_formers.torch.weight_cache import (
             _ensure_non_inference_slab,
             _module_weight_epoch,
+            is_in_graph_capture,
         )
     except Exception:
         return None
@@ -3354,6 +3368,8 @@ def _get_or_build_diff_bias_proj_slab_v2(
             if per_owner is not None and key in per_owner:
                 per_owner.move_to_end(key)
                 return per_owner[key]
+    if is_in_graph_capture():
+        return None
     try:
         with torch.inference_mode(False), torch.no_grad():
             weights = weights_fn()
@@ -4989,9 +5005,15 @@ def _patch_weighted_rigid_align_symbols(
     imp = importlib.import_module if import_fn is None else import_fn
     added: list[str] = []
     for mod_name, fn_name in targets:
+        if should_skip_candidate_module(mod_name):
+            continue
         try:
             mod = imp(mod_name)
         except (ImportError, ModuleNotFoundError):
+            continue
+        if should_skip_candidate_module(mod_name) or bool(
+            getattr(mod, "__ariax_formers_explicit_api__", False)
+        ):
             continue
         orig_fn = getattr(mod, fn_name, None)
         if not callable(orig_fn):
@@ -5760,7 +5782,9 @@ def patch_diffusion_transformer_module(
 
     active_cache = GLOBAL_TORCH_SLAB_CACHE if cache is None else cache
     if is_instance_method_patched(mod, "forward", owner_plugin=plugin_name):
-        return PatchResult(plugin_name, active=True, reason="already_patched", patched_symbols=(f"{type(mod).__name__}.forward",))
+        if not promote_autopth_instance(mod, plugin_name, auto_instances=_AUTO_PATCHED_INSTANCES, lock=_WS_LOCK):
+            return PatchResult(plugin_name, active=True, reason="already_patched", patched_symbols=(f"{type(mod).__name__}.forward",))
+        orig_registry.pop(mod, None)
     if is_instance_method_patched(mod, "forward"):
         return PatchResult(plugin_name, active=False, reason="already_owned_by_other_plugin")
     spec = detect_diffusion_transformer_module(mod, attn_mask_bias=attn_mask_bias)
@@ -5910,7 +5934,15 @@ def patch_diffusion_transformer_module(
                     if is_recording_capture_masks():
                         sm_cls = _scan_single_mask_uncached(seq_mask_in)
                 if sm_cls == "non_binary":
+                    if not capturing_now:
+                        _record_capture_mask_oracle(
+                            self_mod, orig_sm_shape_ref, sm_cls, None
+                        )
                     return _decline("non_binary_seq_mask")
+                if sm_cls is None and not capturing_now:
+                    _record_capture_mask_oracle(
+                        self_mod, orig_sm_shape_ref, "ambiguous", None
+                    )
                 if sm_cls is None and capturing_now:
                     oracle_hit = _lookup_capture_mask_oracle(self_mod, seq_mask_in)
                     if oracle_hit is not None:
@@ -6775,7 +6807,9 @@ def patch_atom_transformer_module(
 
     active_cache = GLOBAL_TORCH_SLAB_CACHE if cache is None else cache
     if is_instance_method_patched(mod, "forward", owner_plugin=plugin_name):
-        return PatchResult(plugin_name, active=True, reason="already_patched", patched_symbols=(f"{type(mod).__name__}.forward",))
+        if not promote_autopth_instance(mod, plugin_name, auto_instances=_AUTO_PATCHED_INSTANCES, lock=_WS_LOCK):
+            return PatchResult(plugin_name, active=True, reason="already_patched", patched_symbols=(f"{type(mod).__name__}.forward",))
+        orig_registry.pop(mod, None)
     if is_instance_method_patched(mod, "forward"):
         return PatchResult(plugin_name, active=False, reason="already_owned_by_other_plugin")
     spec = detect_atom_transformer_module(mod, default_kv_mode=default_kv_mode, attn_mask_bias=attn_mask_bias)
@@ -7176,7 +7210,9 @@ def patch_module(
     prec_flags = _resolve_precision_mode_flags(precision_mode, strict=True)
     eff_enable_frozen_bwd = bool(enable_frozen_bwd) and not _prec_forbids_frozen_bwd(prec_flags)
     active_cache = GLOBAL_TORCH_SLAB_CACHE if cache is None else cache
-    if is_instance_method_patched(mod, "forward", owner_plugin="boltz2"):
+    if is_instance_method_patched(mod, "forward", owner_plugin="boltz2") and not promote_autopth_instance(
+        mod, "boltz2", auto_instances=_AUTO_PATCHED_INSTANCES, lock=_WS_LOCK, unpatch_fn=unpatch_module
+    ):
         return PatchResult("boltz2", active=True, reason="already_patched", patched_symbols=(f"{type(mod).__name__}.forward",))
     spec = detect_boltz2_module(mod)
     if spec is None:
@@ -7953,8 +7989,16 @@ def unpatch_module(mod: Any) -> PatchResult:
     orig = _ORIGINAL_INST_FORWARDS.pop(mod, None)
     if not removed_pm and orig is None:
         return PatchResult("boltz2", active=False, reason="not_patched")
-    if not removed_fwd and orig is not None:
+    fwd_still_patched = is_instance_method_patched(mod, "forward")
+    if (
+        not removed_fwd
+        and orig is not None
+        and not fwd_still_patched
+        and can_fallback_restore_forward(mod, "boltz2")
+    ):
         _restore_orig_forward(mod, orig)
+    if not removed_pm and fwd_still_patched:
+        return PatchResult("boltz2", active=False, reason="owned_by_other_plugin")
     _reset_diff_graph_runner(mod)
     try:
         from ariax_formers.torch.weight_cache import GLOBAL_TORCH_SLAB_CACHE
@@ -7985,6 +8029,7 @@ class Boltz2Plugin(UpstreamPlugin):
         self._precision_mode = "exact"
         self._allow_inference_cache = False
 
+    @guarded_plugin_patch
     def patch(
         self,
         *,
@@ -7993,20 +8038,21 @@ class Boltz2Plugin(UpstreamPlugin):
         precision_mode: str | None = None,
         allow_inference_cache: bool = False,
     ) -> PatchResult:
-        if not native_trunk_enabled():
-            return PatchResult(self.name, active=False, reason="disabled_by_env")
-        inelig = check_plugin_backend_eligibility(self.name, strict=strict)
-        if inelig is not None:
-            return inelig
         eff_precision_mode = _resolve_torch_plugin_precision_mode(precision_mode, strict=strict)
+        eff_source = current_patch_source()
         already_active = self._active
+        prev_source, upgrading_source, should_apply_config = begin_plugin_config_upgrade(
+            self, eff_source=eff_source, already_active=already_active
+        )
 
-        import importlib
-
-        if not already_active:
+        prev_cfg = (self._enable_frozen_bwd, self._precision_mode, self._allow_inference_cache)
+        if should_apply_config:
             self._enable_frozen_bwd = bool(enable_frozen_bwd)
             self._precision_mode = eff_precision_mode
             self._allow_inference_cache = bool(allow_inference_cache)
+        config_changed = already_active and should_apply_config and (
+            (self._enable_frozen_bwd, self._precision_mode, self._allow_inference_cache) != prev_cfg
+        )
         patched: list[str] = []
         target_classes = (
             ("boltz.model.layers.pairformer", "PairformerModule"),
@@ -8020,14 +8066,14 @@ class Boltz2Plugin(UpstreamPlugin):
         )
         seen_classes: set[int] = set()
         found_any = False
-        with PATCH_MANAGER.transaction(self.name):
+        saw_explicit_api = False
+        # A later import can reveal new classes after an explicit install.
+        install_source = higher_patch_source(prev_source, eff_source)
+        with patch_source_scope(install_source), PATCH_MANAGER.transaction(self.name):
             for mod_name, cls_name in target_classes:
-                try:
-                    mod = importlib.import_module(mod_name)
-                except (ImportError, ModuleNotFoundError):
-                    continue
-                cls = getattr(mod, cls_name, None)
-                if not isinstance(cls, type) or not hasattr(cls, "forward"):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
                     continue
                 found_any = True
                 if id(cls) in seen_classes:
@@ -8037,16 +8083,23 @@ class Boltz2Plugin(UpstreamPlugin):
                 if cur_owner is not None:
                     continue
 
-                def _make_wrapper(orig_fn: Any) -> Any:
+                def _make_wrapper(
+                    orig_fn: Any,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
                     @functools.wraps(orig_fn)
                     def _cls_forward(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
+                            return orig_fn(inst, *args, **kwargs)
                         if detect_boltz2_module(inst) is not None and not is_instance_method_patched(inst, "forward"):
-                            res = patch_module(
-                                inst,
-                                enable_frozen_bwd=self._enable_frozen_bwd,
-                                precision_mode=self._precision_mode,
-                                allow_inference_cache=self._allow_inference_cache,
-                            )
+                            with patch_source_scope(cls_src):
+                                res = patch_module(
+                                    inst,
+                                    enable_frozen_bwd=self._enable_frozen_bwd,
+                                    precision_mode=self._precision_mode,
+                                    allow_inference_cache=self._allow_inference_cache,
+                                )
                             if res.active:
                                 with _WS_LOCK:
                                     _AUTO_PATCHED_INSTANCES.add(inst)
@@ -8071,12 +8124,9 @@ class Boltz2Plugin(UpstreamPlugin):
                 ("boltz.model.modules.transformersv2", "DiffusionTransformer"),
                 ("boltz.model.modules.diffusionv2", "DiffusionTransformer"),
             ):
-                try:
-                    mod = importlib.import_module(mod_name)
-                except (ImportError, ModuleNotFoundError):
-                    continue
-                cls = getattr(mod, cls_name, None)
-                if not isinstance(cls, type) or not hasattr(cls, "forward"):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
                     continue
                 found_any = True
                 if id(cls) in seen_classes:
@@ -8086,20 +8136,27 @@ class Boltz2Plugin(UpstreamPlugin):
                 if cur_owner is not None:
                     continue
 
-                def _make_diff_wrapper(orig_fn: Any) -> Any:
+                def _make_diff_wrapper(
+                    orig_fn: Any,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
                     @functools.wraps(orig_fn)
                     def _cls_diff_forward(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
+                            return orig_fn(inst, *args, **kwargs)
                         if (
                             detect_diffusion_transformer_module(inst, attn_mask_bias=-1e6) is not None
-                            and not is_instance_method_patched(inst, "forward", owner_plugin=self.name)
+                            and not is_instance_method_patched(inst, "forward")
                         ):
-                            res = patch_diffusion_transformer_module(
-                                inst,
-                                plugin_name=self.name,
-                                orig_registry=_ORIGINAL_INST_FORWARDS,
-                                attn_mask_bias=-1e6,
-                                allow_inference_cache=self._allow_inference_cache,
-                            )
+                            with patch_source_scope(cls_src):
+                                res = patch_diffusion_transformer_module(
+                                    inst,
+                                    plugin_name=self.name,
+                                    orig_registry=_ORIGINAL_INST_FORWARDS,
+                                    attn_mask_bias=-1e6,
+                                    allow_inference_cache=self._allow_inference_cache,
+                                )
                             if res.active:
                                 with _WS_LOCK:
                                     _AUTO_PATCHED_INSTANCES.add(inst)
@@ -8114,7 +8171,7 @@ class Boltz2Plugin(UpstreamPlugin):
                                 args=args,
                                 kwargs=kwargs,
                             )
-                        elif not is_instance_method_patched(inst, "forward", owner_plugin=self.name):
+                        elif not is_instance_method_patched(inst, "forward"):
                             det_reason = "training_mode" if getattr(inst, "training", False) else "spec_not_matched"
                             record_decline(self.name, "diff_transformer_detect", det_reason)
                             _record_receiver_decline(
@@ -8146,12 +8203,9 @@ class Boltz2Plugin(UpstreamPlugin):
                 ("boltz.model.modules.encoders", "AtomTransformer"),
                 ("boltz.model.modules.transformersv2", "AtomTransformer"),
             ):
-                try:
-                    mod = importlib.import_module(mod_name)
-                except (ImportError, ModuleNotFoundError):
-                    continue
-                cls = getattr(mod, cls_name, None)
-                if not isinstance(cls, type) or not hasattr(cls, "forward"):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
                     continue
                 found_any = True
                 if id(cls) in seen_classes:
@@ -8161,21 +8215,28 @@ class Boltz2Plugin(UpstreamPlugin):
                 if cur_owner is not None:
                     continue
 
-                def _make_atom_wrapper(orig_fn: Any) -> Any:
+                def _make_atom_wrapper(
+                    orig_fn: Any,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
                     @functools.wraps(orig_fn)
                     def _cls_atom_forward(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
+                            return orig_fn(inst, *args, **kwargs)
                         if (
                             detect_atom_transformer_module(inst, default_kv_mode="none", attn_mask_bias=-1e6) is not None
                             and not is_instance_method_patched(inst, "forward")
                         ):
-                            res = patch_atom_transformer_module(
-                                inst,
-                                plugin_name=self.name,
-                                orig_registry=_ORIGINAL_INST_FORWARDS,
-                                default_kv_mode="none",
-                                attn_mask_bias=-1e6,
-                                allow_inference_cache=self._allow_inference_cache,
-                            )
+                            with patch_source_scope(cls_src):
+                                res = patch_atom_transformer_module(
+                                    inst,
+                                    plugin_name=self.name,
+                                    orig_registry=_ORIGINAL_INST_FORWARDS,
+                                    default_kv_mode="none",
+                                    attn_mask_bias=-1e6,
+                                    allow_inference_cache=self._allow_inference_cache,
+                                )
                             if res.active:
                                 with _WS_LOCK:
                                     _AUTO_PATCHED_INSTANCES.add(inst)
@@ -8199,31 +8260,35 @@ class Boltz2Plugin(UpstreamPlugin):
                 ("boltz.model.modules.diffusionv2", "AtomDiffusion"),
                 ("boltz.model.modules.diffusion", "AtomDiffusion"),
             ):
-                try:
-                    mod = importlib.import_module(mod_name)
-                except (ImportError, ModuleNotFoundError):
-                    continue
-                cls = getattr(mod, cls_name, None)
-                if not isinstance(cls, type) or not hasattr(cls, "forward"):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
                     continue
                 found_any = True
                 if id(cls) in seen_classes:
                     continue
                 seen_classes.add(id(cls))
                 if PATCH_MANAGER.get_owner(cls, "forward") is None:
-                    def _make_adiff_wrapper(orig_fn: Any) -> Any:
+                    def _make_adiff_wrapper(
+                        orig_fn: Any,
+                        _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                    ) -> Any:
                         @functools.wraps(orig_fn)
                         def _cls_adiff_forward(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
+                            skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                            if skip:
+                                return orig_fn(inst, *args, **kwargs)
                             needs_patch = not is_instance_method_patched(inst, "forward") or (
                                 callable(getattr(inst, "preconditioned_network_forward", None))
                                 and not is_instance_method_patched(inst, "preconditioned_network_forward")
                             )
                             if needs_patch:
-                                res = patch_atom_diffusion_module(
-                                    inst,
-                                    plugin_name=self.name,
-                                    orig_registry=_ORIGINAL_INST_FORWARDS,
-                                )
+                                with patch_source_scope(cls_src):
+                                    res = patch_atom_diffusion_module(
+                                        inst,
+                                        plugin_name=self.name,
+                                        orig_registry=_ORIGINAL_INST_FORWARDS,
+                                    )
                                 if res.active:
                                     with _WS_LOCK:
                                         _AUTO_PATCHED_INSTANCES.add(inst)
@@ -8248,19 +8313,26 @@ class Boltz2Plugin(UpstreamPlugin):
                     patched.append(sym)
 
                 if hasattr(cls, "sample") and PATCH_MANAGER.get_owner(cls, "sample") is None:
-                    def _make_adiff_sample_wrapper(orig_sample_fn: Any) -> Any:
+                    def _make_adiff_sample_wrapper(
+                        orig_sample_fn: Any,
+                        _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                    ) -> Any:
                         @functools.wraps(orig_sample_fn)
                         def _cls_adiff_sample(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
+                            skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst, "sample")
+                            if skip:
+                                return orig_sample_fn(inst, *args, **kwargs)
                             needs_patch = not is_instance_method_patched(inst, "forward") or (
                                 callable(getattr(inst, "preconditioned_network_forward", None))
                                 and not is_instance_method_patched(inst, "preconditioned_network_forward")
                             )
                             if needs_patch:
-                                res = patch_atom_diffusion_module(
-                                    inst,
-                                    plugin_name=self.name,
-                                    orig_registry=_ORIGINAL_INST_FORWARDS,
-                                )
+                                with patch_source_scope(cls_src):
+                                    res = patch_atom_diffusion_module(
+                                        inst,
+                                        plugin_name=self.name,
+                                        orig_registry=_ORIGINAL_INST_FORWARDS,
+                                    )
                                 if res.active:
                                     with _WS_LOCK:
                                         _AUTO_PATCHED_INSTANCES.add(inst)
@@ -8288,15 +8360,24 @@ class Boltz2Plugin(UpstreamPlugin):
                     hasattr(cls, "preconditioned_network_forward")
                     and PATCH_MANAGER.get_owner(cls, "preconditioned_network_forward") is None
                 ):
-                    def _make_adiff_precond_wrapper(orig_precond_fn: Any) -> Any:
+                    def _make_adiff_precond_wrapper(
+                        orig_precond_fn: Any,
+                        _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                    ) -> Any:
                         @functools.wraps(orig_precond_fn)
                         def _cls_adiff_precond(inst: nn.Module, *args: Any, **kwargs: Any) -> Any:
+                            skip, cls_src = should_skip_lazy_autopatch(
+                                _cls_ref, inst, "preconditioned_network_forward"
+                            )
+                            if skip:
+                                return orig_precond_fn(inst, *args, **kwargs)
                             if not is_instance_method_patched(inst, "preconditioned_network_forward"):
-                                res = patch_atom_diffusion_module(
-                                    inst,
-                                    plugin_name=self.name,
-                                    orig_registry=_ORIGINAL_INST_FORWARDS,
-                                )
+                                with patch_source_scope(cls_src):
+                                    res = patch_atom_diffusion_module(
+                                        inst,
+                                        plugin_name=self.name,
+                                        orig_registry=_ORIGINAL_INST_FORWARDS,
+                                    )
                                 if res.active and is_instance_method_patched(
                                     inst, "preconditioned_network_forward", owner_plugin=self.name
                                 ):
@@ -8322,29 +8403,68 @@ class Boltz2Plugin(UpstreamPlugin):
                         self._patched_symbols.append(p_sym)
                     patched.append(p_sym)
 
-            kabsch_added = _patch_weighted_rigid_align_symbols(
-                self.name,
-                (
-                    ("boltz.model.loss.diffusionv2", "weighted_rigid_align"),
-                    ("boltz.model.modules.diffusionv2", "weighted_rigid_align"),
-                ),
-                self._patched_symbols,
+            wra_candidates = (
+                ("boltz.model.loss.diffusionv2", "weighted_rigid_align"),
+                ("boltz.model.modules.diffusionv2", "weighted_rigid_align"),
+            )
+            wra_targets = tuple(
+                pair for pair in wra_candidates if not should_skip_candidate_module(pair[0])
+            )
+            if len(wra_targets) < len(wra_candidates):
+                saw_explicit_api = True
+            kabsch_added = (
+                _patch_weighted_rigid_align_symbols(
+                    self.name,
+                    wra_targets,
+                    self._patched_symbols,
+                )
+                if wra_targets
+                else []
             )
             if kabsch_added:
                 found_any = True
                 patched.extend(kabsch_added)
 
         if not found_any and not already_active:
+            if saw_explicit_api:
+                return PatchResult(self.name, active=False, reason="explicit_api")
             reason = "boltz2_not_installed"
             if strict:
                 raise RuntimeError(f"Boltz-2 plugin unavailable: {reason}")
             return PatchResult(self.name, active=False, reason=reason)
+
+        def _cleanup(inst: Any) -> None:
+            if not is_instance_method_patched(inst, "forward", owner_plugin=self.name):
+                _ORIGINAL_INST_FORWARDS.pop(inst, None)
+            _reset_diff_graph_runner(inst)
+
         self._active = True
+        finalize_plugin_provenance(
+            self,
+            eff_source=eff_source,
+            prev_source=prev_source,
+            upgrading_source=upgrading_source,
+            config_changed=config_changed,
+            refresh_fn=lambda **kw: refresh_lazy_plugin_instances(
+                self.name,
+                auto_instances=_AUTO_PATCHED_INSTANCES,
+                lock=_WS_LOCK,
+                extra_registries=(_ORIGINAL_INST_FORWARDS,),
+                attrs=("forward", "sample", "preconditioned_network_forward"),
+                unpatch_fn=unpatch_module,
+                cleanup_autopth=_cleanup,
+                **kw,
+            ),
+            detail=(
+                f"precision_mode={self._precision_mode}, enable_frozen_bwd={self._enable_frozen_bwd}, "
+                f"allow_inference_cache={self._allow_inference_cache}"
+            ),
+        )
         if already_active:
             return PatchResult(
                 self.name,
                 active=True,
-                reason="patched" if patched else "already_patched",
+                reason="patched" if (patched or upgrading_source or config_changed) else "already_patched",
                 patched_symbols=tuple(self._patched_symbols),
             )
         return PatchResult(self.name, active=True, reason="patched", patched_symbols=tuple(patched))
@@ -8354,12 +8474,16 @@ class Boltz2Plugin(UpstreamPlugin):
             insts = list(_AUTO_PATCHED_INSTANCES)
             _AUTO_PATCHED_INSTANCES.clear()
         for inst in insts:
-            _reset_diff_graph_runner(inst)
+            if not is_instance_method_patched(inst, "forward") or is_instance_method_patched(
+                inst, "forward", owner_plugin=self.name
+            ):
+                _reset_diff_graph_runner(inst)
             unpatch_module(inst)
         clear_boltz2_workspaces()
         PATCH_MANAGER.unpatch_plugin(self.name)
         self._patched_symbols.clear()
         self._active = False
+        self._clear_patch_source()
         return PatchResult(self.name, active=False, reason="unpatched")
 
 

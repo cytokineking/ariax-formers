@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import ast
 from collections import OrderedDict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import functools
 import hashlib
 import inspect
@@ -47,6 +47,7 @@ import logging
 import math
 import os
 import statistics
+import sys
 import textwrap
 import threading
 import time
@@ -70,11 +71,18 @@ from ariax_formers.core.contract import (
     verify_enabled,
     verify_output_structure,
 )
-from ariax_formers.core.env import native_trunk_enabled
+from ariax_formers.core.env import native_trunk_enabled, verbose_summary_enabled
 from ariax_formers.core.patch_manager import (
     PATCH_MANAGER,
+    PATCH_SOURCE_AUTO_PTH,
+    PATCH_SOURCE_EXPLICIT,
     PatchOwnershipError,
+    _BoundInstancePatch,
+    clear_instance_autopatch_opted_out,
+    get_instance_patch_owner,
+    get_instance_patch_source,
     is_instance_method_patched,
+    mark_instance_autopatch_opted_out,
     patch_instance_method,
     unpatch_instance_method,
 )
@@ -436,6 +444,135 @@ def _make_non_retaining_forward_ref(
     if isinstance(orig_forward, types.MethodType) and orig_forward.__self__ is mod:
         return weakref.WeakMethod(orig_forward)
     return lambda _fn=orig_forward: _fn
+
+
+def _lookup_class_patch_info(cls: type, attr: str) -> tuple[str | None, str | None]:
+    """Return ``(owner, source)`` for the defining class attribute in *cls*'s MRO."""
+    for base in cls.__mro__:
+        if attr in base.__dict__:
+            return PATCH_MANAGER.get_owner(base, attr), PATCH_MANAGER.get_source(base, attr)
+    return None, None
+
+
+def _is_delegated_from_owning_plugin(cls_owner: str) -> bool:
+    """Return True when ``convert()`` is called directly from *cls_owner*'s plugin module."""
+    if not cls_owner:
+        return False
+    target_mod = f"ariax_formers.plugins.{cls_owner}"
+    frame: types.FrameType | None = None
+    try:
+        frame = sys._getframe(1)
+        for _ in range(12):
+            if frame is None:
+                break
+            if frame.f_globals.get("__name__", "") == target_mod:
+                return True
+            frame = frame.f_back
+    except ValueError:
+        return False
+    finally:
+        del frame
+    return False
+
+
+def _bind_raw_class_forward(
+    mod: nn.Module,
+    raw_desc: Any,
+) -> tuple[Callable[..., Any], tuple[str, Any]]:
+    """Bind an unwrapped class descriptor to *mod* with a non-retaining restore token."""
+    if isinstance(raw_desc, staticmethod):
+        return raw_desc.__get__(mod, type(mod)), ("attr", raw_desc.__func__)
+    if isinstance(raw_desc, classmethod):
+        bound = raw_desc.__get__(mod, type(mod))
+        return bound, ("attr", bound)
+    if hasattr(raw_desc, "__get__"):
+        bound = raw_desc.__get__(mod, type(mod))
+        saved: tuple[str, Any] = ("bound_method", raw_desc) if callable(raw_desc) else ("del", None)
+        return bound, saved
+    return raw_desc, ("attr", raw_desc)
+
+
+def _capture_true_orig_forward(mod: nn.Module) -> tuple[Callable[..., Any], tuple[str, Any]]:
+    """Capture the unwrapped stock ``forward`` and non-retaining restore token for *mod*.
+
+    When ``mod.__dict__['forward']`` is absent or holds an ``auto_pth``
+    :class:`_BoundInstancePatch`, unwraps any managed class patch via
+    ``PATCH_MANAGER.get_original_attr`` so verification, FP32 oracle cloning,
+    and fallback paths invoke the true stock implementation rather than a
+    plugin wrapper such as ``_cls_forward``.
+    """
+    inst_dict = getattr(mod, "__dict__", None)
+    has_inst = isinstance(inst_dict, dict) and "forward" in inst_dict
+    raw_inst = inst_dict["forward"] if has_inst else None
+    if has_inst and isinstance(raw_inst, _BoundInstancePatch):
+        if raw_inst.patch_source != PATCH_SOURCE_AUTO_PTH:
+            return mod.forward, _boltz2_plugin._capture_orig_forward(mod)
+        if raw_inst._orig_kind == "bound_self_method":
+            raw_fn = raw_inst._orig_attr
+            return types.MethodType(raw_fn, mod), ("bound_method", raw_fn)
+        if raw_inst._orig_kind == "instance_attr":
+            raw_fn = raw_inst._orig_attr
+            return raw_fn, ("attr", raw_fn)
+        has_orig, orig_desc = PATCH_MANAGER.get_original_attr(type(mod), "forward")
+        raw_desc = orig_desc if has_orig else raw_inst._orig_attr
+        return _bind_raw_class_forward(mod, raw_desc)
+    if has_inst:
+        return mod.forward, _boltz2_plugin._capture_orig_forward(mod)
+    has_orig, orig_desc = PATCH_MANAGER.get_original_attr(type(mod), "forward")
+    if has_orig:
+        return _bind_raw_class_forward(mod, orig_desc)
+    return mod.forward, _boltz2_plugin._capture_orig_forward(mod)
+
+
+def _capture_true_orig_kind(mod: nn.Module, attr: str = "forward") -> str:
+    """Classify the unwrapped original ``mod.<attr>`` before takeover patching."""
+    inst_dict = getattr(mod, "__dict__", None)
+    if isinstance(inst_dict, dict) and attr in inst_dict:
+        raw_inst = inst_dict[attr]
+        if isinstance(raw_inst, _BoundInstancePatch):
+            if raw_inst.patch_source != PATCH_SOURCE_AUTO_PTH:
+                return _boltz2_plugin._capture_orig_kind(mod, attr)
+            if raw_inst._orig_kind in ("class_function", "class_descriptor"):
+                has_orig, true_orig = PATCH_MANAGER.get_original_attr(type(mod), attr)
+                if has_orig:
+                    return (
+                        "class_descriptor"
+                        if isinstance(true_orig, (classmethod, staticmethod))
+                        else "class_function"
+                    )
+            return raw_inst._orig_kind
+        return _boltz2_plugin._capture_orig_kind(mod, attr)
+    has_orig, true_orig = PATCH_MANAGER.get_original_attr(type(mod), attr)
+    if has_orig:
+        return (
+            "class_descriptor"
+            if isinstance(true_orig, (classmethod, staticmethod))
+            else "class_function"
+        )
+    return _boltz2_plugin._capture_orig_kind(mod, attr)
+
+
+def _emit_autopth_takeover_notice(
+    path: str,
+    module_type: str,
+    prev_owner: str | None,
+    *,
+    via: str,
+    verbose: bool,
+    seen: set[tuple[str, str]],
+) -> None:
+    """Emit a one-time stderr notice when ``convert()`` takes over an ``auto_pth`` patch."""
+    if not (verbose or verbose_summary_enabled()):
+        return
+    key = (path, module_type)
+    if key in seen:
+        return
+    seen.add(key)
+    owner_desc = f" from {prev_owner!r}" if prev_owner else ""
+    sys.stderr.write(
+        f"[ariax-formers] torch.convert took over auto_pth module "
+        f"{path or '<root>'} ({module_type}, {via}{owner_desc})\n"
+    )
 
 
 def _wraps_non_retaining(orig_forward: Any) -> Any:
@@ -3292,17 +3429,9 @@ def _parse_call_inputs(
         beta_in = vals.get("beta")
         if beta_in is not None and not _esmfold2_plugin._is_zero_ef2_beta(beta_in):
             return None
-        nds_in: Any = None
-        if "num_diffusion_samples" in kwargs:
-            nds_in = kwargs["num_diffusion_samples"]
-        elif "num_diffusion_samples" in orig_sig.parameters:
-            try:
-                nds_in = orig_sig.bind(*args, **kwargs).arguments.get("num_diffusion_samples")
-            except TypeError:
-                return None
-        if nds_in is not None:
-            if isinstance(nds_in, bool) or not isinstance(nds_in, int) or nds_in < 1 or (bsz % nds_in) != 0:
-                return None
+        nds_in = bound_c.noop_values.get("num_diffusion_samples")
+        if nds_in is not None and bsz % nds_in != 0:
+            return None
         if eb is not None:
             if (
                 not isinstance(eb, torch.Tensor)
@@ -3348,6 +3477,8 @@ def _parse_call_inputs(
             out_diff["beta"] = beta_in
         if eff_fusion:
             out_diff["_enable_efficient_fusion"] = True
+        if nds_in is not None:
+            out_diff["_num_diffusion_samples"] = nds_in
         return "diffusion", out_diff
 
     if arg_style == "atom_transformer":
@@ -4692,6 +4823,7 @@ def _clone_module_fp32_non_mutating(
     parameters are cast to FP32 copies.
     """
     memo: dict[int, Any] = {}
+    orig_by_clone_id: dict[int, nn.Module] = {}
     _HOOK_ATTRS = (
         "_forward_hooks",
         "_forward_pre_hooks",
@@ -4711,6 +4843,7 @@ def _clone_module_fp32_non_mutating(
             return memo[mid]
         c = object.__new__(type(m))
         memo[mid] = c
+        orig_by_clone_id[id(c)] = m
         for k, v in m.__dict__.items():
             if k in ("_parameters", "_buffers", "_modules") or k in _HOOK_ATTRS:
                 continue
@@ -4759,7 +4892,35 @@ def _clone_module_fp32_non_mutating(
         return c
 
     with torch.inference_mode(False):
-        return _clone(mod, True), True
+        clone = _clone(mod, True)
+        seen_subs: set[int] = set()
+        for sub in clone.modules():
+            if id(sub) in seen_subs:
+                continue
+            seen_subs.add(id(sub))
+            orig_sub = orig_by_clone_id.get(id(sub))
+            sub_cls = type(sub)
+            for attr in list(sub.__dict__.keys()):
+                val = sub.__dict__[attr]
+                if isinstance(val, _BoundInstancePatch):
+                    if val._orig_kind in ("class_function", "class_descriptor"):
+                        has_orig, true_orig = PATCH_MANAGER.get_original_attr(sub_cls, attr)
+                        raw_desc = true_orig if has_orig else val._orig_attr
+                        sub.__dict__[attr] = _bind_raw_class_forward(sub, raw_desc)[0]
+                    elif val._orig_kind == "bound_self_method":
+                        sub.__dict__[attr] = types.MethodType(val._orig_attr, sub)
+                    elif val._orig_kind == "instance_attr":
+                        sub.__dict__[attr] = val._orig_attr
+                    else:
+                        sub.__dict__.pop(attr, None)
+                    val = sub.__dict__.get(attr)
+                if isinstance(val, types.MethodType) and orig_sub is not None and val.__self__ is orig_sub:
+                    sub.__dict__[attr] = types.MethodType(val.__func__, sub)
+            if sub is not clone and "forward" not in sub.__dict__:
+                has_orig, orig_desc = PATCH_MANAGER.get_original_attr(sub_cls, "forward")
+                if has_orig:
+                    sub.__dict__["forward"] = _bind_raw_class_forward(sub, orig_desc)[0]
+        return clone, True
 
 
 def _cast_inputs_fp32(v_inputs: Mapping[str, Any]) -> dict[str, Any]:
@@ -6664,6 +6825,7 @@ def _revert_state(state: _ConvertedModuleState, reason: str, metrics: dict[str, 
         _boltzgen_plugin._ORIGINAL_INST_FORWARDS.pop(mod, None)
         if is_instance_method_patched(mod, "forward", owner_plugin="torch.convert"):
             unpatch_instance_method(mod, "forward", "torch.convert")
+        mark_instance_autopatch_opted_out(mod)
         state.cache.evict_module(mod, remove_hook=True)
         GLOBAL_BOLTZGEN_TENSOR_CACHE.evict_module(mod, remove_hook=True)
     _sync_state_stats(state, status_override="reverted")
@@ -7029,7 +7191,13 @@ def _install_boltzgen_wrapper(state: _ConvertedModuleState) -> bool:
             return _bg_mtm_forward
 
         return patch_instance_method(
-            mod, "forward", _bg_mtm_factory, owner_plugin="torch.convert", strict=state.strict
+            mod,
+            "forward",
+            _bg_mtm_factory,
+            owner_plugin="torch.convert",
+            strict=state.strict,
+            source=PATCH_SOURCE_EXPLICIT,
+            allow_autopth_takeover=True,
         )
 
     if arg_style == "bg_cond_trans":
@@ -7128,7 +7296,13 @@ def _install_boltzgen_wrapper(state: _ConvertedModuleState) -> bool:
             return _bg_ct_forward
 
         return patch_instance_method(
-            mod, "forward", _bg_ct_factory, owner_plugin="torch.convert", strict=state.strict
+            mod,
+            "forward",
+            _bg_ct_factory,
+            owner_plugin="torch.convert",
+            strict=state.strict,
+            source=PATCH_SOURCE_EXPLICIT,
+            allow_autopth_takeover=True,
         )
 
     # bg_miniformer / bg_miniformer_noseq
@@ -7289,7 +7463,13 @@ def _install_boltzgen_wrapper(state: _ConvertedModuleState) -> bool:
         return _bg_mf_forward
 
     return patch_instance_method(
-        mod, "forward", _bg_mf_factory, owner_plugin="torch.convert", strict=state.strict
+        mod,
+        "forward",
+        _bg_mf_factory,
+        owner_plugin="torch.convert",
+        strict=state.strict,
+        source=PATCH_SOURCE_EXPLICIT,
+        allow_autopth_takeover=True,
     )
 
 
@@ -7790,6 +7970,13 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                 s_cond_t: torch.Tensor = inputs["s_cond"]
                 z_bias_t: torch.Tensor = inputs["z_bias"]
                 sm_opt = inputs.get("seq_mask")
+                precomp_bias = bool(int(state.slab_op_flags) & int(OpFlag.SINGLE_PRECOMPUTED_BIAS))
+                if (
+                    not precomp_bias
+                    and state.desc.arch.dialect in ("biohub", "biohub_esmfold2")
+                    and int(a_t.shape[0]) != inputs.get("_num_diffusion_samples", 1)
+                ):
+                    return _fallback("num_diffusion_samples_mismatch")
                 if a_t.is_cuda and a_t.dtype == torch.float32 and not bf16_denoiser_enabled():
                     return _fallback("diff_strict_fp32_enabled")
                 if a_t.is_cuda and a_t.dtype == torch.float16:
@@ -7860,7 +8047,6 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
                 eff_c_s_cond = int(state.desc.arch.C_s_cond) or int(state.desc.arch.C_s)
                 if int(s_cond_t.shape[-1]) != eff_c_s_cond:
                     return _fallback("unsupported_diffusion_s_cond_width")
-                precomp_bias = bool(int(state.slab_op_flags) & int(OpFlag.SINGLE_PRECOMPUTED_BIAS))
                 seq_len = int(a_t.shape[1])
                 h_s = int(state.desc.arch.H_s)
                 n_blk = int(state.desc.arch.n_blocks)
@@ -8172,7 +8358,13 @@ def _install_wrapper(state: _ConvertedModuleState) -> bool:
         return _converted_forward
 
     return patch_instance_method(
-        mod, "forward", _wrapper_factory, owner_plugin="torch.convert", strict=state.strict
+        mod,
+        "forward",
+        _wrapper_factory,
+        owner_plugin="torch.convert",
+        strict=state.strict,
+        source=PATCH_SOURCE_EXPLICIT,
+        allow_autopth_takeover=True,
     )
 
 
@@ -8255,7 +8447,12 @@ def _is_trusted_diffusion_passthrough(mod: nn.Module) -> bool:
     )
 
 
-def _install_parent_diffusion_hoist_scopes(model: nn.Module) -> int:
+def _install_parent_diffusion_hoist_scopes(
+    model: nn.Module,
+    *,
+    verbose: bool = False,
+    autopth_noticed: set[tuple[str, str]] | None = None,
+) -> int:
     """Wrap parent ``DiffusionModule`` / ``AtomDiffusion`` ancestors with hoist scopes.
 
     Ensures standalone ``convert(model)`` runs (without Layer-2 plugins) push a
@@ -8264,7 +8461,8 @@ def _install_parent_diffusion_hoist_scopes(model: nn.Module) -> int:
     Recognized OpenDDE/Protenix/Boltz-2/BoltzGen containers receive
     ``trusted_passthrough=True`` so ephemeral contiguous permutations of
     ``z_trunk`` hoist cleanly while unknown custom modules stay strict.
-    Skips any module already owned by a Layer-2 plugin or ``torch.convert``.
+    Skips any module already owned by a non-``auto_pth`` Layer-2 plugin or
+    ``torch.convert``; cleanly takes over ``auto_pth`` patches on *model* only.
     """
     with _CONVERT_LOCK:
         conv_diff_mods = {
@@ -8275,6 +8473,7 @@ def _install_parent_diffusion_hoist_scopes(model: nn.Module) -> int:
     if not conv_diff_mods:
         return 0
     installed_count = 0
+    seen = autopth_noticed if autopth_noticed is not None else set()
 
     def _make_scope_factory(attr_name: str, orig_kind: str) -> Callable[[Any], Callable[..., Any]]:
         def _factory(orig_attr: Any) -> Callable[..., Any]:
@@ -8303,7 +8502,7 @@ def _install_parent_diffusion_hoist_scopes(model: nn.Module) -> int:
 
         return _factory
 
-    for mod in model.modules():
+    for path, mod in model.named_modules():
         cls_name = type(mod).__name__
         if not (
             cls_name.endswith("DiffusionModule")
@@ -8318,31 +8517,64 @@ def _install_parent_diffusion_hoist_scopes(model: nn.Module) -> int:
             continue
         if (
             is_instance_method_patched(mod, "forward")
-            or PATCH_MANAGER.get_owner(type(mod), "forward") is not None
+            and get_instance_patch_source(mod, "forward") != PATCH_SOURCE_AUTO_PTH
         ):
             continue
+        fwd_cls_owner, fwd_cls_src = _lookup_class_patch_info(type(mod), "forward")
+        if fwd_cls_owner is not None and fwd_cls_src != PATCH_SOURCE_AUTO_PTH:
+            continue
+        inst_dict = getattr(mod, "__dict__", None)
         attrs_patched: list[str] = []
+        took_over_via: tuple[str, str | None] | None = None
         for attr in ("forward", "sample", "preconditioned_network_forward"):
             if not callable(getattr(mod, attr, None)):
                 continue
-            if (
-                is_instance_method_patched(mod, attr)
-                or PATCH_MANAGER.get_owner(type(mod), attr) is not None
-            ):
+            inst_patched = is_instance_method_patched(mod, attr)
+            inst_src = get_instance_patch_source(mod, attr) if inst_patched else None
+            if inst_patched and inst_src != PATCH_SOURCE_AUTO_PTH:
                 continue
-            okind = _boltz2_plugin._capture_orig_kind(mod, attr)
+            prev_inst_owner = get_instance_patch_owner(mod, attr) if inst_patched else None
+            cls_owner, cls_src = _lookup_class_patch_info(type(mod), attr)
+            if cls_owner is not None and cls_src != PATCH_SOURCE_AUTO_PTH:
+                continue
+            had_unpatched_inst_attr = (
+                isinstance(inst_dict, dict)
+                and attr in inst_dict
+                and not isinstance(inst_dict[attr], _BoundInstancePatch)
+            )
+            okind = _capture_true_orig_kind(mod, attr)
             if patch_instance_method(
                 mod,
                 attr,
                 _make_scope_factory(attr, okind),
                 owner_plugin="torch.convert.hoist",
                 strict=False,
+                source=PATCH_SOURCE_EXPLICIT,
+                allow_autopth_takeover=True,
             ):
                 attrs_patched.append(attr)
+                if inst_src == PATCH_SOURCE_AUTO_PTH:
+                    took_over_via = ("instance", prev_inst_owner)
+                elif (
+                    took_over_via is None
+                    and not had_unpatched_inst_attr
+                    and cls_src == PATCH_SOURCE_AUTO_PTH
+                ):
+                    took_over_via = ("class", cls_owner)
         if attrs_patched:
+            clear_instance_autopatch_opted_out(mod)
             with _CONVERT_LOCK:
                 _PARENT_HOIST_STATE[mod] = tuple(attrs_patched)
             installed_count += 1
+            if took_over_via is not None:
+                _emit_autopth_takeover_notice(
+                    path,
+                    cls_name,
+                    took_over_via[1],
+                    via=took_over_via[0],
+                    verbose=verbose,
+                    seen=seen,
+                )
     return installed_count
 
 
@@ -8379,6 +8611,7 @@ def convert(
         compile_glue=bool(compile_glue),
     )
 
+    autopth_noticed: set[tuple[str, str]] = set()
     candidates = _discover_bottom_up(model)
     for cand in candidates:
         with _CONVERT_LOCK:
@@ -8416,9 +8649,34 @@ def convert(
                 )
             continue
 
+        inst_dict = getattr(cand.mod, "__dict__", None)
+        had_unpatched_inst_fwd = (
+            isinstance(inst_dict, dict)
+            and "forward" in inst_dict
+            and not isinstance(inst_dict["forward"], _BoundInstancePatch)
+        )
+        prev_inst_owner = get_instance_patch_owner(cand.mod, "forward")
+        prev_inst_src = get_instance_patch_source(cand.mod, "forward")
+        cls_owner, cls_src = _lookup_class_patch_info(type(cand.mod), "forward")
+        # A lazy class wrapper owns the method even before its first forward.
+        # Apply the same ownership rule as the parent hoist and warm instance paths,
+        # except when the owning plugin itself delegates into convert(inst).
+        if (
+            cls_owner is not None
+            and cls_src != PATCH_SOURCE_AUTO_PTH
+            and not _is_delegated_from_owning_plugin(cls_owner)
+        ):
+            if strict:
+                raise PatchOwnershipError(
+                    f"{type(cand.mod).__name__}.forward is already owned by plugin {cls_owner!r}"
+                )
+            skip_desc = replace(desc, eligible=False, status="skipped", reason="patch_ownership_conflict")
+            report.skipped.append(skip_desc)
+            report.descriptors.append(skip_desc)
+            continue
+
         if cand.arg_style in ("bg_mini_trimul", "bg_cond_trans", "bg_miniformer", "bg_miniformer_noseq"):
-            orig_forward = cand.mod.forward
-            saved_fwd = _boltz2_plugin._capture_orig_forward(cand.mod)
+            orig_forward, saved_fwd = _capture_true_orig_forward(cand.mod)
             orig_fwd_ref = _make_non_retaining_forward_ref(cand.mod, orig_forward)
             del orig_forward
             conv_desc = ConvertedModuleDescriptor(
@@ -8476,6 +8734,25 @@ def convert(
                 report.skipped.append(skip_desc)
                 report.descriptors.append(skip_desc)
                 continue
+            clear_instance_autopatch_opted_out(cand.mod)
+            if prev_inst_src == PATCH_SOURCE_AUTO_PTH:
+                _emit_autopth_takeover_notice(
+                    cand.path,
+                    desc.module_type,
+                    prev_inst_owner,
+                    via="instance",
+                    verbose=bool(verbose),
+                    seen=autopth_noticed,
+                )
+            elif prev_inst_src is None and not had_unpatched_inst_fwd and cls_src == PATCH_SOURCE_AUTO_PTH:
+                _emit_autopth_takeover_notice(
+                    cand.path,
+                    desc.module_type,
+                    cls_owner,
+                    via="class",
+                    verbose=bool(verbose),
+                    seen=autopth_noticed,
+                )
             active_cache.ensure_epoch_hook(cand.mod)
             with _CONVERT_LOCK:
                 _CONVERT_STATE[cand.mod] = state
@@ -8484,8 +8761,7 @@ def convert(
             report.descriptors.append(conv_desc)
             continue
 
-        orig_forward = cand.mod.forward
-        saved_fwd = _boltz2_plugin._capture_orig_forward(cand.mod)
+        orig_forward, saved_fwd = _capture_true_orig_forward(cand.mod)
         orig_fwd_ref = _make_non_retaining_forward_ref(cand.mod, orig_forward)
         try:
             orig_sig: inspect.Signature | None = inspect.signature(orig_forward)
@@ -8549,6 +8825,25 @@ def convert(
             report.skipped.append(skip_desc)
             report.descriptors.append(skip_desc)
             continue
+        clear_instance_autopatch_opted_out(cand.mod)
+        if prev_inst_src == PATCH_SOURCE_AUTO_PTH:
+            _emit_autopth_takeover_notice(
+                cand.path,
+                desc.module_type,
+                prev_inst_owner,
+                via="instance",
+                verbose=bool(verbose),
+                seen=autopth_noticed,
+            )
+        elif prev_inst_src is None and not had_unpatched_inst_fwd and cls_src == PATCH_SOURCE_AUTO_PTH:
+            _emit_autopth_takeover_notice(
+                cand.path,
+                desc.module_type,
+                cls_owner,
+                via="class",
+                verbose=bool(verbose),
+                seen=autopth_noticed,
+            )
         active_cache.ensure_epoch_hook(cand.mod)
         with _CONVERT_LOCK:
             _CONVERT_STATE[cand.mod] = state
@@ -8556,7 +8851,11 @@ def convert(
         report.converted.append(conv_desc)
         report.descriptors.append(conv_desc)
 
-    _install_parent_diffusion_hoist_scopes(model)
+    _install_parent_diffusion_hoist_scopes(
+        model,
+        verbose=bool(verbose),
+        autopth_noticed=autopth_noticed,
+    )
     if verbose:
         logger.info("%s", report.summary())
     return report
@@ -8581,6 +8880,7 @@ def unconvert(model: nn.Module) -> int:
             if unpatch_instance_method(h_mod, attr, "torch.convert.hoist"):
                 any_removed = True
         if any_removed:
+            mark_instance_autopatch_opted_out(h_mod)
             restored += 1
     if to_restore and torch.cuda.is_available():
         # Drain in-flight async kernels on the current stream before evicting
@@ -8604,6 +8904,7 @@ def unconvert(model: nn.Module) -> int:
         _boltzgen_plugin._ORIGINAL_INST_FORWARDS.pop(mod, None)
         if is_instance_method_patched(mod, "forward", owner_plugin="torch.convert"):
             unpatch_instance_method(mod, "forward", "torch.convert")
+        mark_instance_autopatch_opted_out(mod)
         state.cache.evict_module(mod, remove_hook=True)
         GLOBAL_BOLTZGEN_TENSOR_CACHE.evict_module(mod, remove_hook=True)
         with _CONVERT_LOCK:

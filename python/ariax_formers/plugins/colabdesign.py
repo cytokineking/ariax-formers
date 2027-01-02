@@ -10,6 +10,7 @@ from ariax_formers.plugins._af2_common import Af2PatchPlugin
 class ColabDesignPlugin(Af2PatchPlugin):
     name = "colabdesign"
     root_package = "colabdesign"
+    sibling_roots = ("custom_design", "src.custom_design")
     trigger_modules = (
         "colabdesign.af.alphafold.model.modules_multimer",
         "colabdesign.af.alphafold.model.modules",

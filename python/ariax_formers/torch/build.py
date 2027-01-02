@@ -1163,6 +1163,8 @@ def _resolve_cuda_include_dirs(*, include_torch_cpp_ext: bool = True) -> list[st
             return
         s = str(p)
         if s and s not in seen and os.path.isdir(s):
+            if os.path.realpath(s) == "/usr/include":
+                return
             seen.add(s)
             incs.append(s)
 

@@ -9,6 +9,7 @@ Strictly targets ESMFold2's recurrent pair-only trunk (``C_z=256``, ``C_s=0``,
 from __future__ import annotations
 
 import contextlib
+from collections import OrderedDict
 from dataclasses import dataclass
 import functools
 import inspect
@@ -37,11 +38,34 @@ from ariax_formers.core.env import (
 )
 from ariax_formers.core.patch_manager import (
     PATCH_MANAGER,
+    PATCH_SOURCE_AUTO_PTH,
+    PATCH_SOURCE_EXPLICIT,
+    current_patch_source,
+    get_instance_patch_source,
+    higher_patch_source,
+    is_instance_autopatch_opted_out,
     is_instance_method_patched,
     patch_instance_method,
+    patch_source_scope,
     unpatch_instance_method,
 )
-from ariax_formers.plugins import PatchResult, UpstreamPlugin, register_plugin
+from ariax_formers.plugins import (
+    PatchResult,
+    UpstreamPlugin,
+    register_plugin,
+    should_skip_candidate_module,
+)
+from ariax_formers.plugins._patch_helpers import (
+    begin_plugin_config_upgrade,
+    can_fallback_restore_forward,
+    finalize_plugin_provenance,
+    guarded_plugin_patch,
+    is_autopatch_receiver_opted_out,
+    promote_autopth_instance,
+    refresh_lazy_plugin_instances,
+    resolve_candidate_class,
+    should_skip_lazy_autopatch,
+)
 from ariax_formers.plugins.boltz2 import (
     _APB_ATTRS,
     _TA_END_ATTRS,
@@ -54,9 +78,11 @@ from ariax_formers.plugins.boltz2 import (
     _bf16_denoiser_enabled,
     _can_accelerate_module,
     _capture_orig_forward,
+    _classify_single_mask_all_valid,
     _detect_bias_flags,
     _extract_transition,
     _extract_trimul,
+    _get_bound_mask_tag,
     _get_layers,
     _get_linear,
     _get_norm,
@@ -69,7 +95,10 @@ from ariax_formers.plugins.boltz2 import (
     _infer_norm_eps,
     _infer_trans_factor,
     _is_pair_mask_supported_for_native,
+    _is_stream_capturing_device,
     _is_swiglu_transition,
+    _mask_tensor_to_binary_bool,
+    _mask_tensor_version_token,
     _module_has_live_descendant_hooks,
     _norm_has_offset,
     _op_flag_bit,
@@ -735,8 +764,13 @@ def patch_module(
     eff_enable_frozen_bwd = bool(enable_frozen_bwd) and not _prec_forbids_frozen_bwd(prec_flags)
     target = _unwrap_esmfold2_target(mod)
     active_cache = GLOBAL_TORCH_SLAB_CACHE if cache is None else cache
-    if target in _ORIGINAL_INST_FORWARDS:
-        return PatchResult("esmfold2", active=True, reason="already_patched", patched_symbols=(f"{type(target).__name__}.forward",))
+    if is_instance_method_patched(target, "forward", owner_plugin="esmfold2"):
+        if not promote_autopth_instance(
+            target, "esmfold2", auto_instances=_AUTO_PATCHED_INSTANCES, lock=_STATE_LOCK, unpatch_fn=unpatch_module
+        ):
+            return PatchResult("esmfold2", active=True, reason="already_patched", patched_symbols=(f"{type(target).__name__}.forward",))
+    elif target in _ORIGINAL_INST_FORWARDS:
+        _ORIGINAL_INST_FORWARDS.pop(target, None)
     if is_instance_method_patched(target, "forward"):
         return PatchResult("esmfold2", active=False, reason="already_owned_by_other_plugin")
     spec = detect_esmfold2_module(target)
@@ -792,6 +826,11 @@ def unpatch_module(mod: Any) -> PatchResult:
     target = _unwrap_esmfold2_target(mod)
     orig = _ORIGINAL_INST_FORWARDS.pop(target, None)
     restored = unpatch_instance_method(target, "forward", "esmfold2")
+    fwd_still_patched = is_instance_method_patched(target, "forward")
+    if not restored and fwd_still_patched:
+        with _STATE_LOCK:
+            _AUTO_PATCHED_INSTANCES.discard(target)
+        return PatchResult("esmfold2", active=False, reason="owned_by_other_plugin")
     try:
         from ariax_formers.plugins import boltz2 as _b2
 
@@ -808,7 +847,12 @@ def unpatch_module(mod: Any) -> PatchResult:
         was_slab_owner = target in _SLAB_OWNERS or target in _MODULE_CACHES
     if orig is None and not restored and not was_slab_owner:
         return PatchResult("esmfold2", active=False, reason="not_patched")
-    if not restored and orig is not None:
+    if (
+        not restored
+        and orig is not None
+        and not fwd_still_patched
+        and can_fallback_restore_forward(target, "esmfold2")
+    ):
         _restore_orig_forward(target, orig)
     _evict_module_caches(target)
     return PatchResult("esmfold2", active=False, reason="unpatched")
@@ -832,6 +876,7 @@ class ESMFold2Plugin(UpstreamPlugin):
         self._precision_mode = "exact"
         self._allow_inference_cache = False
 
+    @guarded_plugin_patch
     def patch(
         self,
         *,
@@ -840,285 +885,404 @@ class ESMFold2Plugin(UpstreamPlugin):
         precision_mode: str | None = None,
         allow_inference_cache: bool = False,
     ) -> PatchResult:
-        if not native_trunk_enabled():
-            return PatchResult(self.name, active=False, reason="disabled_by_env")
-        from ariax_formers.plugins import check_plugin_backend_eligibility
-
-        inelig = check_plugin_backend_eligibility(self.name, strict=strict)
-        if inelig is not None:
-            return inelig
-        eff_precision_mode = _resolve_torch_plugin_precision_mode(precision_mode)
+        eff_precision_mode = _resolve_torch_plugin_precision_mode(precision_mode, strict=strict)
+        eff_source = current_patch_source()
+        already_active = self._active
+        prev_source, upgrading_source, should_apply_config = begin_plugin_config_upgrade(
+            self, eff_source=eff_source, already_active=already_active
+        )
 
         import importlib
 
-        self._enable_frozen_bwd = bool(enable_frozen_bwd)
-        self._precision_mode = eff_precision_mode
-        self._allow_inference_cache = bool(allow_inference_cache)
+        prev_cfg = (self._enable_frozen_bwd, self._precision_mode, self._allow_inference_cache)
+        if should_apply_config:
+            self._enable_frozen_bwd = bool(enable_frozen_bwd)
+            self._precision_mode = eff_precision_mode
+            self._allow_inference_cache = bool(allow_inference_cache)
+        config_changed = already_active and should_apply_config and (
+            (self._enable_frozen_bwd, self._precision_mode, self._allow_inference_cache) != prev_cfg
+        )
         patched: list[str] = []
+        existing_syms = set(self._patched_symbols)
         seen_classes: set[int] = set()
-        found_any = bool(self._active)
-        for mod_name, cls_name in (
-            ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2PairUpdateStack"),
-            ("transformers.models.esmfold2.modeling_esmfold2", "FoldingTrunk"),
-            ("transformers.models.esmfold2.modeling_esmfold2_common", "FoldingTrunk"),
-            ("esmfold2.model.trunk", "PairTrunk"),
-            ("esmfold2.model.trunk", "FoldingTrunk"),
-            ("esm.models.esmfold2", "PairTrunk"),
-            ("esm.models.esmfold2.layers", "FoldingTrunk"),
-            ("transformers.models.esm.modeling_esmfold", "EsmFoldingTrunk"),
-        ):
-            try:
-                mod = importlib.import_module(mod_name)
-            except (ImportError, ModuleNotFoundError):
-                continue
-            cls = getattr(mod, cls_name, None)
-            if not isinstance(cls, type) or not hasattr(cls, "forward"):
-                continue
-            found_any = True
-            if id(cls) in seen_classes:
-                continue
-            seen_classes.add(id(cls))
-            cur_owner = PATCH_MANAGER.get_owner(cls, "forward")
-            if cur_owner is not None and cur_owner != self.name:
-                continue
-
-            def _make_wrapper(orig_fn: Any) -> Any:
-                @functools.wraps(orig_fn)
-                def _cls_forward(inst: Any, *args: Any, **kwargs: Any) -> Any:
-                    target = _unwrap_esmfold2_target(inst)
-                    if (
-                        detect_esmfold2_module(inst) is not None
-                        and target not in _ORIGINAL_INST_FORWARDS
-                        and not is_instance_method_patched(target, "forward")
-                    ):
-                        res = patch_module(
-                            inst,
-                            enable_frozen_bwd=self._enable_frozen_bwd,
-                            precision_mode=self._precision_mode,
-                            allow_inference_cache=self._allow_inference_cache,
-                        )
-                        if res.active:
-                            with _STATE_LOCK:
-                                _AUTO_PATCHED_INSTANCES.add(target)
-                            return inst.forward(*args, **kwargs)
-                    return orig_fn(inst, *args, **kwargs)
-                return _cls_forward
-
-            PATCH_MANAGER.patch_attr_with(
-                cls,
-                "forward",
-                _make_wrapper,
-                owner_plugin=self.name,
-                allow_same_owner=True,
-            )
-            sym = f"{mod_name}.{cls_name}.forward"
-            self._patched_symbols.append(sym)
-            patched.append(sym)
-
-        # Hook Biohub & HuggingFace ESMFold2 DiffusionTransformer, +-64 SWA atom stacks, and Kabsch SVD.
-        for mod_name, cls_name in (
-            ("esm.models.esmfold2.layers", "DiffusionTransformer"),
-            ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2DiffusionTransformer"),
-            ("transformers.models.esmfold2.modeling_esmfold2_common", "DiffusionTransformer"),
-        ):
-            try:
-                mod = importlib.import_module(mod_name)
-            except (ImportError, ModuleNotFoundError):
-                continue
-            cls = getattr(mod, cls_name, None)
-            if not isinstance(cls, type) or not hasattr(cls, "forward"):
-                continue
-            found_any = True
-            if id(cls) in seen_classes:
-                continue
-            seen_classes.add(id(cls))
-            cur_owner = PATCH_MANAGER.get_owner(cls, "forward")
-            if cur_owner is not None and cur_owner != self.name:
-                continue
-
-            def _make_ef2_diff_wrapper(orig_fn: Any) -> Any:
-                @functools.wraps(orig_fn)
-                def _cls_ef2_diff_forward(inst: Any, *args: Any, **kwargs: Any) -> Any:
-                    if is_instance_method_patched(inst, "forward"):
-                        return orig_fn(inst, *args, **kwargs)
-                    handled, out = _dispatch_esmfold2_diff_call(
-                        inst, orig_fn, args, kwargs, plugin_name=self.name, _invoke_fallback=False
-                    )
-                    if handled:
-                        return out
-                    return orig_fn(inst, *args, **kwargs)
-                return _cls_ef2_diff_forward
-
-            PATCH_MANAGER.patch_attr_with(
-                cls,
-                "forward",
-                _make_ef2_diff_wrapper,
-                owner_plugin=self.name,
-                allow_same_owner=True,
-            )
-            sym = f"{mod_name}.{cls_name}.forward"
-            self._patched_symbols.append(sym)
-            patched.append(sym)
-
-        # Structural + explicit class discovery for Biohub / HF +-64 SWA atom stacks.
-        swa_targets: list[tuple[str, str]] = [
-            ("esm.models.esmfold2.layers", "SWAAtomTransformer"),
-            ("esm.models.esmfold2.layers", "AtomEncoder"),
-            ("esm.models.esmfold2.layers", "AtomDecoder"),
-            ("esm.models.esmfold2.layers", "AtomTransformer"),
-            ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2AtomEncoder"),
-            ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2AtomDecoder"),
-            ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2AtomLayer"),
-            ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2AtomAttentionEncoder"),
-            ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2AtomAttentionDecoder"),
-            ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2AtomTransformer"),
-            ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2SWAAtomTransformer"),
-            ("transformers.models.esmfold2.modeling_esmfold2", "SWAAtomTransformer"),
-            ("transformers.models.esmfold2.modeling_esmfold2_common", "SWAAtomTransformer"),
-            ("transformers.models.esmfold2.modeling_esmfold2_common", "AtomEncoder"),
-            ("transformers.models.esmfold2.modeling_esmfold2_common", "AtomDecoder"),
-        ]
-        _ef2_pkg_prefixes = ("esm.models.esmfold2", "transformers.models.esmfold2")
-        for scan_mod_name in (
-            "esm.models.esmfold2",
-            "esm.models.esmfold2.layers",
-            "transformers.models.esmfold2.modeling_esmfold2",
-            "transformers.models.esmfold2.modeling_esmfold2_common",
-            "transformers.models.esmfold2.modeling_esmfold2_atom",
-        ):
-            try:
-                scan_mod = importlib.import_module(scan_mod_name)
-            except (ImportError, ModuleNotFoundError):
-                continue
-            for attr_name, obj in list(vars(scan_mod).items()):
-                if not isinstance(obj, type) or not hasattr(obj, "forward"):
+        found_any = False
+        saw_explicit_api = False
+        # A later import can reveal new classes after an explicit install.
+        install_source = higher_patch_source(prev_source, eff_source)
+        with patch_source_scope(install_source), PATCH_MANAGER.transaction(self.name):
+            for mod_name, cls_name in (
+                ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2PairUpdateStack"),
+                ("transformers.models.esmfold2.modeling_esmfold2", "FoldingTrunk"),
+                ("transformers.models.esmfold2.modeling_esmfold2_common", "FoldingTrunk"),
+                ("esmfold2.model.trunk", "PairTrunk"),
+                ("esmfold2.model.trunk", "FoldingTrunk"),
+                ("esm.models.esmfold2", "PairTrunk"),
+                ("esm.models.esmfold2.layers", "FoldingTrunk"),
+                ("transformers.models.esm.modeling_esmfold", "EsmFoldingTrunk"),
+            ):
+                if (
+                    mod_name == "transformers.models.esm.modeling_esmfold"
+                    and PATCH_MANAGER.is_installing("hf_esmfold")
+                ):
                     continue
-                obj_mod = str(getattr(obj, "__module__", "") or "")
-                if obj_mod != scan_mod.__name__ and not obj_mod.startswith(_ef2_pkg_prefixes):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
                     continue
-                low = attr_name.lower()
-                if "atom" in low or "swa" in low or "window" in low or "sliding" in low:
-                    pair = (scan_mod_name, attr_name)
-                    if pair not in swa_targets:
-                        swa_targets.append(pair)
+                found_any = True
+                if id(cls) in seen_classes:
+                    continue
+                seen_classes.add(id(cls))
+                sym = f"{mod_name}.{cls_name}.forward"
+                cur_owner = PATCH_MANAGER.get_owner(cls, "forward")
+                if cur_owner == self.name and sym in existing_syms:
+                    continue
+                if cur_owner is not None and cur_owner != self.name:
+                    continue
 
-        swa_patched_count = 0
-        for mod_name, cls_name in swa_targets:
-            try:
-                mod = importlib.import_module(mod_name)
-            except (ImportError, ModuleNotFoundError):
-                continue
-            cls = getattr(mod, cls_name, None)
-            if not isinstance(cls, type) or not hasattr(cls, "forward"):
-                continue
-            found_any = True
-            if id(cls) in seen_classes:
-                continue
-            seen_classes.add(id(cls))
-            cur_owner = PATCH_MANAGER.get_owner(cls, "forward")
-            if cur_owner is not None and cur_owner != self.name:
-                continue
-
-            def _make_ef2_swa_wrapper(orig_fn: Any) -> Any:
-                @functools.wraps(orig_fn)
-                def _cls_ef2_swa_forward(inst: Any, *args: Any, **kwargs: Any) -> Any:
-                    if is_instance_method_patched(inst, "forward"):
+                def _make_wrapper(
+                    orig_fn: Any,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
+                    @functools.wraps(orig_fn)
+                    def _cls_forward(inst: Any, *args: Any, **kwargs: Any) -> Any:
+                        target = _unwrap_esmfold2_target(inst)
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip or (
+                            target is not inst and is_autopatch_receiver_opted_out(target, cls_src)
+                        ):
+                            return orig_fn(inst, *args, **kwargs)
+                        if (
+                            detect_esmfold2_module(inst) is not None
+                            and not is_instance_method_patched(target, "forward")
+                        ):
+                            if (
+                                target in _ORIGINAL_INST_FORWARDS
+                                and not is_instance_method_patched(target, "forward", owner_plugin=self.name)
+                            ):
+                                _ORIGINAL_INST_FORWARDS.pop(target, None)
+                            # The target may be a child without a class patch of its own.
+                            with patch_source_scope(cls_src):
+                                res = patch_module(
+                                    inst,
+                                    enable_frozen_bwd=self._enable_frozen_bwd,
+                                    precision_mode=self._precision_mode,
+                                    allow_inference_cache=self._allow_inference_cache,
+                                )
+                            if res.active:
+                                with _STATE_LOCK:
+                                    _AUTO_PATCHED_INSTANCES.add(target)
+                                return inst.forward(*args, **kwargs)
                         return orig_fn(inst, *args, **kwargs)
-                    handled = False
-                    out: Any = None
-                    try:
-                        if detect_esmfold2_atom_swa_module(inst) is not None:
-                            handled, out = _dispatch_esmfold2_atom_swa_call(
+                    return _cls_forward
+
+                PATCH_MANAGER.patch_attr_with(
+                    cls,
+                    "forward",
+                    _make_wrapper,
+                    owner_plugin=self.name,
+                    allow_same_owner=True,
+                )
+                if sym not in existing_syms:
+                    self._patched_symbols.append(sym)
+                    existing_syms.add(sym)
+                patched.append(sym)
+
+            # Hook Biohub & HuggingFace ESMFold2 DiffusionTransformer, +-64 SWA atom stacks, and Kabsch SVD.
+            for mod_name, cls_name in (
+                ("esm.models.esmfold2.layers", "DiffusionTransformer"),
+                ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2DiffusionTransformer"),
+                ("transformers.models.esmfold2.modeling_esmfold2_common", "DiffusionTransformer"),
+            ):
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
+                    continue
+                found_any = True
+                if id(cls) in seen_classes:
+                    continue
+                seen_classes.add(id(cls))
+                sym = f"{mod_name}.{cls_name}.forward"
+                cur_owner = PATCH_MANAGER.get_owner(cls, "forward")
+                if cur_owner == self.name and sym in existing_syms:
+                    continue
+                if cur_owner is not None and cur_owner != self.name:
+                    continue
+
+                def _make_ef2_diff_wrapper(
+                    orig_fn: Any,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
+                    @functools.wraps(orig_fn)
+                    def _cls_ef2_diff_forward(inst: Any, *args: Any, **kwargs: Any) -> Any:
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
+                            return orig_fn(inst, *args, **kwargs)
+                        if is_instance_method_patched(inst, "forward"):
+                            return orig_fn(inst, *args, **kwargs)
+                        with patch_source_scope(cls_src):
+                            handled, out = _dispatch_esmfold2_diff_call(
                                 inst, orig_fn, args, kwargs, plugin_name=self.name, _invoke_fallback=False
                             )
-                        else:
-                            _lazy_patch_child_swa_modules(inst, plugin_name=self.name)
-                    except Exception:
+                        if handled:
+                            return out
+                        return orig_fn(inst, *args, **kwargs)
+                    return _cls_ef2_diff_forward
+
+                PATCH_MANAGER.patch_attr_with(
+                    cls,
+                    "forward",
+                    _make_ef2_diff_wrapper,
+                    owner_plugin=self.name,
+                    allow_same_owner=True,
+                )
+                if sym not in existing_syms:
+                    self._patched_symbols.append(sym)
+                    existing_syms.add(sym)
+                patched.append(sym)
+
+            # Structural + explicit class discovery for Biohub / HF +-64 SWA atom stacks.
+            swa_targets: list[tuple[str, str]] = [
+                ("esm.models.esmfold2.layers", "SWAAtomTransformer"),
+                ("esm.models.esmfold2.layers", "AtomEncoder"),
+                ("esm.models.esmfold2.layers", "AtomDecoder"),
+                ("esm.models.esmfold2.layers", "AtomTransformer"),
+                ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2AtomEncoder"),
+                ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2AtomDecoder"),
+                ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2AtomLayer"),
+                ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2AtomAttentionEncoder"),
+                ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2AtomAttentionDecoder"),
+                ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2AtomTransformer"),
+                ("transformers.models.esmfold2.modeling_esmfold2", "EsmFold2SWAAtomTransformer"),
+                ("transformers.models.esmfold2.modeling_esmfold2", "SWAAtomTransformer"),
+                ("transformers.models.esmfold2.modeling_esmfold2_common", "SWAAtomTransformer"),
+                ("transformers.models.esmfold2.modeling_esmfold2_common", "AtomEncoder"),
+                ("transformers.models.esmfold2.modeling_esmfold2_common", "AtomDecoder"),
+            ]
+            _ef2_pkg_prefixes = ("esm.models.esmfold2", "transformers.models.esmfold2")
+            for scan_mod_name in (
+                "esm.models.esmfold2",
+                "esm.models.esmfold2.layers",
+                "transformers.models.esmfold2.modeling_esmfold2",
+                "transformers.models.esmfold2.modeling_esmfold2_common",
+                "transformers.models.esmfold2.modeling_esmfold2_atom",
+            ):
+                if should_skip_candidate_module(scan_mod_name):
+                    saw_explicit_api = True
+                    continue
+                try:
+                    scan_mod = importlib.import_module(scan_mod_name)
+                except (ImportError, ModuleNotFoundError):
+                    continue
+                for attr_name, obj in list(vars(scan_mod).items()):
+                    if not isinstance(obj, type) or not hasattr(obj, "forward"):
+                        continue
+                    obj_mod = str(getattr(obj, "__module__", "") or "")
+                    if obj_mod != scan_mod.__name__ and not obj_mod.startswith(_ef2_pkg_prefixes):
+                        continue
+                    low = attr_name.lower()
+                    if "atom" in low or "swa" in low or "window" in low or "sliding" in low:
+                        pair = (scan_mod_name, attr_name)
+                        if pair not in swa_targets:
+                            swa_targets.append(pair)
+
+            swa_patched_count = 0
+            for mod_name, cls_name in swa_targets:
+                cls, opted_out = resolve_candidate_class(mod_name, cls_name)
+                saw_explicit_api = saw_explicit_api or opted_out
+                if cls is None:
+                    continue
+                found_any = True
+                if id(cls) in seen_classes:
+                    continue
+                seen_classes.add(id(cls))
+                sym = f"{mod_name}.{cls_name}.forward"
+                cur_owner = PATCH_MANAGER.get_owner(cls, "forward")
+                if cur_owner == self.name and sym in existing_syms:
+                    swa_patched_count += 1
+                    continue
+                if cur_owner is not None and cur_owner != self.name:
+                    continue
+
+                def _make_ef2_swa_wrapper(
+                    orig_fn: Any,
+                    _cls_ref: weakref.ReferenceType[type] = weakref.ref(cls),
+                ) -> Any:
+                    @functools.wraps(orig_fn)
+                    def _cls_ef2_swa_forward(inst: Any, *args: Any, **kwargs: Any) -> Any:
+                        skip, cls_src = should_skip_lazy_autopatch(_cls_ref, inst)
+                        if skip:
+                            return orig_fn(inst, *args, **kwargs)
+                        if is_instance_method_patched(inst, "forward"):
+                            return orig_fn(inst, *args, **kwargs)
                         handled = False
-                    if handled:
-                        return out
-                    return orig_fn(inst, *args, **kwargs)
-                return _cls_ef2_swa_forward
+                        out: Any = None
+                        try:
+                            if detect_esmfold2_atom_swa_module(inst) is not None:
+                                with patch_source_scope(cls_src):
+                                    handled, out = _dispatch_esmfold2_atom_swa_call(
+                                        inst, orig_fn, args, kwargs, plugin_name=self.name, _invoke_fallback=False
+                                    )
+                            else:
+                                with patch_source_scope(cls_src):
+                                    _lazy_patch_child_swa_modules(inst, plugin_name=self.name)
+                        except Exception:
+                            handled = False
+                        if handled:
+                            return out
+                        return orig_fn(inst, *args, **kwargs)
+                    return _cls_ef2_swa_forward
 
-            PATCH_MANAGER.patch_attr_with(
-                cls,
-                "forward",
-                _make_ef2_swa_wrapper,
-                owner_plugin=self.name,
-                allow_same_owner=True,
-            )
-            sym = f"{mod_name}.{cls_name}.forward"
-            self._patched_symbols.append(sym)
-            patched.append(sym)
-            swa_patched_count += 1
-        if swa_patched_count == 0 and found_any and get_env_bool("AFM_VERBOSE"):
-            print(
-                f"[ariax-formers:esmfold2] No SWA atom classes matched during patch() "
-                f"(checked {len(swa_targets)} targets).",
-                file=sys.stderr,
-                flush=True,
-            )
+                PATCH_MANAGER.patch_attr_with(
+                    cls,
+                    "forward",
+                    _make_ef2_swa_wrapper,
+                    owner_plugin=self.name,
+                    allow_same_owner=True,
+                )
+                if sym not in existing_syms:
+                    self._patched_symbols.append(sym)
+                    existing_syms.add(sym)
+                patched.append(sym)
+                swa_patched_count += 1
+            if swa_patched_count == 0 and found_any and get_env_bool("AFM_VERBOSE"):
+                print(
+                    f"[ariax-formers:esmfold2] No SWA atom classes matched during patch() "
+                    f"(checked {len(swa_targets)} targets).",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
-        kabsch_added = _patch_weighted_rigid_align_symbols(
-            self.name,
-            (
+            wra_candidates = (
                 ("esm.models.esmfold2.layers", "_weighted_rigid_align"),
                 ("esm.models.esmfold2.layers", "weighted_rigid_align"),
                 ("transformers.models.esmfold2.modeling_esmfold2", "_weighted_rigid_align"),
                 ("transformers.models.esmfold2.generation_esmfold2", "_weighted_rigid_align"),
-            ),
-            self._patched_symbols,
-        )
-        if kabsch_added:
-            found_any = True
-            patched.extend(kabsch_added)
-
-        dsh_mod_name = "transformers.models.esmfold2.modeling_esmfold2_common"
-        try:
-            dsh_mod = importlib.import_module(dsh_mod_name)
-        except (ImportError, ModuleNotFoundError):
-            dsh_mod = None
-        dsh_cls = getattr(dsh_mod, "DiffusionStructureHead", None) if dsh_mod is not None else None
-        if isinstance(dsh_cls, type):
-            raw_dsh_attr = next(
-                (
-                    base.__dict__["_weighted_rigid_align"]
-                    for base in dsh_cls.__mro__
-                    if "_weighted_rigid_align" in base.__dict__
-                ),
-                None,
             )
-            dsh_callable = (
-                raw_dsh_attr.__func__
-                if isinstance(raw_dsh_attr, staticmethod)
-                else raw_dsh_attr
+            wra_targets = tuple(
+                pair for pair in wra_candidates if not should_skip_candidate_module(pair[0])
             )
-            cur_owner = PATCH_MANAGER.get_owner(dsh_cls, "_weighted_rigid_align")
-            if callable(dsh_callable) and (cur_owner is None or cur_owner == self.name):
-                def _make_dsh_wra(orig_desc: Any) -> Any:
-                    if isinstance(orig_desc, staticmethod):
-                        return staticmethod(_wrap_weighted_rigid_align(orig_desc.__func__, self.name))
-                    return _wrap_weighted_rigid_align(orig_desc, self.name)
-
-                PATCH_MANAGER.patch_attr_with(
-                    dsh_cls,
-                    "_weighted_rigid_align",
-                    _make_dsh_wra,
-                    owner_plugin=self.name,
-                    allow_same_owner=True,
+            if len(wra_targets) < len(wra_candidates):
+                saw_explicit_api = True
+            kabsch_added = (
+                _patch_weighted_rigid_align_symbols(
+                    self.name,
+                    wra_targets,
+                    self._patched_symbols,
                 )
-                sym = f"{dsh_mod_name}.DiffusionStructureHead._weighted_rigid_align"
-                if sym not in self._patched_symbols:
-                    self._patched_symbols.append(sym)
-                patched.append(sym)
+                if wra_targets
+                else []
+            )
+            if kabsch_added:
                 found_any = True
+                existing_syms.update(kabsch_added)
+                patched.extend(kabsch_added)
 
-        if not found_any:
+            dsh_mod_name = "transformers.models.esmfold2.modeling_esmfold2_common"
+            if should_skip_candidate_module(dsh_mod_name):
+                saw_explicit_api = True
+                dsh_mod = None
+            else:
+                try:
+                    dsh_mod = importlib.import_module(dsh_mod_name)
+                except (ImportError, ModuleNotFoundError):
+                    dsh_mod = None
+            dsh_cls = getattr(dsh_mod, "DiffusionStructureHead", None) if dsh_mod is not None else None
+            if isinstance(dsh_cls, type):
+                if should_skip_candidate_module(dsh_mod_name, target_cls=dsh_cls):
+                    saw_explicit_api = True
+                else:
+                    raw_dsh_attr = next(
+                        (
+                            base.__dict__["_weighted_rigid_align"]
+                            for base in dsh_cls.__mro__
+                            if "_weighted_rigid_align" in base.__dict__
+                        ),
+                        None,
+                    )
+                    dsh_callable = (
+                        raw_dsh_attr.__func__
+                        if isinstance(raw_dsh_attr, staticmethod)
+                        else raw_dsh_attr
+                    )
+                    sym = f"{dsh_mod_name}.DiffusionStructureHead._weighted_rigid_align"
+                    cur_owner = PATCH_MANAGER.get_owner(dsh_cls, "_weighted_rigid_align")
+                    if callable(dsh_callable) and (
+                        cur_owner is None or (cur_owner == self.name and sym not in existing_syms)
+                    ):
+                        def _make_dsh_wra(orig_desc: Any) -> Any:
+                            if isinstance(orig_desc, staticmethod):
+                                return staticmethod(_wrap_weighted_rigid_align(orig_desc.__func__, self.name))
+                            return _wrap_weighted_rigid_align(orig_desc, self.name)
+
+                        PATCH_MANAGER.patch_attr_with(
+                            dsh_cls,
+                            "_weighted_rigid_align",
+                            _make_dsh_wra,
+                            owner_plugin=self.name,
+                            allow_same_owner=True,
+                        )
+                        if sym not in existing_syms:
+                            self._patched_symbols.append(sym)
+                            existing_syms.add(sym)
+                        patched.append(sym)
+                        found_any = True
+                    elif cur_owner == self.name:
+                        found_any = True
+
+        if not found_any and not already_active:
+            if saw_explicit_api:
+                return PatchResult(self.name, active=False, reason="explicit_api")
             reason = "esmfold2_not_installed"
             if strict:
                 raise RuntimeError(f"ESMFold2 plugin unavailable: {reason}")
             return PatchResult(self.name, active=False, reason=reason)
+
+        def _cleanup(inst: Any) -> None:
+            _ORIGINAL_INST_FORWARDS.pop(inst, None)
+            try:
+                from ariax_formers.plugins import boltz2 as _b2
+
+                _b2._reset_diff_graph_runner(inst)
+            except Exception:
+                pass
+            _evict_module_caches(inst)
+
+        def _refresh_auto(**kw: Any) -> int:
+            n = refresh_lazy_plugin_instances(
+                self.name,
+                auto_instances=_AUTO_PATCHED_INSTANCES,
+                lock=_STATE_LOCK,
+                extra_registries=(_ORIGINAL_INST_FORWARDS, _SLAB_OWNERS, _MODULE_CACHES),
+                unpatch_fn=unpatch_module,
+                cleanup_autopth=_cleanup,
+                **kw,
+            )
+            if n:
+                with _STATE_LOCK:
+                    _SCANNED_SWA_CONTAINERS.clear()
+            return n
+
         self._active = True
+        finalize_plugin_provenance(
+            self,
+            eff_source=eff_source,
+            prev_source=prev_source,
+            upgrading_source=upgrading_source,
+            config_changed=config_changed,
+            refresh_fn=_refresh_auto,
+            detail=(
+                f"precision_mode={self._precision_mode}, enable_frozen_bwd={self._enable_frozen_bwd}, "
+                f"allow_inference_cache={self._allow_inference_cache}"
+            ),
+        )
+        if already_active:
+            return PatchResult(
+                self.name,
+                active=True,
+                reason="patched" if (patched or upgrading_source or config_changed) else "already_patched",
+                patched_symbols=tuple(self._patched_symbols),
+            )
         return PatchResult(self.name, active=True, reason="patched", patched_symbols=tuple(patched))
 
     def unpatch(self) -> PatchResult:
@@ -1130,6 +1294,13 @@ class ESMFold2Plugin(UpstreamPlugin):
                 *list(_SLAB_OWNERS),
                 *list(_MODULE_CACHES.keys()),
             ):
+                # Direct patch_module() callers can own slabs too. Their caches
+                # stay registered until the corresponding unpatch_module().
+                if (
+                    obj not in _AUTO_PATCHED_INSTANCES
+                    and get_instance_patch_source(obj, "forward") == PATCH_SOURCE_EXPLICIT
+                ):
+                    continue
                 oid = id(obj)
                 if oid not in seen_ids:
                     seen_ids.add(oid)
@@ -1138,19 +1309,20 @@ class ESMFold2Plugin(UpstreamPlugin):
             _SCANNED_SWA_CONTAINERS.clear()
         for inst in insts:
             unpatch_module(inst)
-        with _STATE_LOCK:
-            _SLAB_OWNERS.clear()
-            _MODULE_CACHES.clear()
         try:
             from ariax_formers.plugins import boltz2 as _b2
 
             for inst in insts:
-                _b2._reset_diff_graph_runner(inst)
+                if not is_instance_method_patched(inst, "forward") or is_instance_method_patched(
+                    inst, "forward", owner_plugin=self.name
+                ):
+                    _b2._reset_diff_graph_runner(inst)
         except Exception:
             pass
         PATCH_MANAGER.unpatch_plugin(self.name)
         self._patched_symbols.clear()
         self._active = False
+        self._clear_patch_source()
         return PatchResult(self.name, active=False, reason="unpatched")
 
 
@@ -1167,8 +1339,13 @@ def _is_zero_ef2_beta(v: Any) -> bool:
         return float(v) == 0.0
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None and isinstance(v, torch_mod.Tensor):
-        # Never read meta tensors or trigger GPU->CPU syncs on the hot path.
-        if v.numel() != 1 or bool(getattr(v, "is_meta", False)) or bool(getattr(v, "is_cuda", False)):
+        # Never read meta tensors or trigger GPU->CPU syncs (CUDA/MPS/other non-CPU) on the hot path.
+        if (
+            v.numel() != 1
+            or bool(getattr(v, "is_meta", False))
+            or bool(getattr(v, "is_cuda", False))
+            or getattr(getattr(v, "device", None), "type", None) != "cpu"
+        ):
             return False
         try:
             return float(v.detach().item()) == 0.0
@@ -1469,6 +1646,8 @@ def _validate_ef2_biohub_adaln(
     gdims = _ef2_gamma_dims(gamma, c_s)
     if ln_s is None or gdims is None or beta is None:
         return None
+    if beta.bias is not None:
+        return None
     cand_cond, g_out = gdims
     if g_out != c_s or int(beta.in_features) != cand_cond or int(beta.out_features) != c_s:
         return None
@@ -1524,6 +1703,9 @@ def _detect_biohub_esmfold2_diff(mod: Any) -> ESMFold2DiffSpec | None:
     has_go_bias = False
     mod_eps = float(getattr(mod, "eps", 1e-5))
     for blk_idx, (attn_b, trans_b) in enumerate(zip(attn_blocks, trans_blocks)):
+        kb = getattr(attn_b, "_kernel_backend", None)
+        if kb not in (None, "fused"):
+            return None
         q_lin = _get_linear(attn_b, ("q_proj", "proj_q", "linear_q"))
         kv_lin = _get_linear(attn_b, ("kv_proj", "proj_kv"))
         k_lin = _get_linear(attn_b, ("k_proj", "proj_k", "linear_k"))
@@ -1559,6 +1741,10 @@ def _detect_biohub_esmfold2_diff(mod: Any) -> ESMFold2DiffSpec | None:
         if b_hs <= 0 or (b_hd % b_hs) != 0:
             return None
         b_ds = b_hd // b_hs
+        attn_scale = getattr(attn_b, "scale", None)
+        if isinstance(attn_scale, (int, float)) and not isinstance(attn_scale, bool):
+            if not math.isclose(float(attn_scale), b_ds ** -0.5, rel_tol=1e-5, abs_tol=1e-7):
+                return None
         b_precomp = z_lin is None
         b_cz = 0
         if not b_precomp:
@@ -1699,6 +1885,7 @@ def _detect_hf_esmfold2_diff(mod: Any) -> ESMFold2DiffSpec | None:
         return None
     d_s = hd // h_s
     ln_s, gamma, beta = _get_ef2_adaln_parts(in_ln)
+    # HF EsmFold2DiffusionTransformer check (do not reject beta.bias here; Biohub-only guard lives in _validate_ef2_biohub_adaln).
     gdims = _ef2_gamma_dims(gamma, c_s)
     if ln_s is None or gdims is None or beta is None:
         return None
@@ -2436,6 +2623,8 @@ def _lazy_patch_child_swa_modules(container: Any, *, plugin_name: str = "esmfold
     for sub in container.modules():
         if sub is container or is_instance_method_patched(sub, "forward"):
             continue
+        if current_patch_source() == PATCH_SOURCE_AUTO_PTH and is_instance_autopatch_opted_out(sub):
+            continue
         if detect_esmfold2_atom_swa_module(sub) is None:
             cname = type(sub).__name__
             low = cname.lower()
@@ -2479,6 +2668,52 @@ def _mps_routing_active() -> bool:
         return False
     mps_opt_in = afm_backend == "metal" or afm_env.mps_enabled()
     return bool(afm_backends.is_mps_torch_routing_enabled(auto_build=mps_opt_in))
+
+
+_EF2_MASK_NONEMPTY_MAX = 256
+_EF2_MASK_NONEMPTY_LOCK = threading.Lock()
+_EF2_MASK_NONEMPTY_CACHE: OrderedDict[tuple[Any, ...], tuple[bool, Any]] = OrderedDict()
+
+
+def _ef2_cached_gpu_mask_non_empty(t: Any) -> bool | None:
+    """Return cached ``bool(t.any().item())`` keyed by versioned tensor identity (zero per-step sync)."""
+    ver = _mask_tensor_version_token(t)
+    if ver is None or ver < 0:
+        return None
+    try:
+        key = (
+            id(t),
+            int(t.data_ptr()),
+            ver,
+            tuple(int(d) for d in t.shape),
+            tuple(int(s) for s in t.stride()),
+            t.dtype,
+            t.device,
+        )
+    except Exception:
+        return None
+    with _EF2_MASK_NONEMPTY_LOCK:
+        cached = _EF2_MASK_NONEMPTY_CACHE.get(key)
+        if cached is not None:
+            val_c, ref_c = cached
+            if ref_c is not None and ref_c() is t:
+                _EF2_MASK_NONEMPTY_CACHE.move_to_end(key)
+                return val_c
+            _EF2_MASK_NONEMPTY_CACHE.pop(key, None)
+    try:
+        non_empty = bool(t.any().item())
+    except Exception:
+        return None
+    try:
+        ref_obj = weakref.ref(t)
+    except TypeError:
+        return non_empty
+    with _EF2_MASK_NONEMPTY_LOCK:
+        _EF2_MASK_NONEMPTY_CACHE[key] = (non_empty, ref_obj)
+        _EF2_MASK_NONEMPTY_CACHE.move_to_end(key)
+        while len(_EF2_MASK_NONEMPTY_CACHE) > _EF2_MASK_NONEMPTY_MAX:
+            _EF2_MASK_NONEMPTY_CACHE.popitem(last=False)
+    return non_empty
 
 
 def _dispatch_esmfold2_diff_call(
@@ -2575,13 +2810,36 @@ def _dispatch_esmfold2_diff_call(
         else:
             record_decline(plugin_name, "diff_transformer", "s_cond_shape_mismatch")
             return _fb()
-        num_diff_s = bound.values.get("num_diffusion_samples")
-        if num_diff_s is not None and a.ndim == 3 and (b_samples % int(num_diff_s)) != 0:
+        if (
+            spec.dialect == "biohub"
+            and not spec.precomputed_bias
+            and "beta" in bound.explicit_names
+            and bound.noop_values.get("beta") is None
+        ):
+            record_decline(plugin_name, "diff_transformer", "unsupported_beta_none")
+            return _fb()
+        num_diff_s = bound.noop_values.get("num_diffusion_samples")
+        if spec.dialect == "biohub" and not spec.precomputed_bias:
+            eff_samples = 1 if num_diff_s is None else int(num_diff_s)
+            if a.ndim != 3 or b_samples != eff_samples:
+                record_decline(plugin_name, "diff_transformer", "num_diffusion_samples_mismatch")
+                return _fb()
+        elif num_diff_s is not None and a.ndim == 3 and (b_samples % int(num_diff_s)) != 0:
             record_decline(plugin_name, "diff_transformer", "num_diffusion_samples_mismatch")
             return _fb()
         if seq_mask is not None:
             if not isinstance(seq_mask, torch.Tensor):
                 record_decline(plugin_name, "diff_transformer", "non_tensor_seq_mask")
+                return _fb()
+            if seq_mask.device != a.device:
+                record_decline(plugin_name, "diff_transformer", "seq_mask_device_mismatch")
+                return _fb()
+            if (
+                seq_mask.dtype != torch.bool
+                and not seq_mask.is_floating_point()
+                and seq_mask.dtype not in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
+            ):
+                record_decline(plugin_name, "diff_transformer", f"unsupported_seq_mask_dtype:{seq_mask.dtype}")
                 return _fb()
             if seq_mask.ndim == 1:
                 if int(seq_mask.shape[0]) != seq_len_ef2:
@@ -2594,6 +2852,40 @@ def _dispatch_esmfold2_diff_call(
             else:
                 record_decline(plugin_name, "diff_transformer", "unsupported_seq_mask_shape")
                 return _fb()
+            if _is_stream_capturing_device(seq_mask.device) or is_in_graph_capture():
+                if _get_bound_mask_tag(seq_mask) != "all_valid":
+                    record_decline(plugin_name, "diff_transformer", "unclassified_mask_during_capture")
+                    return _fb()
+            elif seq_mask.device.type == "cpu":
+                sm_bin = _mask_tensor_to_binary_bool(seq_mask)
+                if sm_bin is None:
+                    record_decline(plugin_name, "diff_transformer", "non_binary_seq_mask")
+                    return _fb()
+                if not bool(sm_bin.any().item()):
+                    record_decline(plugin_name, "diff_transformer", "all_zero_seq_mask")
+                    return _fb()
+            else:
+                sm_cls = _classify_single_mask_all_valid(seq_mask)
+                if sm_cls == "all_valid":
+                    pass
+                elif sm_cls == "non_binary":
+                    record_decline(plugin_name, "diff_transformer", "non_binary_seq_mask")
+                    return _fb()
+                elif sm_cls == "opaque":
+                    non_empty = _ef2_cached_gpu_mask_non_empty(seq_mask)
+                    if non_empty is not True:
+                        record_decline(
+                            plugin_name,
+                            "diff_transformer",
+                            "all_zero_seq_mask" if non_empty is False else "unclassified_inference_seq_mask",
+                        )
+                        return _fb()
+                elif sm_cls is None:
+                    record_decline(plugin_name, "diff_transformer", "unclassified_inference_seq_mask")
+                    return _fb()
+                else:
+                    record_decline(plugin_name, "diff_transformer", "unclassified_seq_mask")
+                    return _fb()
         # Decouple list[Tensor] precomputed attention_biases acceptance from spec.precomputed_bias:
         # HF transformers 5.27.1 EsmFold2DiffusionTransformer keeps pair_bias_proj AND passes
         # attention_biases: list[Tensor].
